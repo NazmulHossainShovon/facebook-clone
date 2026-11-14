@@ -250,6 +250,7 @@ router.post("/flags", isAuth, async (req, res) => {
       targetingRules,
       minImpressionsBeforeOptimization,
       minConversionsBeforeOptimization,
+      minRuntimeDaysBeforeOptimization,
     } = req.body;
 
     if (!projectId || !key || !variants) {
@@ -277,6 +278,7 @@ router.post("/flags", isAuth, async (req, res) => {
       status: status || "active",
       minImpressionsBeforeOptimization: minImpressionsBeforeOptimization || 100,
       minConversionsBeforeOptimization: minConversionsBeforeOptimization !== undefined ? minConversionsBeforeOptimization : 10,
+      minRuntimeDaysBeforeOptimization: minRuntimeDaysBeforeOptimization !== undefined ? minRuntimeDaysBeforeOptimization : 0,
       trackedGoals: [],
       goalSettings: goalSettings || [],
       targetingRules: targetingRules || [],
@@ -363,6 +365,7 @@ router.put("/flags/:id", isAuth, async (req, res) => {
       "status",
       "minImpressionsBeforeOptimization",
       "minConversionsBeforeOptimization",
+      "minRuntimeDaysBeforeOptimization",
       "variants",
       "goalSettings",
       "targetingRules",
@@ -400,11 +403,14 @@ router.put("/flags/:id", isAuth, async (req, res) => {
     const totalImpressions = flag.variants.reduce((sum, v) => sum + v.impressions, 0);
     const totalConversions = flag.variants.reduce((sum, v) => sum + v.conversions, 0);
     const minConversions = flag.minConversionsBeforeOptimization !== undefined ? flag.minConversionsBeforeOptimization : 10;
+    const elapsedDays = (Date.now() - new Date(flag.createdAt).getTime()) / (1000 * 60 * 60 * 24);
+    const minRuntimeDays = flag.minRuntimeDaysBeforeOptimization || 0;
 
     if (
       isKeysSetIdentical &&
       totalImpressions >= flag.minImpressionsBeforeOptimization &&
-      totalConversions >= minConversions
+      totalConversions >= minConversions &&
+      elapsedDays >= minRuntimeDays
     ) {
       await recalculateFlagWeights(flag);
       const updatedFlag = await FlagpilotFeatureFlag.findById(flag._id).lean();
@@ -715,13 +721,20 @@ router.post("/v1/track", async (req, res) => {
         updatedFlag.minConversionsBeforeOptimization !== undefined
           ? updatedFlag.minConversionsBeforeOptimization
           : 10;
+      const elapsedDays =
+        (Date.now() - new Date(updatedFlag.createdAt).getTime()) / (1000 * 60 * 60 * 24);
+      const minRuntimeDays = updatedFlag.minRuntimeDaysBeforeOptimization || 0;
 
-      // Only recalculate live traffic weights if the experiment is still "active"
-      // and BOTH minimum impressions AND minimum conversions thresholds are met (preventing early winner bias).
+      // Only recalculate live traffic weights if:
+      // 1. The experiment is still "active"
+      // 2. Minimum impressions threshold is met
+      // 3. Minimum conversions threshold is met (preventing early winner bias)
+      // 4. Minimum runtime in days has elapsed (preventing day-of-week seasonality traps)
       if (
         flag.status === "active" &&
         totalImpressions >= updatedFlag.minImpressionsBeforeOptimization &&
-        totalConversions >= minConversions
+        totalConversions >= minConversions &&
+        elapsedDays >= minRuntimeDays
       ) {
         await recalculateFlagWeights(updatedFlag);
       }

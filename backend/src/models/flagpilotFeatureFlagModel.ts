@@ -31,6 +31,7 @@ export interface IFlagpilotFeatureFlag extends Document {
   targetingRules?: IFlagpilotTargetingRule[];
   minImpressionsBeforeOptimization: number;
   minConversionsBeforeOptimization: number;
+  minRuntimeDaysBeforeOptimization: number;
   variants: IFlagpilotVariant[];
   createdAt: Date;
 }
@@ -86,6 +87,7 @@ const flagpilotFeatureFlagSchema = new Schema<IFlagpilotFeatureFlag>({
   targetingRules: { type: [targetingRuleSchema], default: [] },
   minImpressionsBeforeOptimization: { type: Number, default: 100 },
   minConversionsBeforeOptimization: { type: Number, default: 10 },
+  minRuntimeDaysBeforeOptimization: { type: Number, default: 0 },
   variants: { type: [variantSchema], default: [] },
   createdAt: { type: Date, default: Date.now },
 });

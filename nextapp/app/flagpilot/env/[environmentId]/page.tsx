@@ -25,7 +25,10 @@ type Flag = {
   trackedGoals: string[];
   targetingRules?: TargetingRule[];
   minImpressionsBeforeOptimization: number;
+  minConversionsBeforeOptimization?: number;
+  minRuntimeDaysBeforeOptimization?: number;
   variants: Variant[];
+  createdAt?: string;
 };
 
 function toPercent(num: number): string {
@@ -57,6 +60,11 @@ export default function FlagDetailPage() {
     return (flag?.variants || []).reduce((sum, variant) => sum + variant.impressions, 0);
   }, [flag]);
 
+  const elapsedDays = useMemo(() => {
+    if (!flag?.createdAt) return 0;
+    return Math.max(0, Math.floor((Date.now() - new Date(flag.createdAt).getTime()) / (1000 * 60 * 60 * 24)));
+  }, [flag]);
+
   if (!flag) {
     return <div>Loading flag details...</div>;
   }
@@ -82,8 +90,28 @@ export default function FlagDetailPage() {
             </ul>
           </div>
         )}
-        <div className="mt-1 text-xs text-gray-500">
-          Optimization threshold: {flag.minImpressionsBeforeOptimization} impressions
+        <div className="mt-3 flex flex-wrap gap-2 text-xs">
+          <span className="bg-gray-100 text-gray-700 px-2 py-1 rounded font-medium">
+            Threshold: {flag.minImpressionsBeforeOptimization} impressions &amp; {flag.minConversionsBeforeOptimization ?? 10} conversions
+          </span>
+          {flag.minRuntimeDaysBeforeOptimization ? (
+            <span
+              className={`px-2 py-1 rounded font-medium ${
+                elapsedDays >= flag.minRuntimeDaysBeforeOptimization
+                  ? "bg-green-100 text-green-800"
+                  : "bg-amber-100 text-amber-800"
+              }`}
+            >
+              Seasonality Gate: {elapsedDays} / {flag.minRuntimeDaysBeforeOptimization} days elapsed
+            </span>
+          ) : null}
+          <span
+            className={`px-2 py-1 rounded font-medium ${
+              elapsedDays >= 7 ? "bg-green-100 text-green-800" : "bg-blue-100 text-blue-800"
+            }`}
+          >
+            {elapsedDays >= 7 ? "✓ Full 7-day weekly cycle covered" : `Running for ${elapsedDays} day(s)`}
+          </span>
         </div>
       </div>
 

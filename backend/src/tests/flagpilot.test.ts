@@ -328,6 +328,55 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       expect(flagCheck?.variants[0].currentWeight).toBe(0.5);
       expect(flagCheck?.variants[1].currentWeight).toBe(0.5);
     });
+
+    it("should prevent day-of-week seasonality bias by keeping traffic split even when minRuntimeDays has not elapsed", async () => {
+      // Create flag with minRuntimeDays = 7 (requires 7 full days to cover weekly business cycle)
+      const resFlag = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "seasonality_guard_test",
+          minImpressionsBeforeOptimization: 2,
+          minConversionsBeforeOptimization: 2,
+          minRuntimeDaysBeforeOptimization: 7,
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+
+      expect(resFlag.status).toBe(201);
+      const testFlagId = resFlag.body._id;
+
+      // Evaluate and convert users so impressions and conversions threshold are both met
+      for (let i = 0; i < 4; i++) {
+        await request(app)
+          .post("/api/flagpilot/v1/evaluate")
+          .set("x-api-key", apiKeyAlice)
+          .set("x-anon-user-id", `anon_season_${i}`)
+          .send({
+            flagKey: "seasonality_guard_test",
+            goalEvent: "season_event",
+          });
+      }
+
+      // Convert 2 users
+      for (let i = 0; i < 2; i++) {
+        await request(app)
+          .post("/api/flagpilot/v1/track")
+          .set("x-api-key", apiKeyAlice)
+          .set("x-anon-user-id", `anon_season_${i}`)
+          .send({ eventName: "season_event" });
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      // Despite meeting impressions and conversions, weights should NOT have shifted because 7 days have NOT passed!
+      const flagCheck = await FlagpilotFeatureFlag.findById(testFlagId);
+      expect(flagCheck?.variants[0].currentWeight).toBe(0.5);
+      expect(flagCheck?.variants[1].currentWeight).toBe(0.5);
+    });
   });
 
   describe("Variant Immutability & Safety Rules (No Variant Jumping)", () => {

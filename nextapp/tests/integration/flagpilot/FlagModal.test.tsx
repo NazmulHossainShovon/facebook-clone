@@ -112,6 +112,7 @@ describe("FlagModal Integration Tests", () => {
         status: "active",
         minImpressionsBeforeOptimization: 100,
         minConversionsBeforeOptimization: 10,
+        minRuntimeDaysBeforeOptimization: 0,
         variants: [
           { key: "control", value: false },
           { key: "variant_b", value: { theme: "dark" } },
