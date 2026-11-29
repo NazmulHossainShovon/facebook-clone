@@ -181,18 +181,23 @@ function selectWeightedVariant(variants: IFlagpilotVariant[]): IFlagpilotVariant
   return variants[variants.length - 1];
 }
 
-async function recalculateFlagWeights(flag: IFlagpilotFeatureFlag): Promise<void> {
+export async function recalculateFlagWeights(flag: IFlagpilotFeatureFlag): Promise<void> {
   const newWeights = calculateThompsonWeights(flag.variants);
 
-  const updatedVariants = flag.variants.map((variant) => ({
-    key: variant.key,
-    value: variant.value,
-    impressions: variant.impressions,
-    conversions: variant.conversions,
-    currentWeight: newWeights[variant.key] ?? variant.currentWeight,
-  }));
+  // Only $set each variant's currentWeight (matched by key) so impressions/conversions
+  // incremented concurrently by /v1/evaluate and /v1/track are never overwritten.
+  const $set: Record<string, number> = {};
+  const arrayFilters: Record<string, string>[] = [];
+  flag.variants.forEach((variant, i) => {
+    const weight = newWeights[variant.key];
+    if (weight === undefined) return;
+    $set[`variants.$[w${i}].currentWeight`] = weight;
+    arrayFilters.push({ [`w${i}.key`]: variant.key });
+  });
 
-  await FlagpilotFeatureFlag.updateOne({ _id: flag._id }, { $set: { variants: updatedVariants } });
+  if (arrayFilters.length === 0) return;
+
+  await FlagpilotFeatureFlag.updateOne({ _id: flag._id }, { $set }, { arrayFilters });
 }
 
 router.post("/projects", isAuth, async (req, res) => {
@@ -737,30 +742,52 @@ router.post("/v1/evaluate", async (req, res) => {
     const selectedVariant = selectWeightedVariant(flag.variants);
     const activeUserId = userId || anonUserId;
 
-    await Promise.all([
-      FlagpilotEvaluationLog.create({
-        flag: flag._id,
-        userId: activeUserId,
-        anonUserId,
-        variantKey: selectedVariant.key,
-        goalEvent,
-        attributes: (attributes && typeof attributes === "object") ? attributes : {},
-      }),
-      FlagpilotFeatureFlag.updateOne(
-        { _id: flag._id, "variants.key": selectedVariant.key },
+    // Atomically claim the assignment: if a concurrent request for the same user already
+    // inserted one, we get theirs back instead of creating a conflicting second assignment.
+    const assignmentFilter = { flag: flag._id, userId: activeUserId, goalEvent };
+    let assignment: { variantKey: string } | null = null;
+    let inserted = false;
+    try {
+      const result = await FlagpilotEvaluationLog.findOneAndUpdate(
+        assignmentFilter,
+        {
+          $setOnInsert: {
+            anonUserId,
+            variantKey: selectedVariant.key,
+            attributes: attributes && typeof attributes === "object" ? attributes : {},
+          },
+        },
+        { upsert: true, new: true, includeResultMetadata: true, lean: true }
+      );
+      assignment = result.value;
+      inserted = !result.lastErrorObject?.updatedExisting;
+    } catch (error: any) {
+      // Two simultaneous upserts can still race on the unique index; the loser reads the winner's row
+      if (error?.code !== 11000) throw error;
+      assignment = await FlagpilotEvaluationLog.findOne(assignmentFilter).lean();
+    }
+
+    const assignedVariant =
+      flag.variants.find((variant) => variant.key === assignment?.variantKey) || selectedVariant;
+
+    // Count the impression only for the request that actually created the assignment
+    if (inserted) {
+      await FlagpilotFeatureFlag.updateOne(
+        { _id: flag._id, "variants.key": assignedVariant.key },
         { $inc: { "variants.$.impressions": 1 } }
-      ),
-    ]).catch((error) => {
-      console.error("Flagpilot evaluate side effects failed", error);
-    });
+      ).catch((error) => {
+        console.error("Flagpilot impression increment failed", error);
+      });
+    }
 
     return res.json({
-      variant: selectedVariant.key,
-      value: selectedVariant.value,
+      variant: assignedVariant.key,
+      value: assignedVariant.value,
       anonUserId,
       userId: activeUserId,
     });
-  } catch (_err) {
+  } catch (err) {
+    console.error("Flagpilot evaluate failed", err);
     return res.status(500).json({ error: "failed to evaluate flag" });
   }
 });

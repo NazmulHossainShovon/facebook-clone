@@ -5,6 +5,7 @@ import { generateToken } from "../utils";
 import { FlagpilotProject } from "../models/flagpilotProjectModel";
 import { FlagpilotFeatureFlag } from "../models/flagpilotFeatureFlagModel";
 import { FlagpilotEvaluationLog } from "../models/flagpilotEvaluationLogModel";
+import { recalculateFlagWeights } from "../routers/flagpilotRouter";
 
 describe("Flagpilot API Endpoints Integration Tests", () => {
   // Suppress console.log output during test execution to keep output clean
@@ -1297,6 +1298,90 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       const after = await FlagpilotFeatureFlag.findById(flagId).lean();
       expect(after?.variants[0].conversions).toBe(1);
       expect(after?.variants[1].currentWeight).toBe(1);
+    });
+  });
+
+  describe("Concurrency Safety", () => {
+    it("should give simultaneous first evaluations for one user a single assignment and impression", async () => {
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "concurrent_eval_test",
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+            { key: "variant_c", value: "C" },
+          ],
+        });
+      expect(resCreate.status).toBe(201);
+      const flagId = resCreate.body._id;
+
+      const responses = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          request(app)
+            .post("/api/flagpilot/v1/evaluate")
+            .set("x-api-key", apiKeyAlice)
+            .set("x-anon-user-id", "racing_user")
+            .send({ flagKey: "concurrent_eval_test", goalEvent: "btn_click" })
+        )
+      );
+
+      for (const r of responses) expect(r.status).toBe(200);
+      const served = new Set(responses.map((r) => r.body.variant));
+      expect(served.size).toBe(1);
+
+      const logs = await FlagpilotEvaluationLog.find({ flag: flagId, goalEvent: "btn_click" }).lean();
+      expect(logs).toHaveLength(1);
+      expect(logs[0].variantKey).toBe([...served][0]);
+
+      const flag = await FlagpilotFeatureFlag.findById(flagId).lean();
+      const totalImpressions = flag!.variants.reduce((sum, v) => sum + v.impressions, 0);
+      expect(totalImpressions).toBe(1);
+    });
+
+    it("should keep counts incremented after the flag was read when recalculating weights", async () => {
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "recalc_race_test",
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      const flagId = resCreate.body._id;
+
+      await FlagpilotFeatureFlag.updateOne(
+        { _id: flagId },
+        {
+          $set: {
+            "variants.0.impressions": 100,
+            "variants.0.conversions": 40,
+            "variants.1.impressions": 100,
+            "variants.1.conversions": 2,
+          },
+        }
+      );
+
+      // Optimizer reads the flag, then evaluate/track increment counts before it writes
+      const staleDoc = await FlagpilotFeatureFlag.findById(flagId);
+      await FlagpilotFeatureFlag.updateOne(
+        { _id: flagId },
+        { $inc: { "variants.0.impressions": 5, "variants.0.conversions": 3, "variants.1.impressions": 7 } }
+      );
+      await recalculateFlagWeights(staleDoc!);
+
+      const after = await FlagpilotFeatureFlag.findById(flagId).lean();
+      expect(after!.variants[0].impressions).toBe(105);
+      expect(after!.variants[0].conversions).toBe(43);
+      expect(after!.variants[1].impressions).toBe(107);
+      // Weights were still recalculated, favouring the clearly better control
+      expect(after!.variants[0].currentWeight).toBeGreaterThan(after!.variants[1].currentWeight);
+      expect(after!.variants[0].currentWeight + after!.variants[1].currentWeight).toBeCloseTo(1, 5);
     });
   });
 });
