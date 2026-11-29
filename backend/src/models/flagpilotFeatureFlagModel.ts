@@ -35,6 +35,7 @@ export interface IFlagpilotFeatureFlag extends Document {
   minImpressionsBeforeOptimization: number;
   minConversionsBeforeOptimization: number;
   minRuntimeDaysBeforeOptimization: number;
+  maxRepeatableConversionsPerUserPerHour: number;
   variants: IFlagpilotVariant[];
   createdAt: Date;
 }
@@ -98,6 +99,8 @@ const flagpilotFeatureFlagSchema = new Schema<IFlagpilotFeatureFlag>({
   minImpressionsBeforeOptimization: { type: Number, default: 100 },
   minConversionsBeforeOptimization: { type: Number, default: 10 },
   minRuntimeDaysBeforeOptimization: { type: Number, default: 0 },
+  // Abuse guard for repeatable goals: conversions above this per user, per goal, per hour are dropped. 0 = no cap.
+  maxRepeatableConversionsPerUserPerHour: { type: Number, default: 10, min: 0 },
   variants: { type: [variantSchema], default: [] },
   createdAt: { type: Date, default: Date.now },
 });

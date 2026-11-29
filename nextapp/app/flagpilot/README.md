@@ -92,7 +92,7 @@ export function PromoBanner() {
 #### Goal Counting Strategies
 Flagpilot supports two different counting strategies for tracked goals depending on your experiment:
 * **Unique Goals (Default)**: Count at most once per user per experiment. Ideal for binary lifecycle conversions like `signup_completed`, `workspace_created`, or `trial_started`. Subsequent track calls for the same user are ignored to prevent metric skew.
-* **Repeatable Goals**: Count every occurrence. Perfect for continuous conversion funnels like `purchase`, `invoice_paid`, or `subscription_renewed` where every transaction adds business value.
+* **Repeatable Goals**: Count every occurrence. Perfect for continuous conversion funnels like `purchase`, `invoice_paid`, or `subscription_renewed` where every transaction adds business value. To limit abuse, each user can add at most **10 repeatable conversions per goal per hour** by default; change it per flag with *Max repeatable conversions / user / hour* (`maxRepeatableConversionsPerUserPerHour`, `0` = no cap).
 
 #### Network Retry Idempotency Protection
 To protect repeatable goals against duplicate metric increments caused by automatic network retries (e.g. during spotty client connections), you can pass a unique `eventId` option to `trackGoal`:
@@ -212,3 +212,25 @@ Public client SDK endpoints (authenticated via `x-api-key` header):
 | `FLAGPILOT_TRACK_WORKER` | enabled | Set to `false` to stop the API server processing jobs, e.g. when running workers separately. |
 | `FLAGPILOT_TRACK_CONCURRENCY` | `10` | Jobs processed in parallel per worker. |
 | `FLAGPILOT_TRACK_QUEUE` | `flagpilot-track` | Queue name override (tests use a per-process queue automatically). |
+
+## Trust Model & Abuse Protection
+
+The SDK's API key is shipped to browsers, so anyone can call the public `/v1/*` endpoints with it. Flagpilot does **not** verify that a caller really is the `userId` it sends. The endpoints are designed so that an unverified caller can do as little damage as possible:
+
+* **Project isolation**: an API key can only read or change data for its own project's flags, including `/v1/identify` merges.
+* **Anonymous ids must look like `anon_<random>`** (4–128 letters, digits, `_` or `-`), which is what both the SDK and the server cookie generate. Anything else in `x-anon-user-id` or the `af_anon_id` cookie is ignored and the visitor is treated as new. So a real user id can't be passed through the anonymous channel.
+* **User ids** must be strings of at most 256 characters and must not start with the reserved `anon_` prefix; otherwise the request is rejected with `400`.
+* **Attributes are fill-only** when they would change a log the caller may not own: `/v1/evaluate` on an existing assignment, and `/v1/identify` onto a user that already has an assignment. New keys are added, existing values are never replaced. Attributes on the caller's own anonymous logs can still be updated during `/v1/identify`.
+* **Attribute limits**: at most 50 keys; keys may only use letters, digits, `_` and `-` (no `$` or `.`); values must be strings (up to 256 characters), numbers, booleans or `null`. Anything else is dropped before it's stored. Targeting rules still see the attributes as sent.
+* **Repeatable conversion cap**: see [Goal Counting Strategies](#goal-counting-strategies).
+* **Rate limits** on `/v1/*`, per minute, stored in Redis. Requests over the limit get `429`. If Redis is unavailable, requests are allowed rather than blocked.
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `FLAGPILOT_RATE_LIMIT_PER_IP` | `600` | Requests per minute per client IP. |
+| `FLAGPILOT_RATE_LIMIT_PER_KEY` | `6000` | Requests per minute per project API key. |
+| `TRUST_PROXY` | unset | Set behind a proxy or load balancer (e.g. `1` for one hop) so the real client IP is used. Without it, every visitor shares the proxy's IP and its per-IP limit. |
+
+**What is still possible**: someone who knows or guesses a real `userId` can still read that user's assigned variant, add conversions for them (within the caps above), and add attribute keys the user doesn't have yet. Anonymous ids are random, so they can't realistically be guessed, but a leaked one can be reused.
+
+**Future option**: to close this completely, the customer's backend would sign each `userId` (for example an HMAC with a per-project secret, or a token from the customer's auth provider) and Flagpilot would only accept user ids with a valid signature.

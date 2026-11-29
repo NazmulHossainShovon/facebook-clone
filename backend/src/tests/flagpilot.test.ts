@@ -1054,7 +1054,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       const resReturningUser = await request(app)
         .post("/api/flagpilot/v1/evaluate")
         .set("x-api-key", apiKeyAlice)
-        .set("x-anon-user-id", "user_saw_control_earlier")
+        .set("x-user-id", "user_saw_control_earlier")
         .send({ flagKey: "winner_option1_test", goalEvent: "btn_click" });
 
       expect(resReturningUser.status).toBe(200);
@@ -1066,7 +1066,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       const resNewUser = await request(app)
         .post("/api/flagpilot/v1/evaluate")
         .set("x-api-key", apiKeyAlice)
-        .set("x-anon-user-id", "brand_new_user_xyz")
+        .set("x-anon-user-id", "anon_brand_new_xyz")
         .send({ flagKey: "winner_option1_test", goalEvent: "btn_click" });
 
       expect(resNewUser.status).toBe(200);
@@ -1117,7 +1117,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       const resReturning = await request(app)
         .post("/api/flagpilot/v1/evaluate")
         .set("x-api-key", apiKeyAlice)
-        .set("x-anon-user-id", "user_keep_old")
+        .set("x-user-id", "user_keep_old")
         .send({ flagKey: "winner_option2_test", goalEvent: "btn_click" });
 
       expect(resReturning.status).toBe(200);
@@ -1129,7 +1129,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       const resNew = await request(app)
         .post("/api/flagpilot/v1/evaluate")
         .set("x-api-key", apiKeyAlice)
-        .set("x-anon-user-id", "user_brand_new_123")
+        .set("x-anon-user-id", "anon_brand_new_123")
         .send({ flagKey: "winner_option2_test", goalEvent: "btn_click" });
 
       expect(resNew.status).toBe(200);
@@ -1145,7 +1145,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       const resTrack = await request(app)
         .post("/api/flagpilot/v1/track")
         .set("x-api-key", apiKeyAlice)
-        .set("x-anon-user-id", "user_keep_old")
+        .set("x-user-id", "user_keep_old")
         .send({ eventName: "btn_click" });
 
       expect(resTrack.status).toBe(200);
@@ -1193,7 +1193,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       const resEval = await request(app)
         .post("/api/flagpilot/v1/evaluate")
         .set("x-api-key", apiKeyAlice)
-        .set("x-anon-user-id", "someone_new")
+        .set("x-anon-user-id", "anon_someone_new")
         .send({ flagKey: "winner_archived_test", goalEvent: "btn_click" });
       expect(resEval.status).toBe(404);
     });
@@ -1334,7 +1334,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
           request(app)
             .post("/api/flagpilot/v1/evaluate")
             .set("x-api-key", apiKeyAlice)
-            .set("x-anon-user-id", "racing_user")
+            .set("x-anon-user-id", "anon_racing_user")
             .send({ flagKey: "concurrent_eval_test", goalEvent: "btn_click" })
         )
       );
@@ -1398,7 +1398,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
 
   describe("Durable Conversion Tracking (BullMQ)", () => {
     let flagId: string;
-    const user = "queue_user_1";
+    const user = "anon_queue_user_1";
 
     beforeAll(async () => {
       const resCreate = await request(app)
@@ -1479,6 +1479,208 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
 
       await waitForFlagpilotTrackQueueIdle();
       expect(await totalConversions()).toBe(before + 1);
+    });
+  });
+
+  describe("Trust Model & Abuse Protection", () => {
+    let apiKeyBob: string;
+    let trustFlagId: string;
+
+    const evaluate = (headers: Record<string, string>, body: Record<string, unknown>, key = apiKeyAlice) => {
+      let req = request(app).post("/api/flagpilot/v1/evaluate").set("x-api-key", key);
+      for (const [h, v] of Object.entries(headers)) req = req.set(h, v);
+      return req.send({ flagKey: "trust_model_test", goalEvent: "signup", ...body });
+    };
+
+    beforeAll(async () => {
+      const resBobProjects = await request(app)
+        .get("/api/flagpilot/projects")
+        .set("Authorization", `Bearer ${tokenB}`);
+      apiKeyBob = resBobProjects.body[0].apiKey;
+
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "trust_model_test",
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      trustFlagId = resCreate.body._id;
+    });
+
+    it("should not let another project's API key merge or modify logs via /v1/identify", async () => {
+      await evaluate({ "x-anon-user-id": "anon_alice_visitor_1" }, { attributes: { plan: "free" } }).expect(200);
+
+      const res = await request(app)
+        .post("/api/flagpilot/v1/identify")
+        .set("x-api-key", apiKeyBob)
+        .send({ anonymousId: "anon_alice_visitor_1", userId: "bob_controlled_user", attributes: { plan: "hacked" } });
+      expect(res.status).toBe(200);
+      expect(res.body.mergedCount).toBe(0);
+
+      const log = await FlagpilotEvaluationLog.findOne({ flag: trustFlagId, userId: "anon_alice_visitor_1" }).lean();
+      expect(log).not.toBeNull();
+      expect(log!.attributes).toEqual({ plan: "free" });
+      expect(await FlagpilotEvaluationLog.countDocuments({ userId: "bob_controlled_user" })).toBe(0);
+    });
+
+    it("should ignore anonymous ids that are not in the anon_ format, so they can't be used to act as a real user", async () => {
+      await evaluate({ "x-user-id": "user_target_1" }, {}).expect(200);
+
+      // Passing the real userId through the anonymous channel is treated as a brand-new visitor
+      const resEval = await evaluate({ "x-anon-user-id": "user_target_1" }, {});
+      expect(resEval.status).toBe(200);
+      expect(resEval.body.anonUserId).not.toBe("user_target_1");
+      expect(resEval.body.anonUserId).toMatch(/^anon_/);
+
+      // ...and cannot record conversions for them
+      const resTrack = await request(app)
+        .post("/api/flagpilot/v1/track")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "user_target_1")
+        .send({ eventName: "signup" });
+      expect(resTrack.status).toBe(400);
+    });
+
+    it("should reject userIds that use the reserved anon_ prefix or are too long", async () => {
+      const resPrefix = await evaluate({}, { userId: "anon_pretend_visitor" });
+      expect(resPrefix.status).toBe(400);
+
+      const resLong = await evaluate({}, { userId: "u".repeat(300) });
+      expect(resLong.status).toBe(400);
+    });
+
+    it("should only fill in missing attributes on existing logs, never overwrite them", async () => {
+      await evaluate({ "x-user-id": "user_attr_owner" }, { attributes: { plan: "free" } }).expect(200);
+
+      // An unverified caller claiming the same userId
+      await evaluate(
+        { "x-user-id": "user_attr_owner" },
+        { attributes: { plan: "enterprise", country: "US" } }
+      ).expect(200);
+
+      // /v1/identify onto an existing user's log is fill-only too
+      await evaluate({ "x-anon-user-id": "anon_attr_attacker" }, {}).expect(200);
+      await request(app)
+        .post("/api/flagpilot/v1/identify")
+        .set("x-api-key", apiKeyAlice)
+        .send({ anonymousId: "anon_attr_attacker", userId: "user_attr_owner", attributes: { plan: "hacked", seats: 5 } })
+        .expect(200);
+
+      const log = await FlagpilotEvaluationLog.findOne({ flag: trustFlagId, userId: "user_attr_owner" }).lean();
+      expect(log!.attributes).toEqual({ plan: "free", country: "US", seats: 5 });
+    });
+
+    it("should drop unsafe or oversized attributes before storing them", async () => {
+      const many: Record<string, number> = {};
+      for (let i = 0; i < 60; i++) many[`k${i}`] = i;
+
+      await evaluate(
+        { "x-anon-user-id": "anon_attr_sanitize" },
+        {
+          attributes: {
+            ok: "yes",
+            $where: "1",
+            "a.b": "dotted",
+            nested: { deep: true },
+            list: [1, 2],
+            long: "x".repeat(500),
+            ...many,
+          },
+        }
+      ).expect(200);
+
+      const log = await FlagpilotEvaluationLog.findOne({ flag: trustFlagId, userId: "anon_attr_sanitize" }).lean();
+      const stored = log!.attributes as Record<string, unknown>;
+      expect(stored.ok).toBe("yes");
+      for (const bad of ["$where", "a.b", "nested", "list", "long"]) {
+        expect(stored).not.toHaveProperty(bad);
+      }
+      expect(Object.keys(stored).length).toBeLessThanOrEqual(50);
+    });
+
+    it("should cap repeatable conversions per user per hour", async () => {
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "conversion_cap_test",
+          maxRepeatableConversionsPerUserPerHour: 3,
+          goalSettings: [{ eventName: "purchase", type: "repeatable" }],
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      expect(resCreate.status).toBe(201);
+      expect(resCreate.body.maxRepeatableConversionsPerUserPerHour).toBe(3);
+
+      await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "anon_cap_buyer")
+        .send({ flagKey: "conversion_cap_test", goalEvent: "purchase" })
+        .expect(200);
+
+      for (let i = 0; i < 5; i++) {
+        await request(app)
+          .post("/api/flagpilot/v1/track")
+          .set("x-api-key", apiKeyAlice)
+          .set("x-anon-user-id", "anon_cap_buyer")
+          .send({ eventName: "purchase" })
+          .expect(200);
+      }
+      await waitForFlagpilotTrackQueueIdle();
+
+      const flag = await FlagpilotFeatureFlag.findById(resCreate.body._id).lean();
+      expect(flag!.variants.reduce((sum, v) => sum + v.conversions, 0)).toBe(3);
+    });
+
+    it("should rate-limit /v1 requests per API key", async () => {
+      const previous = process.env.FLAGPILOT_RATE_LIMIT_PER_KEY;
+      // A fresh project so no earlier request has used this key's budget
+      const resProject = await request(app)
+        .post("/api/flagpilot/projects")
+        .set("Authorization", `Bearer ${tokenB}`)
+        .send({ name: "Rate Limit Project" });
+      const freshKey = resProject.body.apiKey;
+
+      process.env.FLAGPILOT_RATE_LIMIT_PER_KEY = "3";
+      try {
+        const statuses: number[] = [];
+        for (let i = 0; i < 5; i++) {
+          const res = await request(app)
+            .post("/api/flagpilot/v1/evaluate")
+            .set("x-api-key", freshKey)
+            .set("x-anon-user-id", "anon_rate_limited")
+            .send({ flagKey: "missing_flag", goalEvent: "signup" });
+          statuses.push(res.status);
+        }
+        expect(statuses.slice(0, 3)).not.toContain(429);
+        expect(statuses.slice(3)).toEqual([429, 429]);
+      } finally {
+        if (previous === undefined) delete process.env.FLAGPILOT_RATE_LIMIT_PER_KEY;
+        else process.env.FLAGPILOT_RATE_LIMIT_PER_KEY = previous;
+      }
+    });
+
+    it("should rate-limit /v1 requests per IP", async () => {
+      const previous = process.env.FLAGPILOT_RATE_LIMIT_PER_IP;
+      process.env.FLAGPILOT_RATE_LIMIT_PER_IP = "1";
+      try {
+        // Earlier tests already used this IP's budget for the current window, so this is limited
+        const res = await evaluate({ "x-anon-user-id": "anon_ip_limited" }, {});
+        expect(res.status).toBe(429);
+        expect(res.body.error).toMatch(/Too many requests/);
+      } finally {
+        if (previous === undefined) delete process.env.FLAGPILOT_RATE_LIMIT_PER_IP;
+        else process.env.FLAGPILOT_RATE_LIMIT_PER_IP = previous;
+      }
     });
   });
 });

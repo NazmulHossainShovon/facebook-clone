@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { FlagpilotFeatureFlag, IFlagpilotFeatureFlag } from "../models/flagpilotFeatureFlagModel";
 import { FlagpilotEvaluationLog } from "../models/flagpilotEvaluationLogModel";
 import { calculateThompsonWeights } from "../lib/mab";
+import { redis } from "../utils/redis";
 
 export type FlagpilotTrackJobData = {
   projectId: string;
@@ -26,6 +27,34 @@ export async function recalculateFlagWeights(flag: IFlagpilotFeatureFlag): Promi
   if (arrayFilters.length === 0) return;
 
   await FlagpilotFeatureFlag.updateOne({ _id: flag._id }, { $set }, { arrayFilters });
+}
+
+const DEFAULT_MAX_REPEATABLE_CONVERSIONS_PER_HOUR = 10;
+
+/**
+ * Counts this conversion against the flag's per-user hourly cap for repeatable goals.
+ * Returns false when the cap is exceeded. Fails open if Redis is unavailable so a Redis
+ * outage never blocks legitimate conversions.
+ */
+async function isWithinRepeatableConversionCap(
+  flag: IFlagpilotFeatureFlag,
+  evalLogId: string
+): Promise<boolean> {
+  const cap = flag.maxRepeatableConversionsPerUserPerHour ?? DEFAULT_MAX_REPEATABLE_CONVERSIONS_PER_HOUR;
+  if (!cap) return true; // 0 disables the cap
+
+  const hourBucket = Math.floor(Date.now() / 3_600_000);
+  const key = `flagpilot:conv-cap:${flag._id}:${evalLogId}:${hourBucket}`;
+  try {
+    const count = await redis.incr(key);
+    if (count === 1) {
+      await redis.expire(key, 3600);
+    }
+    return count <= cap;
+  } catch (error) {
+    console.error("Flagpilot conversion cap check failed; allowing conversion", error);
+    return true;
+  }
 }
 
 /**
@@ -67,6 +96,13 @@ export async function processTrackEvent({
     );
 
     if (!evalLog) {
+      continue;
+    }
+
+    if (isRepeatable && !(await isWithinRepeatableConversionCap(flag, String(evalLog._id)))) {
+      console.warn(
+        `Flagpilot: dropped repeatable conversion over hourly cap (flag ${flag._id}, goal ${eventName}, log ${evalLog._id})`
+      );
       continue;
     }
 

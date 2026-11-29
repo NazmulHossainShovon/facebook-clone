@@ -40,6 +40,13 @@ if (process.env.NODE_ENV !== "test") {
 }
 
 export const app = express();
+
+// Behind a proxy / load balancer, set TRUST_PROXY (e.g. "1" for one hop) so req.ip is the real
+// client address. Per-IP rate limits (e.g. Flagpilot /v1/*) depend on it.
+if (process.env.TRUST_PROXY) {
+  const hops = Number(process.env.TRUST_PROXY);
+  app.set("trust proxy", Number.isFinite(hops) ? hops : process.env.TRUST_PROXY);
+}
 const httpServer = createServer(app);
 export const io = new Server(httpServer, {
   cors: {

@@ -26,6 +26,7 @@ type Flag = {
   minImpressionsBeforeOptimization: number;
   minConversionsBeforeOptimization?: number;
   minRuntimeDaysBeforeOptimization?: number;
+  maxRepeatableConversionsPerUserPerHour?: number;
   variants: { key: string; value: unknown }[];
   trackedGoals?: string[];
   goalSettings?: GoalSettingInput[];
@@ -80,6 +81,7 @@ export default function FlagModal({
   const [minImpressionsBeforeOptimization, setMinImpressionsBeforeOptimization] = useState(100);
   const [minConversionsBeforeOptimization, setMinConversionsBeforeOptimization] = useState(10);
   const [minRuntimeDaysBeforeOptimization, setMinRuntimeDaysBeforeOptimization] = useState(0);
+  const [maxRepeatableConversionsPerUserPerHour, setMaxRepeatableConversionsPerUserPerHour] = useState(10);
   const [variants, setVariants] = useState<VariantInput[]>([
     { key: "control", value: "false" },
     { key: "variant_b", value: "true" },
@@ -101,6 +103,7 @@ export default function FlagModal({
         flag.minConversionsBeforeOptimization !== undefined ? flag.minConversionsBeforeOptimization : 10
       );
       setMinRuntimeDaysBeforeOptimization(flag.minRuntimeDaysBeforeOptimization || 0);
+      setMaxRepeatableConversionsPerUserPerHour(flag.maxRepeatableConversionsPerUserPerHour ?? 10);
       setVariants(
         (flag.variants || []).map((variant) => ({
           key: variant.key,
@@ -130,6 +133,7 @@ export default function FlagModal({
     setMinImpressionsBeforeOptimization(100);
     setMinConversionsBeforeOptimization(10);
     setMinRuntimeDaysBeforeOptimization(0);
+    setMaxRepeatableConversionsPerUserPerHour(10);
     setVariants([
       { key: "control", value: "false" },
       { key: "variant_b", value: "true" },
@@ -265,6 +269,7 @@ export default function FlagModal({
         minImpressionsBeforeOptimization,
         minConversionsBeforeOptimization,
         minRuntimeDaysBeforeOptimization,
+        maxRepeatableConversionsPerUserPerHour,
         variants: normalizedVariants,
         goalSettings: filteredGoalSettings,
         targetingRules: filteredTargetingRules,
@@ -377,6 +382,19 @@ export default function FlagModal({
               placeholder="e.g. 7"
               className="mt-1 block w-full border rounded px-2 py-1"
             />
+          </label>
+
+          <label className="block">
+            <div className="text-sm text-gray-600">Max repeatable conversions / user / hour</div>
+            <input
+              type="number"
+              min={0}
+              value={maxRepeatableConversionsPerUserPerHour}
+              onChange={(e) => setMaxRepeatableConversionsPerUserPerHour(Math.max(0, Number(e.target.value) || 0))}
+              placeholder="10 (0 = no cap)"
+              className="mt-1 block w-full border rounded px-2 py-1"
+            />
+            <div className="text-xs text-gray-500 mt-0.5">Extra conversions are dropped. 0 = no cap.</div>
           </label>
         </div>
 

@@ -1,0 +1,54 @@
+import crypto from "crypto";
+import { Request, Response } from "express";
+import rateLimit from "express-rate-limit";
+import { RedisStore } from "rate-limit-redis";
+import { redis } from "../utils/redis";
+
+// Limits for the public /v1/* SDK endpoints, per minute. Read on every request so they can be
+// tuned with environment variables without code changes.
+const DEFAULT_LIMIT_PER_IP = 600;
+const DEFAULT_LIMIT_PER_API_KEY = 6000;
+
+const readLimit = (envName: string, fallback: number) => {
+  const value = Number(process.env[envName]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
+
+// Tests get their own key space so counters never leak between runs or into a dev server
+const prefixBase =
+  process.env.NODE_ENV === "test" ? `flagpilot:rl:test:${process.pid}` : "flagpilot:rl";
+
+const makeStore = (name: string) =>
+  new RedisStore({
+    prefix: `${prefixBase}:${name}:`,
+    sendCommand: (...args: string[]) => redis.sendCommand(args),
+  });
+
+const tooManyRequests = (_req: Request, res: Response) => {
+  res.status(429).json({ error: "Too many requests, please slow down and retry later." });
+};
+
+/** Per client IP. Behind a proxy/load balancer set TRUST_PROXY so req.ip is the real client. */
+export const flagpilotIpLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: () => readLimit("FLAGPILOT_RATE_LIMIT_PER_IP", DEFAULT_LIMIT_PER_IP),
+  store: makeStore("ip"),
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  passOnStoreError: true, // never block SDK traffic because Redis is unavailable
+  handler: tooManyRequests,
+});
+
+/** Per project API key, so one leaked key can't flood the system from many IPs. */
+export const flagpilotApiKeyLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: () => readLimit("FLAGPILOT_RATE_LIMIT_PER_KEY", DEFAULT_LIMIT_PER_API_KEY),
+  keyGenerator: (req: Request) =>
+    crypto.createHash("sha256").update(String(req.header("x-api-key"))).digest("hex").slice(0, 32),
+  skip: (req: Request) => !req.header("x-api-key"),
+  store: makeStore("key"),
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  passOnStoreError: true,
+  handler: tooManyRequests,
+});
