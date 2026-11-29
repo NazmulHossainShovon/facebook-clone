@@ -983,4 +983,320 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       expect(resFR.body.variant).toBe("control");
     });
   });
+
+  describe("Ending Experiments & Declaring Winners (Rollout Strategies)", () => {
+    let flagOption1Id: string;
+    let flagOption2Id: string;
+
+    it("should allow declaring a winner with Option 1 (show winner to everyone)", async () => {
+      // 1. Create active flag
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "winner_option1_test",
+          minImpressionsBeforeOptimization: 10,
+          variants: [
+            { key: "control", value: "Old Button" },
+            { key: "variant_b", value: "Winning Green Button" },
+          ],
+        });
+
+      expect(resCreate.status).toBe(201);
+      flagOption1Id = resCreate.body._id;
+
+      // 2. User initially receives control assignment
+      await FlagpilotEvaluationLog.create({
+        flag: flagOption1Id,
+        userId: "user_saw_control_earlier",
+        variantKey: "control",
+        goalEvent: "btn_click",
+      });
+
+      // 3. Bob cannot declare winner (Unauthorized)
+      const resBob = await request(app)
+        .post(`/api/flagpilot/flags/${flagOption1Id}/declare-winner`)
+        .set("Authorization", `Bearer ${tokenB}`)
+        .send({ winningVariantKey: "variant_b", rolloutStrategy: "all" });
+      expect(resBob.status).toBe(403);
+
+      // 4. Alice declares variant_b as winner with Option 1 ("all")
+      const resDeclare = await request(app)
+        .post(`/api/flagpilot/flags/${flagOption1Id}/declare-winner`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          winningVariantKey: "variant_b",
+          rolloutStrategy: "all",
+        });
+
+      expect(resDeclare.status).toBe(200);
+      expect(resDeclare.body.status).toBe("completed");
+      expect(resDeclare.body.winningVariantKey).toBe("variant_b");
+      expect(resDeclare.body.rolloutStrategy).toBe("all");
+      expect(resDeclare.body).toHaveProperty("completedAt");
+      expect(resDeclare.body.variants[1].currentWeight).toBe(1);
+      expect(resDeclare.body.variants[0].currentWeight).toBe(0);
+
+      // 5. Existing user who was assigned control is now switched to winning variant
+      const resReturningUser = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "user_saw_control_earlier")
+        .send({ flagKey: "winner_option1_test", goalEvent: "btn_click" });
+
+      expect(resReturningUser.status).toBe(200);
+      expect(resReturningUser.body.variant).toBe("variant_b");
+      expect(resReturningUser.body.value).toBe("Winning Green Button");
+      expect(resReturningUser.body.completed).toBe(true);
+
+      // 6. Brand new user also receives winning variant
+      const resNewUser = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "brand_new_user_xyz")
+        .send({ flagKey: "winner_option1_test", goalEvent: "btn_click" });
+
+      expect(resNewUser.status).toBe(200);
+      expect(resNewUser.body.variant).toBe("variant_b");
+      expect(resNewUser.body.value).toBe("Winning Green Button");
+    });
+
+    it("should allow declaring a winner with Option 2 (keep existing assignments)", async () => {
+      // 1. Create flag
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "winner_option2_test",
+          minImpressionsBeforeOptimization: 10,
+          variants: [
+            { key: "control", value: "Old Experience" },
+            { key: "variant_b", value: "New Winner Experience" },
+          ],
+        });
+
+      expect(resCreate.status).toBe(201);
+      flagOption2Id = resCreate.body._id;
+
+      // 2. Pre-assign user_keep_old to control
+      await FlagpilotEvaluationLog.create({
+        flag: flagOption2Id,
+        userId: "user_keep_old",
+        variantKey: "control",
+        goalEvent: "btn_click",
+      });
+
+      // 3. Declare variant_b as winner with Option 2 ("preserve_existing")
+      const resDeclare = await request(app)
+        .post(`/api/flagpilot/flags/${flagOption2Id}/declare-winner`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          winningVariantKey: "variant_b",
+          rolloutStrategy: "preserve_existing",
+        });
+
+      expect(resDeclare.status).toBe(200);
+      expect(resDeclare.body.status).toBe("completed");
+      expect(resDeclare.body.rolloutStrategy).toBe("preserve_existing");
+
+      // 4. Returning user keeps their original assignment ("control")
+      const resReturning = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "user_keep_old")
+        .send({ flagKey: "winner_option2_test", goalEvent: "btn_click" });
+
+      expect(resReturning.status).toBe(200);
+      expect(resReturning.body.variant).toBe("control");
+      expect(resReturning.body.value).toBe("Old Experience");
+      expect(resReturning.body.rolloutStrategy).toBe("preserve_existing");
+
+      // 5. Brand new user receives the declared winning variant ("variant_b")
+      const resNew = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "user_brand_new_123")
+        .send({ flagKey: "winner_option2_test", goalEvent: "btn_click" });
+
+      expect(resNew.status).toBe(200);
+      expect(resNew.body.variant).toBe("variant_b");
+      expect(resNew.body.value).toBe("New Winner Experience");
+    });
+
+    it("should attribute delayed conversions on completed experiments while keeping live weights frozen", async () => {
+      const flagBefore = await FlagpilotFeatureFlag.findById(flagOption2Id).lean();
+      const controlConversionsBefore = flagBefore?.variants[0].conversions || 0;
+
+      // Returning user converts
+      const resTrack = await request(app)
+        .post("/api/flagpilot/v1/track")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "user_keep_old")
+        .send({ eventName: "btn_click" });
+
+      expect(resTrack.status).toBe(200);
+      expect(resTrack.body.status).toBe("queued");
+
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      const flagAfter = await FlagpilotFeatureFlag.findById(flagOption2Id).lean();
+      // Conversions incremented on the historical variant
+      expect(flagAfter?.variants[0].conversions).toBe(controlConversionsBefore + 1);
+
+      // Live weights are frozen at 100% rollout for winner
+      expect(flagAfter?.variants[1].currentWeight).toBe(1);
+      expect(flagAfter?.variants[0].currentWeight).toBe(0);
+    });
+
+    it("should reject declaring a winner on a flag that is already completed or archived", async () => {
+      const resAgain = await request(app)
+        .post(`/api/flagpilot/flags/${flagOption2Id}/declare-winner`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ winningVariantKey: "control", rolloutStrategy: "all" });
+      expect(resAgain.status).toBe(409);
+
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "winner_archived_test",
+          status: "archived",
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      expect(resCreate.status).toBe(201);
+
+      const resArchived = await request(app)
+        .post(`/api/flagpilot/flags/${resCreate.body._id}/declare-winner`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ winningVariantKey: "variant_b" });
+      expect(resArchived.status).toBe(409);
+
+      // Evaluate still treats the archived flag as inactive
+      const resEval = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "someone_new")
+        .send({ flagKey: "winner_archived_test", goalEvent: "btn_click" });
+      expect(resEval.status).toBe(404);
+    });
+
+    it("should not let PUT complete a flag, reopen it, change its variants, or unfreeze its weights", async () => {
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "winner_put_guard_test",
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      const flagId = resCreate.body._id;
+
+      // Completing via PUT is rejected
+      const resPutComplete = await request(app)
+        .put(`/api/flagpilot/flags/${flagId}`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ status: "completed" });
+      expect(resPutComplete.status).toBe(400);
+
+      // Give the flag enough data that the PUT handler's optimizer gate would otherwise fire
+      await FlagpilotFeatureFlag.updateOne(
+        { _id: flagId },
+        {
+          $set: {
+            minImpressionsBeforeOptimization: 1,
+            minConversionsBeforeOptimization: 0,
+            "variants.0.impressions": 100,
+            "variants.0.conversions": 50,
+            "variants.1.impressions": 100,
+            "variants.1.conversions": 1,
+          },
+        }
+      );
+
+      await request(app)
+        .post(`/api/flagpilot/flags/${flagId}/declare-winner`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ winningVariantKey: "variant_b" })
+        .expect(200);
+
+      // Reopening is rejected
+      const resReopen = await request(app)
+        .put(`/api/flagpilot/flags/${flagId}`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ status: "active" });
+      expect(resReopen.status).toBe(400);
+
+      // Changing variants is rejected
+      const resVariants = await request(app)
+        .put(`/api/flagpilot/flags/${flagId}`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ variants: [{ key: "control", value: "A" }] });
+      expect(resVariants.status).toBe(400);
+
+      // A harmless edit (the dashboard form resubmits unchanged variants + status) keeps weights frozen
+      const resDesc = await request(app)
+        .put(`/api/flagpilot/flags/${flagId}`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          description: "Wrapped up",
+          status: "completed",
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      expect(resDesc.status).toBe(200);
+      expect(resDesc.body.description).toBe("Wrapped up");
+      expect(resDesc.body.variants[0].currentWeight).toBe(0);
+      expect(resDesc.body.variants[1].currentWeight).toBe(1);
+
+      // Archiving a completed flag is allowed
+      const resArchive = await request(app)
+        .put(`/api/flagpilot/flags/${flagId}`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ status: "archived" });
+      expect(resArchive.status).toBe(200);
+      expect(resArchive.body.status).toBe("archived");
+    });
+
+    it("should not lose conversion counts recorded before declare-winner saves", async () => {
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "winner_race_test",
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      const flagId = resCreate.body._id;
+
+      // Simulate declare-winner's read happening, then a concurrent /v1/track increment, then its save
+      const staleDoc = await FlagpilotFeatureFlag.findById(flagId);
+      await FlagpilotFeatureFlag.updateOne(
+        { _id: flagId, "variants.key": "control" },
+        { $inc: { "variants.$.conversions": 1 } }
+      );
+      for (const v of staleDoc!.variants) {
+        v.currentWeight = v.key === "variant_b" ? 1 : 0;
+      }
+      staleDoc!.status = "completed";
+      await staleDoc!.save();
+
+      const after = await FlagpilotFeatureFlag.findById(flagId).lean();
+      expect(after?.variants[0].conversions).toBe(1);
+      expect(after?.variants[1].currentWeight).toBe(1);
+    });
+  });
 });

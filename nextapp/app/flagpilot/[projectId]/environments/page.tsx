@@ -16,7 +16,8 @@ type Flag = {
   _id: string;
   key: string;
   description?: string;
-  status: "active" | "paused" | "archived";
+  status: "active" | "paused" | "archived" | "completed";
+  winningVariantKey?: string;
   trackedGoals: string[];
   variants: Variant[];
 };
@@ -101,7 +102,26 @@ export default function ProjectFlagsPage() {
                 </a>
                 {flag.description && <div className="text-sm text-gray-600">{flag.description}</div>}
               </td>
-              <td className="p-2 text-center capitalize">{flag.status}</td>
+              <td className="p-2 text-center">
+                <span
+                  className={`text-xs px-2 py-0.5 rounded-full font-semibold uppercase tracking-wider ${
+                    flag.status === "completed"
+                      ? "bg-emerald-100 text-emerald-800"
+                      : flag.status === "active"
+                      ? "bg-blue-100 text-blue-800"
+                      : flag.status === "paused"
+                      ? "bg-amber-100 text-amber-800"
+                      : "bg-gray-100 text-gray-800"
+                  }`}
+                >
+                  {flag.status}
+                </span>
+                {flag.winningVariantKey && (
+                  <div className="text-[11px] text-emerald-700 font-bold mt-0.5">
+                    🏆 {flag.winningVariantKey}
+                  </div>
+                )}
+              </td>
               <td className="p-2 text-center">
                 {flag.trackedGoals?.length ? flag.trackedGoals.join(", ") : "None yet"}
               </td>

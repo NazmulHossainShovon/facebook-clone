@@ -22,7 +22,7 @@ type Flag = {
   _id?: string;
   key: string;
   description?: string;
-  status: "active" | "paused" | "archived";
+  status: "active" | "paused" | "archived" | "completed";
   minImpressionsBeforeOptimization: number;
   minConversionsBeforeOptimization?: number;
   minRuntimeDaysBeforeOptimization?: number;
@@ -76,7 +76,7 @@ export default function FlagModal({
   const [displayName, setDisplayName] = useState("");
   const [key, setKey] = useState("");
   const [description, setDescription] = useState("");
-  const [status, setStatus] = useState<"active" | "paused" | "archived">("active");
+  const [status, setStatus] = useState<"active" | "paused" | "archived" | "completed">("active");
   const [minImpressionsBeforeOptimization, setMinImpressionsBeforeOptimization] = useState(100);
   const [minConversionsBeforeOptimization, setMinConversionsBeforeOptimization] = useState(10);
   const [minRuntimeDaysBeforeOptimization, setMinRuntimeDaysBeforeOptimization] = useState(0);
@@ -327,12 +327,21 @@ export default function FlagModal({
             <div className="text-sm text-gray-600">Status</div>
             <select
               value={status}
-              onChange={(e) => setStatus(e.target.value as "active" | "paused" | "archived")}
+              onChange={(e) => setStatus(e.target.value as "active" | "paused" | "archived" | "completed")}
               className="mt-1 block w-full border rounded px-2 py-1"
             >
-              <option value="active">Active</option>
-              <option value="paused">Paused</option>
-              <option value="archived">Archived</option>
+              {flag?.status === "completed" ? (
+                <>
+                  <option value="completed">Completed</option>
+                  <option value="archived">Archived</option>
+                </>
+              ) : (
+                <>
+                  <option value="active">Active</option>
+                  <option value="paused">Paused</option>
+                  <option value="archived">Archived</option>
+                </>
+              )}
             </select>
           </label>
 

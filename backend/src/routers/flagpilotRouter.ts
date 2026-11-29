@@ -359,6 +359,34 @@ router.put("/flags/:id", isAuth, async (req, res) => {
       return res.status(403).json({ error: "Unauthorized access to project" });
     }
 
+    // Completion is owned by the declare-winner endpoint, which also sets the winner and freezes weights
+    const requestedStatus = req.body?.status;
+    if (requestedStatus === "completed" && flagToUpdate.status !== "completed") {
+      return res.status(400).json({
+        error: "Use POST /flags/:id/declare-winner to complete an experiment",
+      });
+    }
+
+    if (flagToUpdate.status === "completed") {
+      if (requestedStatus !== undefined && requestedStatus !== "completed" && requestedStatus !== "archived") {
+        return res.status(400).json({ error: "A completed experiment can only be archived" });
+      }
+      if (Array.isArray(req.body?.variants)) {
+        // The dashboard edit form always resubmits variants; accept that as long as nothing actually changed
+        const incoming = req.body.variants as CreateVariantInput[];
+        const unchanged =
+          incoming.length === flagToUpdate.variants.length &&
+          incoming.every((iv) => {
+            const existing = flagToUpdate.variants.find((v) => v.key === (iv.key || "").trim());
+            return existing && JSON.stringify(existing.value) === JSON.stringify(iv.value);
+          });
+        if (!unchanged) {
+          return res.status(400).json({ error: "Variants of a completed experiment cannot be changed" });
+        }
+        delete req.body.variants;
+      }
+    }
+
     const update: Record<string, unknown> = {};
     const allowed = [
       "description",
@@ -407,6 +435,7 @@ router.put("/flags/:id", isAuth, async (req, res) => {
     const minRuntimeDays = flag.minRuntimeDaysBeforeOptimization || 0;
 
     if (
+      flag.status === "active" &&
       isKeysSetIdentical &&
       totalImpressions >= flag.minImpressionsBeforeOptimization &&
       totalConversions >= minConversions &&
@@ -424,6 +453,59 @@ router.put("/flags/:id", isAuth, async (req, res) => {
     }
 
     return res.status(500).json({ error: "failed to update flag" });
+  }
+});
+
+// Declare winner endpoint to finalize an experiment and choose rollout strategy
+router.post("/flags/:id/declare-winner", isAuth, async (req, res) => {
+  try {
+    const flag = await FlagpilotFeatureFlag.findById(req.params.id);
+    if (!flag) {
+      return res.status(404).json({ error: "flag not found" });
+    }
+
+    const project = await FlagpilotProject.findOne({ _id: flag.project, orgId: req.user!._id }).lean();
+    if (!project) {
+      return res.status(403).json({ error: "Unauthorized access to project" });
+    }
+
+    const { winningVariantKey, rolloutStrategy } = req.body;
+    if (!winningVariantKey) {
+      return res.status(400).json({ error: "winningVariantKey is required" });
+    }
+
+    if (flag.status !== "active" && flag.status !== "paused") {
+      return res.status(409).json({
+        error: `Cannot declare a winner on a flag with status '${flag.status}'`,
+      });
+    }
+
+    const matchedVariant = flag.variants.find((v) => v.key === winningVariantKey);
+    if (!matchedVariant) {
+      return res.status(400).json({ error: `Variant '${winningVariantKey}' not found in flag variants` });
+    }
+
+    const validStrategy = rolloutStrategy === "preserve_existing" ? "preserve_existing" : "all";
+
+    // Freeze live traffic weights to 100% for the winning variant and 0% for others.
+    // Mutate in place so Mongoose only $sets each variant's currentWeight, leaving
+    // impressions/conversions untouched (avoids clobbering concurrent /v1/track $inc's).
+    for (const v of flag.variants) {
+      v.currentWeight = v.key === winningVariantKey ? 1 : 0;
+    }
+
+    flag.status = "completed";
+    flag.winningVariantKey = winningVariantKey;
+    flag.rolloutStrategy = validStrategy;
+    flag.completedAt = new Date();
+
+    await flag.save();
+    return res.json(flag);
+  } catch (err: unknown) {
+    if (err instanceof Error) {
+      return res.status(400).json({ error: err.message });
+    }
+    return res.status(500).json({ error: "failed to declare winner" });
   }
 });
 
@@ -518,7 +600,7 @@ router.post("/v1/evaluate", async (req, res) => {
     const flag = await FlagpilotFeatureFlag.findOne({
       project: project._id,
       key: flagKey,
-      status: "active",
+      status: { $in: ["active", "completed"] },
     });
 
     if (!flag) {
@@ -532,6 +614,58 @@ router.post("/v1/evaluate", async (req, res) => {
 
     if (created) {
       res.setHeader("Set-Cookie", buildCookieHeader(anonUserId));
+    }
+
+    // Handle Completed Experiment Rollout
+    if (flag.status === "completed") {
+      const winningVariant =
+        flag.variants.find((v) => v.key === flag.winningVariantKey) || flag.variants[0];
+
+      if (flag.rolloutStrategy === "preserve_existing") {
+        // Option 2: Returning users keep their existing assigned variant
+        let existingLog = userId
+          ? await FlagpilotEvaluationLog.findOne({
+              flag: flag._id,
+              userId,
+              goalEvent,
+            }).lean()
+          : null;
+
+        if (!existingLog && anonUserId) {
+          existingLog = await FlagpilotEvaluationLog.findOne({
+            flag: flag._id,
+            $or: [{ userId: anonUserId }, { anonUserId: anonUserId }],
+            goalEvent,
+          }).lean();
+        }
+
+        if (existingLog) {
+          const matchedKey = existingLog.variantKey;
+          const historicalVariant = flag.variants.find((v) => v.key === matchedKey);
+          if (historicalVariant) {
+            return res.json({
+              variant: historicalVariant.key,
+              value: historicalVariant.value,
+              anonUserId,
+              userId: userId || existingLog.userId,
+              completed: true,
+              winningVariant: winningVariant.key,
+              rolloutStrategy: "preserve_existing",
+            });
+          }
+        }
+      }
+
+      // Option 1 ("all") OR new users under Option 2: Return winning variant
+      return res.json({
+        variant: winningVariant.key,
+        value: winningVariant.value,
+        anonUserId,
+        userId,
+        completed: true,
+        winningVariant: winningVariant.key,
+        rolloutStrategy: flag.rolloutStrategy || "all",
+      });
     }
 
     // Check Audience Targeting Rules: if visitor does not match rules, serve default control without enrolling in experiment
@@ -668,7 +802,7 @@ router.post("/v1/track", async (req, res) => {
     const matchingFlags = await FlagpilotFeatureFlag.find({
       project: project._id,
       trackedGoals: eventName,
-      status: { $in: ["active", "archived", "paused"] },
+      status: { $in: ["active", "archived", "paused", "completed"] },
     });
 
     for (const flag of matchingFlags) {

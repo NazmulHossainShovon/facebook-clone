@@ -174,6 +174,20 @@ const { value } = useFlag(
 
 The SDK automatically merges `defaultAttributes` + `identifiedAttributes` + `evaluationAttributes` into a single dynamic context payload for seamless backend segmentation and analysis.
 
+## Ending Experiments & Declaring Winners
+
+When an experiment has run its course, you can finalize it directly from the Flagpilot Dashboard by clicking **"Declare Winner"**:
+
+1. **Select the Winning Variant**: Choose which variant wins the experiment based on conversion data, business strategy, or user feedback.
+2. **Choose the Rollout Strategy**:
+   * **Option 1: Show winner to everyone (Recommended Default)**: Both returning visitors and brand-new visitors immediately receive the winning variant (100% rollout). Recommended for button texts, banners, colors, and layout changes.
+   * **Option 2: Keep existing assignments**: Existing users preserve their original assigned variant to prevent sudden jarring changes. Only new visitors receive the declared winning variant.
+3. **Statistical Freeze & Attribution**:
+   * Auto-optimization stops and live traffic weights are frozen.
+   * Status transitions to `completed`.
+   * **Historical data is never deleted:** Impressions, conversions, and traffic distributions remain visible in the dashboard summary.
+   * **Delayed conversion attribution continues:** Users exposed prior to completion still have their conversions counted toward the historical record.
+
 ## Backend API Endpoints Reference
 
 Public client SDK endpoints (authenticated via `x-api-key` header):

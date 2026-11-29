@@ -1,6 +1,6 @@
 import mongoose, { Document, Schema } from "mongoose";
 
-export type FlagStatus = "active" | "paused" | "archived";
+export type FlagStatus = "active" | "paused" | "archived" | "completed";
 
 export interface IFlagpilotVariant {
   key: string;
@@ -26,6 +26,9 @@ export interface IFlagpilotFeatureFlag extends Document {
   key: string;
   description?: string;
   status: FlagStatus;
+  winningVariantKey?: string;
+  rolloutStrategy?: "all" | "preserve_existing";
+  completedAt?: Date;
   trackedGoals: string[];
   goalSettings?: IFlagpilotGoalSetting[];
   targetingRules?: IFlagpilotTargetingRule[];
@@ -81,7 +84,14 @@ const flagpilotFeatureFlagSchema = new Schema<IFlagpilotFeatureFlag>({
     },
   },
   description: { type: String },
-  status: { type: String, enum: ["active", "paused", "archived"], default: "active" },
+  status: {
+    type: String,
+    enum: ["active", "paused", "archived", "completed"],
+    default: "active",
+  },
+  winningVariantKey: { type: String },
+  rolloutStrategy: { type: String, enum: ["all", "preserve_existing"] },
+  completedAt: { type: Date },
   trackedGoals: [{ type: String }],
   goalSettings: { type: [goalSettingSchema], default: [] },
   targetingRules: { type: [targetingRuleSchema], default: [] },
