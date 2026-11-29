@@ -4,13 +4,13 @@ import mongoose from "mongoose";
 import { FlagpilotProject } from "../models/flagpilotProjectModel";
 import {
   FlagpilotFeatureFlag,
-  IFlagpilotFeatureFlag,
   IFlagpilotTargetingRule,
   IFlagpilotVariant,
 } from "../models/flagpilotFeatureFlagModel";
 import { FlagpilotEvaluationLog } from "../models/flagpilotEvaluationLogModel";
 import { FlagpilotTrackedEvent } from "../models/flagpilotTrackedEventModel";
-import { calculateThompsonWeights } from "../lib/mab";
+import { recalculateFlagWeights } from "../services/flagpilotTrackService";
+import { flagpilotTrackQueue } from "../queues/flagpilotTrackQueue";
 import { isAuth } from "../utils";
 
 const router = express.Router();
@@ -179,25 +179,6 @@ function selectWeightedVariant(variants: IFlagpilotVariant[]): IFlagpilotVariant
     }
   }
   return variants[variants.length - 1];
-}
-
-export async function recalculateFlagWeights(flag: IFlagpilotFeatureFlag): Promise<void> {
-  const newWeights = calculateThompsonWeights(flag.variants);
-
-  // Only $set each variant's currentWeight (matched by key) so impressions/conversions
-  // incremented concurrently by /v1/evaluate and /v1/track are never overwritten.
-  const $set: Record<string, number> = {};
-  const arrayFilters: Record<string, string>[] = [];
-  flag.variants.forEach((variant, i) => {
-    const weight = newWeights[variant.key];
-    if (weight === undefined) return;
-    $set[`variants.$[w${i}].currentWeight`] = weight;
-    arrayFilters.push({ [`w${i}.key`]: variant.key });
-  });
-
-  if (arrayFilters.length === 0) return;
-
-  await FlagpilotFeatureFlag.updateOne({ _id: flag._id }, { $set }, { arrayFilters });
 }
 
 router.post("/projects", isAuth, async (req, res) => {
@@ -795,7 +776,7 @@ router.post("/v1/evaluate", async (req, res) => {
 router.post("/v1/track", async (req, res) => {
   try {
     const apiKey = req.header("x-api-key");
-    const { eventName, userId: bodyUserId, eventId, attributes } = req.body;
+    const { eventName, userId: bodyUserId, eventId } = req.body;
     const headerUserId = req.header("x-user-id") || undefined;
     const userId = bodyUserId || headerUserId;
     const anonUserId = getExistingAnonymousUserId(req);
@@ -811,100 +792,40 @@ router.post("/v1/track", async (req, res) => {
       return res.status(401).json({ error: "Invalid API Key" });
     }
 
-    res.status(200).json({ status: "queued" });
-
-    // Idempotency: Protect against automatic retry duplicates of the exact same network request
-    if (eventId) {
+    // Idempotency: protect against automatic retry duplicates of the exact same network request.
+    // Scoped per project so two customers' event ids can never collide.
+    const idempotencyKey = eventId ? `${project._id}:${eventId}` : null;
+    if (idempotencyKey) {
       try {
-        await FlagpilotTrackedEvent.create({ eventId });
+        await FlagpilotTrackedEvent.create({ eventId: idempotencyKey });
       } catch (err: any) {
         if (err.code === 11000) {
-          // Silent skip duplicate retries
-          return;
+          // Already accepted earlier; acknowledge without enqueueing again
+          return res.status(200).json({ status: "queued" });
         }
         throw err;
       }
     }
 
-    const matchingFlags = await FlagpilotFeatureFlag.find({
-      project: project._id,
-      trackedGoals: eventName,
-      status: { $in: ["active", "archived", "paused", "completed"] },
-    });
-
-    for (const flag of matchingFlags) {
-      const setting = flag.goalSettings?.find((gs) => gs.eventName === eventName);
-      const isRepeatable = setting?.type === "repeatable";
-
-      const query: Record<string, any> = {
-        flag: flag._id,
-        $or: [
-          { userId: { $in: userIdsToMatch } },
-          { anonUserId: { $in: userIdsToMatch } },
-        ],
-        goalEvent: eventName,
-      };
-
-      // Unique goals only convert once (from false to true)
-      if (!isRepeatable) {
-        query.converted = false;
+    try {
+      await flagpilotTrackQueue.add("track", {
+        projectId: String(project._id),
+        eventName,
+        userIdsToMatch,
+      });
+    } catch (err) {
+      // Release the idempotency marker so the client's retry of this event is not dropped
+      if (idempotencyKey) {
+        await FlagpilotTrackedEvent.deleteOne({ eventId: idempotencyKey }).catch(() => {});
       }
-
-      const evalLog = await FlagpilotEvaluationLog.findOneAndUpdate(
-        query,
-        { $set: { converted: true } },
-        { new: true }
-      );
-
-      if (!evalLog) {
-        continue;
-      }
-
-      await FlagpilotFeatureFlag.updateOne(
-        { _id: flag._id, "variants.key": evalLog.variantKey },
-        { $inc: { "variants.$.conversions": 1 } }
-      );
-
-      const updatedFlag = await FlagpilotFeatureFlag.findById(flag._id);
-      if (!updatedFlag) {
-        continue;
-      }
-
-      const totalImpressions = updatedFlag.variants.reduce(
-        (sum, variant) => sum + variant.impressions,
-        0
-      );
-      const totalConversions = updatedFlag.variants.reduce(
-        (sum, variant) => sum + variant.conversions,
-        0
-      );
-      const minConversions =
-        updatedFlag.minConversionsBeforeOptimization !== undefined
-          ? updatedFlag.minConversionsBeforeOptimization
-          : 10;
-      const elapsedDays =
-        (Date.now() - new Date(updatedFlag.createdAt).getTime()) / (1000 * 60 * 60 * 24);
-      const minRuntimeDays = updatedFlag.minRuntimeDaysBeforeOptimization || 0;
-
-      // Only recalculate live traffic weights if:
-      // 1. The experiment is still "active"
-      // 2. Minimum impressions threshold is met
-      // 3. Minimum conversions threshold is met (preventing early winner bias)
-      // 4. Minimum runtime in days has elapsed (preventing day-of-week seasonality traps)
-      if (
-        flag.status === "active" &&
-        totalImpressions >= updatedFlag.minImpressionsBeforeOptimization &&
-        totalConversions >= minConversions &&
-        elapsedDays >= minRuntimeDays
-      ) {
-        await recalculateFlagWeights(updatedFlag);
-      }
+      console.error("Flagpilot track enqueue failed", err);
+      return res.status(503).json({ error: "Event could not be queued, please retry" });
     }
+
+    return res.status(200).json({ status: "queued" });
   } catch (error) {
     console.error("Flagpilot track failed", error);
-    if (!res.headersSent) {
-      res.status(500).json({ error: "failed to track event" });
-    }
+    return res.status(500).json({ error: "failed to track event" });
   }
 });
 

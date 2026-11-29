@@ -5,7 +5,14 @@ import { generateToken } from "../utils";
 import { FlagpilotProject } from "../models/flagpilotProjectModel";
 import { FlagpilotFeatureFlag } from "../models/flagpilotFeatureFlagModel";
 import { FlagpilotEvaluationLog } from "../models/flagpilotEvaluationLogModel";
-import { recalculateFlagWeights } from "../routers/flagpilotRouter";
+import * as trackService from "../services/flagpilotTrackService";
+import { recalculateFlagWeights } from "../services/flagpilotTrackService";
+import {
+  startFlagpilotTrackWorker,
+  waitForFlagpilotTrackQueueIdle,
+  closeFlagpilotTrackQueue,
+  flagpilotTrackQueue,
+} from "../queues/flagpilotTrackQueue";
 
 describe("Flagpilot API Endpoints Integration Tests", () => {
   // Suppress console.log output during test execution to keep output clean
@@ -51,9 +58,13 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
     if (mongoose.connection.db) {
       await mongoose.connection.db.dropDatabase();
     }
+
+    startFlagpilotTrackWorker();
   }, 30000);
 
   afterAll(async () => {
+    await closeFlagpilotTrackQueue();
+
     // Clean/drop the entire test database completely after testing
     if (mongoose.connection.readyState !== 0 && mongoose.connection.db) {
       await mongoose.connection.db.dropDatabase();
@@ -269,7 +280,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       expect(resTrack.body.status).toBe("queued");
 
       // Small tick delay to let background async promises finish updating DB weights
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await waitForFlagpilotTrackQueueIdle();
 
       // 4. Verify flag has non-equal weights now (it self-optimized!)
       const updatedFlag = await FlagpilotFeatureFlag.findById(flagIdAlice);
@@ -322,7 +333,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
           eventName: "bias_event",
         });
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await waitForFlagpilotTrackQueueIdle();
 
       // Verify weights remained evenly balanced (50/50) because conversions threshold was NOT reached!
       const flagCheck = await FlagpilotFeatureFlag.findById(testFlagId);
@@ -371,7 +382,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
           .send({ eventName: "season_event" });
       }
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await waitForFlagpilotTrackQueueIdle();
 
       // Despite meeting impressions and conversions, weights should NOT have shifted because 7 days have NOT passed!
       const flagCheck = await FlagpilotFeatureFlag.findById(testFlagId);
@@ -566,7 +577,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       expect(resTrack.status).toBe(200);
       expect(resTrack.body.status).toBe("queued");
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await waitForFlagpilotTrackQueueIdle();
 
       const updatedLog = await FlagpilotEvaluationLog.findOne({
         flag: flagIdAlice,
@@ -639,7 +650,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
         .set("x-anon-user-id", anonId)
         .send({ eventName: "signup_completed" });
 
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await waitForFlagpilotTrackQueueIdle();
 
       let flagAfter = await FlagpilotFeatureFlag.findById(flagId).lean();
       const matchedIdx = flagAfter?.variants.findIndex((v) => v.key === variantKey) ?? -1;
@@ -652,7 +663,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
         .set("x-anon-user-id", anonId)
         .send({ eventName: "signup_completed" });
 
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await waitForFlagpilotTrackQueueIdle();
 
       flagAfter = await FlagpilotFeatureFlag.findById(flagId).lean();
       expect(flagAfter?.variants[matchedIdx].conversions).toBe((flagBefore?.variants[matchedIdx].conversions || 0) + 1);
@@ -677,7 +688,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
         .set("x-anon-user-id", anonId)
         .send({ eventName: "purchase_completed" });
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await waitForFlagpilotTrackQueueIdle();
 
       const flagAfter = await FlagpilotFeatureFlag.findById(flagId).lean();
       expect(flagAfter?.variants[matchedIdx].conversions).toBe((flagBefore?.variants[matchedIdx].conversions || 0) + 2);
@@ -704,7 +715,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
         .set("x-anon-user-id", anonId)
         .send({ eventName: "purchase_completed", eventId: dupEventId });
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await waitForFlagpilotTrackQueueIdle();
 
       const flagAfter = await FlagpilotFeatureFlag.findById(flagId).lean();
       // Should only increment conversions by 1 instead of 2!
@@ -762,7 +773,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       expect(trackRes.status).toBe(200);
       expect(trackRes.body.status).toBe("queued");
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await waitForFlagpilotTrackQueueIdle();
 
       // 4. Verify conversion was accurately attributed to the archived flag and assigned variant
       const flagAfterConversion = await FlagpilotFeatureFlag.findById(flagId).lean();
@@ -1140,7 +1151,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       expect(resTrack.status).toBe(200);
       expect(resTrack.body.status).toBe("queued");
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await waitForFlagpilotTrackQueueIdle();
 
       const flagAfter = await FlagpilotFeatureFlag.findById(flagOption2Id).lean();
       // Conversions incremented on the historical variant
@@ -1382,6 +1393,92 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       // Weights were still recalculated, favouring the clearly better control
       expect(after!.variants[0].currentWeight).toBeGreaterThan(after!.variants[1].currentWeight);
       expect(after!.variants[0].currentWeight + after!.variants[1].currentWeight).toBeCloseTo(1, 5);
+    });
+  });
+
+  describe("Durable Conversion Tracking (BullMQ)", () => {
+    let flagId: string;
+    const user = "queue_user_1";
+
+    beforeAll(async () => {
+      const resCreate = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "queue_tracking_test",
+          goalSettings: [{ eventName: "purchase", type: "repeatable" }],
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      flagId = resCreate.body._id;
+
+      await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", user)
+        .send({ flagKey: "queue_tracking_test", goalEvent: "purchase" })
+        .expect(200);
+    });
+
+    const totalConversions = async () => {
+      const flag = await FlagpilotFeatureFlag.findById(flagId).lean();
+      return flag!.variants.reduce((sum, v) => sum + v.conversions, 0);
+    };
+
+    it("should retry a failed track job and still record the conversion", async () => {
+      const before = await totalConversions();
+      const spy = jest
+        .spyOn(trackService, "processTrackEvent")
+        .mockRejectedValueOnce(new Error("transient database error"));
+
+      try {
+        const res = await request(app)
+          .post("/api/flagpilot/v1/track")
+          .set("x-api-key", apiKeyAlice)
+          .set("x-anon-user-id", user)
+          .send({ eventName: "purchase" });
+        expect(res.status).toBe(200);
+        expect(res.body.status).toBe("queued");
+
+        await waitForFlagpilotTrackQueueIdle();
+
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(await totalConversions()).toBe(before + 1);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("should return 503 and release the eventId when the event cannot be queued", async () => {
+      const before = await totalConversions();
+      const addSpy = jest
+        .spyOn(flagpilotTrackQueue, "add")
+        .mockRejectedValueOnce(new Error("redis unavailable"));
+
+      try {
+        const resFail = await request(app)
+          .post("/api/flagpilot/v1/track")
+          .set("x-api-key", apiKeyAlice)
+          .set("x-anon-user-id", user)
+          .send({ eventName: "purchase", eventId: "evt_enqueue_fail_1" });
+        expect(resFail.status).toBe(503);
+      } finally {
+        addSpy.mockRestore();
+      }
+
+      // The client's retry with the same eventId must be accepted, not dropped as a duplicate
+      const resRetry = await request(app)
+        .post("/api/flagpilot/v1/track")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", user)
+        .send({ eventName: "purchase", eventId: "evt_enqueue_fail_1" });
+      expect(resRetry.status).toBe(200);
+
+      await waitForFlagpilotTrackQueueIdle();
+      expect(await totalConversions()).toBe(before + 1);
     });
   });
 });

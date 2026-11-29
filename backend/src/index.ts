@@ -17,6 +17,7 @@ import { chartRouter } from "./routers/chartRouter";
 import { dpsRouter } from "./routers/dpsRouter";
 import { segmentRouter } from "./routers/segmentRouter";
 import flagpilotRouter from "./routers/flagpilotRouter";
+import { startFlagpilotTrackWorker } from "./queues/flagpilotTrackQueue";
 import { createServer } from "http";
 import { Server } from "socket.io";
 import { registerChatHandlers } from "./socketHandlers/chatHandler";
@@ -108,6 +109,11 @@ io.on("connection", (socket) => {
     // Connection cleanup is handled by socket.io internals.
   });
 });
+
+// Process Flagpilot conversion events in-process unless a dedicated worker process handles them
+if (process.env.NODE_ENV !== "test" && process.env.FLAGPILOT_TRACK_WORKER !== "false") {
+  startFlagpilotTrackWorker();
+}
 
 if (process.env.NODE_ENV !== "test") {
   httpServer.listen(PORT, () => {

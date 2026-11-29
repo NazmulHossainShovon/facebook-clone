@@ -106,6 +106,8 @@ const handlePurchase = async (orderId) => {
 };
 ```
 
+`eventId`s are de-duplicated per project for 24 hours. If the backend answers `503` (the event could not be queued), the `eventId` is released, so sending the event again with the same `eventId` is safe and the conversion is counted once. Note that `trackGoal` itself sends a single request and does not retry automatically. See [Conversion Processing (BullMQ)](#conversion-processing-bullmq) for how events are processed after they are accepted.
+
 ### 3. Identify Authenticated Users (Identity Resolution)
 When a user signs up or logs into your application, call `identify` to merge their anonymous visitor session into their authenticated `user_id`:
 
@@ -195,3 +197,18 @@ Public client SDK endpoints (authenticated via `x-api-key` header):
 * **`POST /api/flagpilot/v1/evaluate`**: Evaluates active flags with sticky user assignment (supports both anonymous IDs and authenticated user IDs).
 * **`POST /api/flagpilot/v1/identify`**: Merges an anonymous visitor session (`anonymousId`) into an authenticated `userId`.
 * **`POST /api/flagpilot/v1/track`**: Asynchronously queues goal conversion events and updates MAB multi-armed bandit traffic splits when optimization thresholds are met.
+
+### Conversion Processing (BullMQ)
+
+`/v1/track` responds as soon as the event is durably queued in Redis (`flagpilot-track` BullMQ queue). A worker then attributes the conversion and re-optimizes traffic weights:
+
+* **Retries**: failed jobs are retried up to 5 times with exponential backoff (1s, 2s, 4s, 8s). The last 1000 exhausted jobs are kept in Redis for inspection.
+* **Backpressure**: if Redis is unavailable the endpoint returns `503` and releases the `eventId`, so a client retry with the same `eventId` is accepted. (The React SDK does not currently retry on `503`.)
+* **Idempotency**: `eventId`s are de-duplicated per project for 24 hours.
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis used by the queue (falls back to `REDIS_HOST` / `REDIS_PORT`). |
+| `FLAGPILOT_TRACK_WORKER` | enabled | Set to `false` to stop the API server processing jobs, e.g. when running workers separately. |
+| `FLAGPILOT_TRACK_CONCURRENCY` | `10` | Jobs processed in parallel per worker. |
+| `FLAGPILOT_TRACK_QUEUE` | `flagpilot-track` | Queue name override (tests use a per-process queue automatically). |
