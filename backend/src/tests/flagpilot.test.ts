@@ -1772,6 +1772,9 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
 
     it("should fall back gracefully to MongoDB if Redis getJson fails", async () => {
       const redisUtils = await import("../utils/redis");
+      const cacheService = await import("../services/flagpilotCacheService");
+      cacheService.clearLocalMemoryCache();
+
       const spy = jest.spyOn(redisUtils, "getJson").mockRejectedValueOnce(new Error("Redis connection dropped"));
 
       const res = await request(app)
@@ -1783,6 +1786,68 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       expect(res.status).toBe(200);
       expect(res.body.variant).toBe("variant_b");
       spy.mockRestore();
+    });
+
+    it("should store evaluated flag in local L1 memory cache and serve from L1", async () => {
+      const cacheService = await import("../services/flagpilotCacheService");
+      const cacheKey = cacheService.buildFlagCacheKey(projectIdAlice, cachedFlagKey);
+
+      // Verify that the entry exists in local L1 memory
+      expect(cacheService.localFlagCache.has(cacheKey)).toBe(true);
+
+      const entry = cacheService.localFlagCache.get(cacheKey);
+      expect(entry?.value).toHaveProperty("key", cachedFlagKey);
+    });
+
+    it("should broadcast invalidation message over Redis Pub/Sub when flag is updated via PUT /flags/:id", async () => {
+      const redisUtils = await import("../utils/redis");
+      const cacheService = await import("../services/flagpilotCacheService");
+
+      const publishSpy = jest.spyOn(redisUtils, "publishChannel");
+
+      const res = await request(app)
+        .put(`/api/flagpilot/flags/${cachedFlagId}`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          description: "Updated description via PUT to verify pubsub invalidation",
+        });
+
+      expect(res.status).toBe(200);
+      expect(publishSpy).toHaveBeenCalledWith(
+        cacheService.FLAGPILOT_CACHE_CHANNEL,
+        expect.objectContaining({
+          type: "flag",
+          projectId: String(projectIdAlice),
+          flagKey: cachedFlagKey,
+        })
+      );
+
+      publishSpy.mockRestore();
+    });
+
+    it("should evict local L1 memory cache when Redis Pub/Sub invalidation message is handled", async () => {
+      const cacheService = await import("../services/flagpilotCacheService");
+      const cacheKey = cacheService.buildFlagCacheKey(projectIdAlice, cachedFlagKey);
+
+      // Manually set a dummy entry in local L1 cache
+      cacheService.localFlagCache.set(cacheKey, {
+        value: { key: cachedFlagKey } as any,
+        expiresAt: Date.now() + 60000,
+      });
+      expect(cacheService.localFlagCache.has(cacheKey)).toBe(true);
+
+      // Simulate receiving Pub/Sub invalidation message from another instance
+      cacheService.handleInvalidationMessage(
+        JSON.stringify({
+          type: "flag",
+          projectId: String(projectIdAlice),
+          flagKey: cachedFlagKey,
+          sourcePid: 99999,
+        })
+      );
+
+      // Local L1 cache must be evicted
+      expect(cacheService.localFlagCache.has(cacheKey)).toBe(false);
     });
   });
 });
