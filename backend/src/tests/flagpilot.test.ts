@@ -1849,5 +1849,66 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       // Local L1 cache must be evicted
       expect(cacheService.localFlagCache.has(cacheKey)).toBe(false);
     });
+
+    it("should fail open and complete PUT /flags/:id even if Redis publishChannel errors", async () => {
+      const redisUtils = await import("../utils/redis");
+      const publishSpy = jest.spyOn(redisUtils, "publishChannel").mockRejectedValueOnce(new Error("Redis Pub/Sub broker disconnected"));
+
+      const res = await request(app)
+        .put(`/api/flagpilot/flags/${cachedFlagId}`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          description: "Updated description with simulated Redis broker failure",
+        });
+
+      // Must succeed and not crash (fail open)
+      expect(res.status).toBe(200);
+      expect(res.body.description).toBe("Updated description with simulated Redis broker failure");
+
+      publishSpy.mockRestore();
+    });
+
+    it("should broadcast Pub/Sub invalidation when declare-winner is called", async () => {
+      const redisUtils = await import("../utils/redis");
+      const cacheService = await import("../services/flagpilotCacheService");
+
+      // Create a fresh active flag to declare winner on
+      const newFlagRes = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: "winner_pubsub_test_flag",
+          name: "Winner Pubsub Flag",
+          variants: [
+            { key: "control", value: "A" },
+            { key: "variant_b", value: "B" },
+          ],
+        });
+      expect(newFlagRes.status).toBe(201);
+      const newFlagId = newFlagRes.body._id;
+
+      const publishSpy = jest.spyOn(redisUtils, "publishChannel");
+
+      const resDeclare = await request(app)
+        .post(`/api/flagpilot/flags/${newFlagId}/declare-winner`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          winningVariantKey: "variant_b",
+          rolloutStrategy: "all",
+        });
+
+      expect(resDeclare.status).toBe(200);
+      expect(publishSpy).toHaveBeenCalledWith(
+        cacheService.FLAGPILOT_CACHE_CHANNEL,
+        expect.objectContaining({
+          type: "flag",
+          projectId: String(projectIdAlice),
+          flagKey: "winner_pubsub_test_flag",
+        })
+      );
+
+      publishSpy.mockRestore();
+    });
   });
 });
