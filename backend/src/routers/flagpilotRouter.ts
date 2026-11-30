@@ -12,6 +12,12 @@ import { FlagpilotTrackedEvent } from "../models/flagpilotTrackedEventModel";
 import { recalculateFlagWeights } from "../services/flagpilotTrackService";
 import { flagpilotTrackQueue } from "../queues/flagpilotTrackQueue";
 import { flagpilotApiKeyLimiter, flagpilotIpLimiter } from "./flagpilotRateLimit";
+import {
+  getCachedProjectByApiKey,
+  getCachedFlag,
+  invalidateFlagCache,
+  invalidateProjectCache,
+} from "../services/flagpilotCacheService";
 import { isAuth } from "../utils";
 
 const router = express.Router();
@@ -349,6 +355,7 @@ router.post("/flags", isAuth, async (req, res) => {
     });
 
     await flag.save();
+    await invalidateFlagCache(flag.project, flag.key);
     return res.status(201).json(flag);
   } catch (err: unknown) {
     if (typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === 11000) {
@@ -507,9 +514,11 @@ router.put("/flags/:id", isAuth, async (req, res) => {
     ) {
       await recalculateFlagWeights(flag);
       const updatedFlag = await FlagpilotFeatureFlag.findById(flag._id).lean();
+      await invalidateFlagCache(flag.project, flag.key);
       return res.json(updatedFlag);
     }
 
+    await invalidateFlagCache(flag.project, flag.key);
     return res.json(flag);
   } catch (err: unknown) {
     if (err instanceof Error) {
@@ -564,6 +573,7 @@ router.post("/flags/:id/declare-winner", isAuth, async (req, res) => {
     flag.completedAt = new Date();
 
     await flag.save();
+    await invalidateFlagCache(flag.project, flag.key);
     return res.json(flag);
   } catch (err: unknown) {
     if (err instanceof Error) {
@@ -590,7 +600,7 @@ router.post("/v1/identify", async (req, res) => {
       return res.status(400).json({ error: "Missing required parameters: userId is required." });
     }
 
-    const project = await FlagpilotProject.findOne({ apiKey }).lean();
+    const project = await getCachedProjectByApiKey(apiKey);
     if (!project) {
       return res.status(401).json({ error: "Invalid API Key" });
     }
@@ -669,16 +679,12 @@ router.post("/v1/evaluate", async (req, res) => {
 
     const { anonUserId, created } = getAnonymousUserId(req);
 
-    const project = await FlagpilotProject.findOne({ apiKey }).lean();
+    const project = await getCachedProjectByApiKey(apiKey);
     if (!project) {
       return res.status(401).json({ error: "Invalid API Key" });
     }
 
-    const flag = await FlagpilotFeatureFlag.findOne({
-      project: project._id,
-      key: flagKey,
-      status: { $in: ["active", "completed"] },
-    });
+    const flag = await getCachedFlag(project._id, flagKey);
 
     if (!flag) {
       return res.status(404).json({ error: "Flag not found or inactive" });
@@ -687,6 +693,7 @@ router.post("/v1/evaluate", async (req, res) => {
     if (!flag.trackedGoals.includes(goalEvent)) {
       await FlagpilotFeatureFlag.updateOne({ _id: flag._id }, { $addToSet: { trackedGoals: goalEvent } });
       flag.trackedGoals.push(goalEvent);
+      await invalidateFlagCache(flag.project, flag.key);
     }
 
     if (created) {
@@ -881,7 +888,7 @@ router.post("/v1/track", async (req, res) => {
       return res.status(400).json({ error: "Missing parameters or uninitialized session." });
     }
 
-    const project = await FlagpilotProject.findOne({ apiKey }).lean();
+    const project = await getCachedProjectByApiKey(apiKey);
     if (!project) {
       return res.status(401).json({ error: "Invalid API Key" });
     }

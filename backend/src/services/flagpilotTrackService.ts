@@ -3,6 +3,7 @@ import { FlagpilotFeatureFlag, IFlagpilotFeatureFlag } from "../models/flagpilot
 import { FlagpilotEvaluationLog } from "../models/flagpilotEvaluationLogModel";
 import { calculateThompsonWeights } from "../lib/mab";
 import { redis } from "../utils/redis";
+import { invalidateFlagCache } from "./flagpilotCacheService";
 
 export type FlagpilotTrackJobData = {
   projectId: string;
@@ -27,6 +28,7 @@ export async function recalculateFlagWeights(flag: IFlagpilotFeatureFlag): Promi
   if (arrayFilters.length === 0) return;
 
   await FlagpilotFeatureFlag.updateOne({ _id: flag._id }, { $set }, { arrayFilters });
+  await invalidateFlagCache(flag.project, flag.key);
 }
 
 const DEFAULT_MAX_REPEATABLE_CONVERSIONS_PER_HOUR = 10;

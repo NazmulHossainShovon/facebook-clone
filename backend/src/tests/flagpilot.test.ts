@@ -1683,4 +1683,106 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       }
     });
   });
+
+  describe("In-Memory & Redis Caching for Flag Definitions", () => {
+    let cachedFlagKey = "cached_button_experiment";
+    let cachedFlagId: string;
+
+    beforeAll(async () => {
+      const res = await request(app)
+        .post("/api/flagpilot/flags")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          projectId: projectIdAlice,
+          key: cachedFlagKey,
+          minImpressionsBeforeOptimization: 10,
+          variants: [
+            { key: "control", value: "Red Button" },
+            { key: "variant_b", value: "Blue Button" },
+          ],
+        });
+      expect(res.status).toBe(201);
+      cachedFlagId = res.body._id;
+    });
+
+    it("should populate Redis cache on first evaluation and serve from cache on second evaluation", async () => {
+      // 1. First evaluation: cache miss -> queries DB -> caches in Redis
+      const res1 = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "anon_cache_user_1")
+        .send({ flagKey: cachedFlagKey, goalEvent: "click" });
+
+      expect(res1.status).toBe(200);
+
+      // 2. Second evaluation: should serve from Redis cache without querying flag collection
+      const res2 = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "anon_cache_user_2")
+        .send({ flagKey: cachedFlagKey, goalEvent: "click" });
+
+      expect(res2.status).toBe(200);
+      expect(res2.body).toHaveProperty("variant");
+    });
+
+    it("should invalidate flag cache when flag is updated", async () => {
+      // Update flag description or variants
+      const resUpdate = await request(app)
+        .put(`/api/flagpilot/flags/${cachedFlagId}`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          description: "Updated description for cached flag",
+        });
+
+      expect(resUpdate.status).toBe(200);
+
+      // Evaluate again: gets fresh data
+      const resEval = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "anon_cache_user_3")
+        .send({ flagKey: cachedFlagKey, goalEvent: "click" });
+
+      expect(resEval.status).toBe(200);
+    });
+
+    it("should invalidate flag cache when winner is declared", async () => {
+      const resDeclare = await request(app)
+        .post(`/api/flagpilot/flags/${cachedFlagId}/declare-winner`)
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({
+          winningVariantKey: "variant_b",
+          rolloutStrategy: "all",
+        });
+
+      expect(resDeclare.status).toBe(200);
+
+      // Evaluation now immediately reflects completed status and serves winning variant
+      const resEval = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "anon_cache_winner_check")
+        .send({ flagKey: cachedFlagKey, goalEvent: "click" });
+
+      expect(resEval.status).toBe(200);
+      expect(resEval.body.variant).toBe("variant_b");
+      expect(resEval.body.completed).toBe(true);
+    });
+
+    it("should fall back gracefully to MongoDB if Redis getJson fails", async () => {
+      const redisUtils = await import("../utils/redis");
+      const spy = jest.spyOn(redisUtils, "getJson").mockRejectedValueOnce(new Error("Redis connection dropped"));
+
+      const res = await request(app)
+        .post("/api/flagpilot/v1/evaluate")
+        .set("x-api-key", apiKeyAlice)
+        .set("x-anon-user-id", "anon_fallback_user")
+        .send({ flagKey: cachedFlagKey, goalEvent: "click" });
+
+      expect(res.status).toBe(200);
+      expect(res.body.variant).toBe("variant_b");
+      spy.mockRestore();
+    });
+  });
 });

@@ -113,6 +113,7 @@ describe("FlagModal Integration Tests", () => {
         minImpressionsBeforeOptimization: 100,
         minConversionsBeforeOptimization: 10,
         minRuntimeDaysBeforeOptimization: 0,
+        maxRepeatableConversionsPerUserPerHour: 10,
         variants: [
           { key: "control", value: false },
           { key: "variant_b", value: { theme: "dark" } },
