@@ -78,3 +78,18 @@ await client.trackGoal("purchase_completed");
 ## Build
 
 Run `npm run build` to compile to `dist/`.
+
+## API types
+
+The request/response types in `src/generated/flagpilotApi.ts` are generated from the backend's
+OpenAPI spec (`backend/openapi/flagpilot-v1.json`), which is itself generated from the zod schemas in
+`backend/src/schemas/flagpilotV1Schemas.ts`. Don't edit the generated file by hand. After changing
+the backend schemas:
+
+```bash
+cd backend && npm run openapi:generate
+cd ../sdk/flagpilot/react && npm run generate:types
+```
+
+Commit both generated files. CI fails if either is stale, or if the change breaks the existing API.
+Reference docs are served by the backend at `/api/flagpilot/v1/docs` (raw spec: `/api/flagpilot/v1/openapi.json`).

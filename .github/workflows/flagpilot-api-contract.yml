@@ -1,0 +1,90 @@
+name: FlagPilot API Contract
+
+# Guards the public SDK API (/api/flagpilot/v1/*):
+# - the committed OpenAPI file matches the zod schemas it is generated from,
+# - the React SDK's generated types match the committed OpenAPI file,
+# - a PR doesn't make breaking changes to the API compared with its base branch.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "backend/src/schemas/**"
+      - "backend/src/openapi/**"
+      - "backend/src/scripts/generateFlagpilotOpenapi.ts"
+      - "backend/openapi/**"
+      - "backend/package.json"
+      - "backend/package-lock.json"
+      - "sdk/flagpilot/react/**"
+      - ".github/workflows/flagpilot-api-contract.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  spec-in-sync:
+    name: Spec and SDK types are up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci --legacy-peer-deps --no-audit --no-fund
+
+      - name: OpenAPI file matches the zod schemas
+        working-directory: backend
+        run: npm run openapi:check
+
+      - name: Install SDK dependencies
+        working-directory: sdk/flagpilot/react
+        run: npm install --no-audit --no-fund
+
+      - name: SDK types match the OpenAPI file
+        working-directory: sdk/flagpilot/react
+        run: |
+          npm run generate:types
+          if ! git diff --exit-code -- src/generated; then
+            echo "::error::sdk/flagpilot/react/src/generated is out of date. Run 'npm run generate:types' in sdk/flagpilot/react and commit the result."
+            exit 1
+          fi
+
+      - name: SDK typechecks against the generated types
+        working-directory: sdk/flagpilot/react
+        run: npx tsc --noEmit -p .
+
+  breaking-changes:
+    name: No breaking API changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get the base branch's spec
+        id: base
+        run: |
+          if git show "origin/${{ github.base_ref }}:backend/openapi/flagpilot-v1.json" > base-flagpilot-v1.json 2>/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No OpenAPI spec on ${{ github.base_ref }} yet; nothing to compare against."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Fails on ERR-level changes (removed endpoints/fields, new required inputs, narrowed types, ...).
+      # If a break is intended, ship it as a new version (/v2) instead.
+      - name: Compare with the base branch
+        if: steps.base.outputs.exists == 'true'
+        uses: oasdiff/oasdiff-action/breaking@14ca7009a63c417dfe27b7c44359c4bcccaf8eee # v0.2.1
+        with:
+          base: base-flagpilot-v1.json
+          revision: backend/openapi/flagpilot-v1.json
+          fail-on: ERR
+          # Keep the specs inside CI: no upload to oasdiff.com and no PR comment
+          review: "false"
+          github-token: ""

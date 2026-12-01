@@ -1,8 +1,11 @@
 import type {
   AutoFlagClientConfig,
   EvaluateOptions,
+  EvaluateRequest,
   EvaluateResponse,
+  IdentifyRequest,
   TrackGoalOptions,
+  TrackRequest,
   UserAttributes,
   UserIdentifyInput,
 } from "./types";
@@ -87,6 +90,15 @@ export class AutoFlagClient {
     };
   }
 
+  /** Attributes as the API accepts them: no undefined entries, and omitted entirely when empty. */
+  private toWireAttributes(attributes: UserAttributes): EvaluateRequest["attributes"] {
+    const wire: NonNullable<EvaluateRequest["attributes"]> = {};
+    for (const [key, value] of Object.entries(attributes)) {
+      if (value !== undefined) wire[key] = value;
+    }
+    return Object.keys(wire).length > 0 ? wire : undefined;
+  }
+
   async identify(user: UserIdentifyInput, attributes?: UserAttributes): Promise<void> {
     const targetUserId = typeof user === "string" ? user.trim() : (user?.id || "").trim();
     if (!targetUserId) return;
@@ -108,10 +120,10 @@ export class AutoFlagClient {
         headers: this.baseHeaders(),
         credentials: "include",
         body: JSON.stringify({
-          anonymousId: this.anonUserId,
+          anonymousId: this.anonUserId ?? undefined,
           userId: targetUserId,
-          attributes: Object.keys(merged).length > 0 ? merged : undefined,
-        }),
+          attributes: this.toWireAttributes(merged),
+        } satisfies IdentifyRequest),
       });
     } catch {
       // no-op by design for SDK ergonomics
@@ -151,8 +163,8 @@ export class AutoFlagClient {
           flagKey,
           goalEvent,
           userId: this.userId || undefined,
-          attributes: Object.keys(merged).length > 0 ? merged : undefined,
-        }),
+          attributes: this.toWireAttributes(merged),
+        } satisfies EvaluateRequest),
       });
 
       if (!res.ok) {
@@ -185,8 +197,8 @@ export class AutoFlagClient {
           eventName,
           userId: this.userId || undefined,
           eventId: options?.eventId,
-          attributes: Object.keys(merged).length > 0 ? merged : undefined,
-        }),
+          attributes: this.toWireAttributes(merged),
+        } satisfies TrackRequest),
       });
     } catch {
       // no-op by design for SDK ergonomics

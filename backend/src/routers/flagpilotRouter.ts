@@ -19,6 +19,21 @@ import {
   invalidateProjectCache,
 } from "../services/flagpilotCacheService";
 import { isAuth } from "../utils";
+import {
+  AttributeValue,
+  EvaluateRequest,
+  EvaluateRequestSchema,
+  IdentifyRequest,
+  IdentifyRequestSchema,
+  MAX_USER_ID_LENGTH,
+  TrackRequest,
+  TrackRequestSchema,
+} from "../schemas/flagpilotV1Schemas";
+import { validateBody } from "../schemas/validateBody";
+import { flagpilotV1OpenApiDocument } from "../openapi/flagpilotV1Spec";
+import { flagpilotV1DocsHtml } from "../openapi/flagpilotV1Docs";
+
+export { MAX_ATTRIBUTE_KEYS, MAX_ATTRIBUTE_VALUE_LENGTH } from "../schemas/flagpilotV1Schemas";
 
 const router = express.Router();
 
@@ -72,8 +87,6 @@ function getExistingAnonymousUserId(req: express.Request): string | undefined {
   return undefined;
 }
 
-const MAX_USER_ID_LENGTH = 256;
-
 /**
  * Reads the caller-supplied user id from the body or `x-user-id` header.
  * Returns an error string for ids we refuse, e.g. ones shaped like anonymous ids.
@@ -96,36 +109,6 @@ function readUserId(
 function buildCookieHeader(value: string): string {
   const oneYearSeconds = 60 * 60 * 24 * 365;
   return `af_anon_id=${encodeURIComponent(value)}; Max-Age=${oneYearSeconds}; Path=/; HttpOnly; SameSite=Lax`;
-}
-
-export const MAX_ATTRIBUTE_KEYS = 50;
-export const MAX_ATTRIBUTE_VALUE_LENGTH = 256;
-const ATTRIBUTE_KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-
-type AttributeValue = string | number | boolean | null;
-
-/**
- * Keeps only flat, bounded attributes before they are stored on evaluation logs: at most
- * MAX_ATTRIBUTE_KEYS keys, keys made of letters/digits/_/- (so no `$` or `.` operators or paths),
- * and scalar values with strings up to MAX_ATTRIBUTE_VALUE_LENGTH characters. Anything else is dropped.
- */
-function sanitizeAttributes(raw: unknown): Record<string, AttributeValue> {
-  const clean: Record<string, AttributeValue> = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return clean;
-
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (Object.keys(clean).length >= MAX_ATTRIBUTE_KEYS) break;
-    if (!ATTRIBUTE_KEY_PATTERN.test(key)) continue;
-
-    if (value === null || typeof value === "boolean") {
-      clean[key] = value;
-    } else if (typeof value === "number" && Number.isFinite(value)) {
-      clean[key] = value;
-    } else if (typeof value === "string" && value.length <= MAX_ATTRIBUTE_VALUE_LENGTH) {
-      clean[key] = value;
-    }
-  }
-  return clean;
 }
 
 /** Adds only keys the stored attributes don't have yet; existing values are never replaced. */
@@ -583,14 +566,26 @@ router.post("/flags/:id/declare-winner", isAuth, async (req, res) => {
   }
 });
 
+// Machine-readable contract for the public SDK endpoints, and a human-readable rendering of it
+router.get("/v1/openapi.json", (_req, res) => {
+  res.setHeader("Cache-Control", "public, max-age=300");
+  return res.json(flagpilotV1OpenApiDocument);
+});
+
+router.get("/v1/docs", (_req, res) => {
+  res.setHeader("Cache-Control", "public, max-age=300");
+  return res.type("html").send(flagpilotV1DocsHtml);
+});
+
 // Identify endpoint to link anonymous ID -> authenticated User ID
-router.post("/v1/identify", async (req, res) => {
+router.post("/v1/identify", validateBody(IdentifyRequestSchema), async (req, res) => {
   try {
     const apiKey = req.header("x-api-key");
-    const { anonymousId } = req.body;
-    const attributes = sanitizeAttributes(req.body?.attributes);
+    const body = req.body as IdentifyRequest;
+    const { anonymousId } = body;
+    const attributes = body.attributes || {};
     const hasAttributes = Object.keys(attributes).length > 0;
-    const { userId, error: userIdError } = readUserId(req, req.body?.userId);
+    const { userId, error: userIdError } = readUserId(req, body.userId);
     if (userIdError) {
       return res.status(400).json({ error: userIdError });
     }
@@ -661,12 +656,12 @@ router.post("/v1/identify", async (req, res) => {
 });
 
 // Evaluate & track remain public/unauthenticated endpoints since they are called from external client SDKs
-router.post("/v1/evaluate", async (req, res) => {
+router.post("/v1/evaluate", validateBody(EvaluateRequestSchema), async (req, res) => {
   try {
     const apiKey = req.header("x-api-key");
-    const { flagKey, goalEvent, attributes } = req.body;
-    const storedAttributes = sanitizeAttributes(attributes);
-    const { userId, error: userIdError } = readUserId(req, req.body?.userId);
+    const { flagKey, goalEvent, attributes, userId: bodyUserId } = req.body as EvaluateRequest;
+    const storedAttributes = attributes || {};
+    const { userId, error: userIdError } = readUserId(req, bodyUserId);
     if (userIdError) {
       return res.status(400).json({ error: userIdError });
     }
@@ -872,11 +867,11 @@ router.post("/v1/evaluate", async (req, res) => {
   }
 });
 
-router.post("/v1/track", async (req, res) => {
+router.post("/v1/track", validateBody(TrackRequestSchema), async (req, res) => {
   try {
     const apiKey = req.header("x-api-key");
-    const { eventName, eventId } = req.body;
-    const { userId, error: userIdError } = readUserId(req, req.body?.userId);
+    const { eventName, eventId, userId: bodyUserId } = req.body as TrackRequest;
+    const { userId, error: userIdError } = readUserId(req, bodyUserId);
     if (userIdError) {
       return res.status(400).json({ error: userIdError });
     }
