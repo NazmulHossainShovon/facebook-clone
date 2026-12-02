@@ -16,7 +16,7 @@ import timeOffRouter from "./routers/timeOffRouter";
 import { chartRouter } from "./routers/chartRouter";
 import { dpsRouter } from "./routers/dpsRouter";
 import { segmentRouter } from "./routers/segmentRouter";
-import flagpilotRouter from "./routers/flagpilotRouter";
+import flagpilotRouter from "./routers/flagpilot";
 import { startFlagpilotTrackWorker } from "./queues/flagpilotTrackQueue";
 import { createServer } from "http";
 import { Server } from "socket.io";

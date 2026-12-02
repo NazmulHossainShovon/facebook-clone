@@ -1,6 +1,30 @@
 import { Queue, QueueScheduler, Worker } from "bullmq";
 import { getBullmqConnection } from "./bullmqConnection";
-import { FlagpilotTrackJobData, processTrackEvent } from "../services/flagpilotTrackService";
+import {
+  FlagpilotTrackJobData,
+  processTrackEvent,
+  resolveLegacyJobOrgId,
+} from "../services/flagpilotTrackService";
+import { runWithTenant } from "../services/flagpilotTenantContext";
+
+/** Runs a track job as the tenant it was enqueued for. */
+async function runTrackJob(data: FlagpilotTrackJobData): Promise<void> {
+  const orgId = data.orgId ?? (await resolveLegacyJobOrgId(data.projectId));
+  if (!orgId) {
+    console.warn(`Flagpilot: dropped track job for unknown project ${data.projectId}`);
+    return;
+  }
+  return runWithTenant(
+    {
+      orgId,
+      source: "worker",
+      projectId: data.projectId,
+      environmentId: data.environmentId,
+      isProduction: data.isProduction,
+    },
+    () => processTrackEvent({ ...data, orgId })
+  );
+}
 
 // Tests get a per-process queue so a locally running dev server's worker can't steal
 // (and process against the dev database) jobs enqueued by the test suite, and vice versa.
@@ -30,7 +54,7 @@ export function startFlagpilotTrackWorker(): Worker<FlagpilotTrackJobData> {
 
   worker = new Worker<FlagpilotTrackJobData>(
     FLAGPILOT_TRACK_QUEUE,
-    async (job) => processTrackEvent(job.data),
+    async (job) => runTrackJob(job.data),
     {
       connection,
       concurrency: Number(process.env.FLAGPILOT_TRACK_CONCURRENCY || 10),

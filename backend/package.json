@@ -10,7 +10,8 @@
     "seed": "ts-node --transpile-only src/scripts/seedTeams.ts",
     "test": "jest --runInBand --detectOpenHandles --forceExit",
     "openapi:generate": "ts-node --transpile-only src/scripts/generateFlagpilotOpenapi.ts",
-    "openapi:check": "ts-node --transpile-only src/scripts/generateFlagpilotOpenapi.ts --check"
+    "openapi:check": "ts-node --transpile-only src/scripts/generateFlagpilotOpenapi.ts --check",
+    "flagpilot:migrate-tenancy": "ts-node --transpile-only src/scripts/migrateFlagpilotTenancy.ts"
   },
   "keywords": [],
   "author": "",

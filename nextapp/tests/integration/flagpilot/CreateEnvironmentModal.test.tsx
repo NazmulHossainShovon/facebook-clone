@@ -44,9 +44,28 @@ describe("CreateEnvironmentModal Integration Tests", () => {
       expect(mockedApiClient.post).toHaveBeenCalledWith("/api/flagpilot/environments", {
         name: "Production",
         projectId: "proj_123",
+        isProduction: false,
       });
       expect(defaultProps.onCreated).toHaveBeenCalledWith(createdEnv);
       expect(defaultProps.onClose).toHaveBeenCalled();
+    });
+  });
+
+  test("can mark the new environment as production", async () => {
+    mockedApiClient.post.mockResolvedValueOnce({ data: { _id: "env_2", name: "EU Prod", isProduction: true } });
+
+    render(<CreateEnvironmentModal {...defaultProps} />);
+
+    fireEvent.change(screen.getByLabelText(/environment name/i), { target: { value: "EU Prod" } });
+    fireEvent.click(screen.getByLabelText(/production environment/i));
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => {
+      expect(mockedApiClient.post).toHaveBeenCalledWith("/api/flagpilot/environments", {
+        name: "EU Prod",
+        projectId: "proj_123",
+        isProduction: true,
+      });
     });
   });
 

@@ -2,9 +2,10 @@ import request from "supertest";
 import mongoose from "mongoose";
 import { app } from "../index";
 import { generateToken } from "../utils";
-import { FlagpilotProject } from "../models/flagpilotProjectModel";
-import { FlagpilotFeatureFlag } from "../models/flagpilotFeatureFlagModel";
-import { FlagpilotEvaluationLog } from "../models/flagpilotEvaluationLogModel";
+import { FlagpilotFeatureFlag as FlagModel } from "../models/flagpilotFeatureFlagModel";
+import { FlagpilotEvaluationLog as EvaluationLogModel } from "../models/flagpilotEvaluationLogModel";
+import { poolModels } from "../services/flagpilotDataPlane";
+import { unscoped } from "./helpers/unscoped";
 import * as trackService from "../services/flagpilotTrackService";
 import { recalculateFlagWeights } from "../services/flagpilotTrackService";
 import {
@@ -13,6 +14,10 @@ import {
   closeFlagpilotTrackQueue,
   flagpilotTrackQueue,
 } from "../queues/flagpilotTrackQueue";
+
+// Direct database access from tests (to seed or inspect state) bypasses the tenant-scope guard
+const FlagpilotFeatureFlag = unscoped(FlagModel);
+const FlagpilotEvaluationLog = unscoped(EvaluationLogModel);
 
 describe("Flagpilot API Endpoints Integration Tests", () => {
   // Suppress console.log output during test execution to keep output clean
@@ -40,6 +45,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
   let projectIdAlice: string;
   let flagIdAlice: string;
   let apiKeyAlice: string;
+  let envIdAlice: string;
 
   beforeAll(async () => {
     consoleLogSpy = jest.spyOn(console, "log").mockImplementation(() => {});
@@ -57,6 +63,10 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
     // Clean/drop the entire test database completely before running any test
     if (mongoose.connection.db) {
       await mongoose.connection.db.dropDatabase();
+    }
+    // Recreate the unique indexes the tenancy rules rely on (dropDatabase removed them)
+    for (const model of Object.values(mongoose.models)) {
+      await model.createIndexes();
     }
 
     startFlagpilotTrackWorker();
@@ -92,6 +102,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
 
       projectIdAlice = res.body._id;
       apiKeyAlice = res.body.apiKey;
+      envIdAlice = res.body.environment._id;
     });
 
     it("should return only Alice's projects when Alice queries projects", async () => {
@@ -146,8 +157,9 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
           ],
         });
 
-      expect(res.status).toBe(403);
-      expect(res.body.error).toContain("Unauthorized");
+      // Another tenant's project is indistinguishable from a missing one
+      expect(res.status).toBe(404);
+      expect(res.body.error).toContain("not found");
     });
 
     it("should allow Alice to create a flag with valid variants under her project", async () => {
@@ -189,7 +201,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
         .get(`/api/flagpilot/flags?projectId=${projectIdAlice}`)
         .set("Authorization", `Bearer ${tokenB}`);
 
-      expect(resBob.status).toBe(403);
+      expect(resBob.status).toBe(404);
     });
   });
 
@@ -1020,18 +1032,21 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
 
       // 2. User initially receives control assignment
       await FlagpilotEvaluationLog.create({
+        orgId: userA._id,
+        project: projectIdAlice,
+        environment: envIdAlice,
         flag: flagOption1Id,
         userId: "user_saw_control_earlier",
         variantKey: "control",
         goalEvent: "btn_click",
       });
 
-      // 3. Bob cannot declare winner (Unauthorized)
+      // 3. Bob cannot declare winner (another tenant's flag is not found)
       const resBob = await request(app)
         .post(`/api/flagpilot/flags/${flagOption1Id}/declare-winner`)
         .set("Authorization", `Bearer ${tokenB}`)
         .send({ winningVariantKey: "variant_b", rolloutStrategy: "all" });
-      expect(resBob.status).toBe(403);
+      expect(resBob.status).toBe(404);
 
       // 4. Alice declares variant_b as winner with Option 1 ("all")
       const resDeclare = await request(app)
@@ -1094,6 +1109,9 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
 
       // 2. Pre-assign user_keep_old to control
       await FlagpilotEvaluationLog.create({
+        orgId: userA._id,
+        project: projectIdAlice,
+        environment: envIdAlice,
         flag: flagOption2Id,
         userId: "user_keep_old",
         variantKey: "control",
@@ -1384,7 +1402,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
         { _id: flagId },
         { $inc: { "variants.0.impressions": 5, "variants.0.conversions": 3, "variants.1.impressions": 7 } }
       );
-      await recalculateFlagWeights(staleDoc!);
+      await recalculateFlagWeights(poolModels, staleDoc!);
 
       const after = await FlagpilotFeatureFlag.findById(flagId).lean();
       expect(after!.variants[0].impressions).toBe(105);
@@ -1493,10 +1511,12 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
     };
 
     beforeAll(async () => {
-      const resBobProjects = await request(app)
-        .get("/api/flagpilot/projects")
-        .set("Authorization", `Bearer ${tokenB}`);
-      apiKeyBob = resBobProjects.body[0].apiKey;
+      // Keys are only shown once, at creation
+      const resBobProject = await request(app)
+        .post("/api/flagpilot/projects")
+        .set("Authorization", `Bearer ${tokenB}`)
+        .send({ name: "Bob Trust Project" });
+      apiKeyBob = resBobProject.body.apiKey;
 
       const resCreate = await request(app)
         .post("/api/flagpilot/flags")
@@ -1790,7 +1810,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
 
     it("should store evaluated flag in local L1 memory cache and serve from L1", async () => {
       const cacheService = await import("../services/flagpilotCacheService");
-      const cacheKey = cacheService.buildFlagCacheKey(projectIdAlice, cachedFlagKey);
+      const cacheKey = cacheService.buildFlagCacheKey(userA._id, projectIdAlice, cachedFlagKey);
 
       // Verify that the entry exists in local L1 memory
       expect(cacheService.localFlagCache.has(cacheKey)).toBe(true);
@@ -1827,7 +1847,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
 
     it("should evict local L1 memory cache when Redis Pub/Sub invalidation message is handled", async () => {
       const cacheService = await import("../services/flagpilotCacheService");
-      const cacheKey = cacheService.buildFlagCacheKey(projectIdAlice, cachedFlagKey);
+      const cacheKey = cacheService.buildFlagCacheKey(userA._id, projectIdAlice, cachedFlagKey);
 
       // Manually set a dummy entry in local L1 cache
       cacheService.localFlagCache.set(cacheKey, {
@@ -1840,6 +1860,7 @@ describe("Flagpilot API Endpoints Integration Tests", () => {
       cacheService.handleInvalidationMessage(
         JSON.stringify({
           type: "flag",
+          orgId: userA._id,
           projectId: String(projectIdAlice),
           flagKey: cachedFlagKey,
           sourcePid: 99999,

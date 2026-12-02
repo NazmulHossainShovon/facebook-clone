@@ -41,7 +41,7 @@ To ensure statistical validity and prevent experiment contamination, Flagpilot e
 Integrating Flagpilot into your React or Next.js application is simple and takes just three steps:
 
 ### 1. Set Up the Provider
-Wrap your root application component with the `FlagpilotProvider` and supply your secure project API key:
+Wrap your root application component with the `FlagpilotProvider` and supply the SDK key of the environment you're deploying to (see [Organizations, Environments & SDK Keys](#organizations-environments--sdk-keys)):
 
 ```tsx
 import { FlagpilotProvider } from "flagpilot-react";
@@ -49,7 +49,7 @@ import { FlagpilotProvider } from "flagpilot-react";
 export default function RootLayout({ children }) {
   return (
     <FlagpilotProvider 
-      apiKey="YOUR_PROJECT_API_KEY" 
+      apiKey="YOUR_ENVIRONMENT_SDK_KEY" 
       baseUrl="http://localhost:4000/api/flagpilot/v1"
     >
       {children}
@@ -146,7 +146,7 @@ To prevent uneven traffic sources (like Google Ads vs. TikTok visitors) from ske
 #### Global Attributes (Provider level)
 ```tsx
 <FlagpilotProvider 
-  apiKey="YOUR_PROJECT_API_KEY"
+  apiKey="YOUR_ENVIRONMENT_SDK_KEY"
   baseUrl="http://localhost:4000/api/flagpilot/v1"
   defaultAttributes={{
     app_version: "1.2.0",
@@ -214,11 +214,43 @@ Public client SDK endpoints (authenticated via `x-api-key` header):
 | `FLAGPILOT_TRACK_CONCURRENCY` | `10` | Jobs processed in parallel per worker. |
 | `FLAGPILOT_TRACK_QUEUE` | `flagpilot-track` | Queue name override (tests use a per-process queue automatically). |
 
+## Organizations, Environments & SDK Keys
+
+FlagPilot is multi-tenant. Every request runs as exactly one **organization** (the tenant), and every database query is scoped to it:
+
+* **Organizations**: each user gets a personal org. Shared orgs have **owners**, **admins** and **members**: members manage flags; admins also manage environments, SDK keys and members; only owners can grant or remove ownership, and an org always keeps at least one owner. Pick the org in the sidebar; the dashboard sends it as the `x-flagpilot-org-id` header, and the API checks membership on every call.
+* **Environments**: each project starts with a **Production** environment, and admins can add more (Staging, Dev, …). Each environment has its own SDK key and its own sticky assignments. Only production traffic counts toward impressions, conversions and bandit weights, so testing in staging never skews results.
+* **SDK keys**: `fp_live_…` for production environments, `fp_test_…` for the rest. Only a SHA-256 hash is stored, so a key is shown **once**, when a project or environment is created or its key is rotated. **Rotate key** revokes the old key immediately on every server. Keys created before environments existed (`fp_proj_…`) keep working after the migration.
+* **Per-org quota**: `/v1/*` traffic is also rate-limited per org (`FLAGPILOT_RATE_LIMIT_PER_ORG`, default `30000`/minute, overridable per org with `rateLimitPerMinute`).
+
+### Isolation tiers
+
+An org's `isolationTier` decides where its data lives:
+
+| Tier | Data lives in | How to enable |
+|---|---|---|
+| `pool` (default) | The shared database | — |
+| `bridge` | A dedicated MongoDB database | Set `isolationTier: "bridge"` and `dataPlane: "<name>"` on the org, and `FLAGPILOT_DB_<NAME>` to its connection string. Copy the org's data across, then flush its cache entries. |
+| `silo` | A dedicated deployment of the whole stack | Route the org's traffic to its own deployment at the gateway or DNS. The shared deployment answers `421` for silo orgs. |
+
+Organizations, memberships and the SDK key directory always stay in the shared database (the control plane), so a key can be resolved before the tenant's data plane is chosen.
+
+### Upgrading existing data
+
+Run the migration **before** deploying this version (the evaluation-log unique index changes):
+
+```bash
+npm run flagpilot:migrate-tenancy -- --dry-run   # report what would change
+npm run flagpilot:migrate-tenancy                # apply (safe to re-run)
+```
+
+It creates each owner's personal org, a Production environment per project, moves plaintext project keys into the hashed key directory (so existing SDK installs keep working), stamps the tenant on flags and logs, and swaps the legacy indexes.
+
 ## Trust Model & Abuse Protection
 
 The SDK's API key is shipped to browsers, so anyone can call the public `/v1/*` endpoints with it. Flagpilot does **not** verify that a caller really is the `userId` it sends. The endpoints are designed so that an unverified caller can do as little damage as possible:
 
-* **Project isolation**: an API key can only read or change data for its own project's flags, including `/v1/identify` merges.
+* **Tenant isolation**: an SDK key alone decides the org, project and environment. It can only read or change data for that environment's flags, including `/v1/identify` merges.
 * **Anonymous ids must look like `anon_<random>`** (4–128 letters, digits, `_` or `-`), which is what both the SDK and the server cookie generate. Anything else in `x-anon-user-id` or the `af_anon_id` cookie is ignored and the visitor is treated as new. So a real user id can't be passed through the anonymous channel.
 * **User ids** must be strings of at most 256 characters and must not start with the reserved `anon_` prefix; otherwise the request is rejected with `400`.
 * **Attributes are fill-only** when they would change a log the caller may not own: `/v1/evaluate` on an existing assignment, and `/v1/identify` onto a user that already has an assignment. New keys are added, existing values are never replaced. Attributes on the caller's own anonymous logs can still be updated during `/v1/identify`.
@@ -229,7 +261,8 @@ The SDK's API key is shipped to browsers, so anyone can call the public `/v1/*` 
 | Env var | Default | Purpose |
 |---|---|---|
 | `FLAGPILOT_RATE_LIMIT_PER_IP` | `600` | Requests per minute per client IP. |
-| `FLAGPILOT_RATE_LIMIT_PER_KEY` | `6000` | Requests per minute per project API key. |
+| `FLAGPILOT_RATE_LIMIT_PER_KEY` | `6000` | Requests per minute per SDK key. |
+| `FLAGPILOT_RATE_LIMIT_PER_ORG` | `30000` | Requests per minute per org (an org's `rateLimitPerMinute` overrides it). |
 | `TRUST_PROXY` | unset | Set behind a proxy or load balancer (e.g. `1` for one hop) so the real client IP is used. Without it, every visitor shares the proxy's IP and its per-IP limit. |
 
 **What is still possible**: someone who knows or guesses a real `userId` can still read that user's assigned variant, add conversions for them (within the caps above), and add attribute keys the user doesn't have yet. Anonymous ids are random, so they can't realistically be guessed, but a leaked one can be reused.

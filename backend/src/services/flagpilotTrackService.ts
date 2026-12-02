@@ -1,17 +1,32 @@
 import mongoose from "mongoose";
-import { FlagpilotFeatureFlag, IFlagpilotFeatureFlag } from "../models/flagpilotFeatureFlagModel";
-import { FlagpilotEvaluationLog } from "../models/flagpilotEvaluationLogModel";
+import type { IFlagpilotFeatureFlag } from "../models/flagpilotFeatureFlagModel";
 import { calculateThompsonWeights } from "../lib/mab";
 import { redis } from "../utils/redis";
 import { invalidateFlagCache } from "./flagpilotCacheService";
+import { poolModels, TenantModels } from "./flagpilotDataPlane";
+import { getTenantModels } from "./flagpilotOrgService";
 
 export type FlagpilotTrackJobData = {
+  // Jobs enqueued before multi-tenancy carry only projectId; the tenant is looked up for those
+  orgId?: string;
   projectId: string;
+  environmentId?: string;
+  isProduction?: boolean;
   eventName: string;
   userIdsToMatch: string[];
 };
 
-export async function recalculateFlagWeights(flag: IFlagpilotFeatureFlag): Promise<void> {
+/** Finds the org of a legacy job that was enqueued without one (pool tenants only). */
+export async function resolveLegacyJobOrgId(projectId: string): Promise<string | null> {
+  const project = await poolModels.Project.findOne({ _id: projectId })
+    .setOptions({ skipTenantScope: true })
+    .lean();
+  return project ? String(project.orgId) : null;
+}
+
+type FlagForWeights = Pick<IFlagpilotFeatureFlag, "_id" | "orgId" | "project" | "key" | "variants">;
+
+export async function recalculateFlagWeights(models: TenantModels, flag: FlagForWeights): Promise<void> {
   const newWeights = calculateThompsonWeights(flag.variants);
 
   // Only $set each variant's currentWeight (matched by key) so impressions/conversions
@@ -27,8 +42,8 @@ export async function recalculateFlagWeights(flag: IFlagpilotFeatureFlag): Promi
 
   if (arrayFilters.length === 0) return;
 
-  await FlagpilotFeatureFlag.updateOne({ _id: flag._id }, { $set }, { arrayFilters });
-  await invalidateFlagCache(flag.project, flag.key);
+  await models.Flag.updateOne({ _id: flag._id, orgId: flag.orgId }, { $set }, { arrayFilters });
+  await invalidateFlagCache(flag.orgId, flag.project, flag.key);
 }
 
 const DEFAULT_MAX_REPEATABLE_CONVERSIONS_PER_HOUR = 10;
@@ -62,15 +77,25 @@ async function isWithinRepeatableConversionCap(
 /**
  * Attribute a conversion event to every flag in the project that tracks it, then
  * re-optimize traffic weights for active experiments that have enough data.
+ * Non-production environments mark their logs converted but never move experiment stats.
  *
- * Runs inside the flagpilot-track BullMQ worker. Throwing makes BullMQ retry the job.
+ * Runs inside the flagpilot-track BullMQ worker, as the job's tenant. Throwing makes BullMQ retry the job.
  */
 export async function processTrackEvent({
+  orgId,
   projectId,
+  environmentId,
+  isProduction = true,
   eventName,
   userIdsToMatch,
 }: FlagpilotTrackJobData): Promise<void> {
-  const matchingFlags = await FlagpilotFeatureFlag.find({
+  if (!orgId) {
+    throw new Error(`Flagpilot track job for project ${projectId} has no orgId`);
+  }
+  const models = await getTenantModels(orgId);
+
+  const matchingFlags = await models.Flag.find({
+    orgId,
     project: new mongoose.Types.ObjectId(projectId),
     trackedGoals: eventName,
     status: { $in: ["active", "archived", "paused", "completed"] },
@@ -81,7 +106,9 @@ export async function processTrackEvent({
     const isRepeatable = setting?.type === "repeatable";
 
     const query: Record<string, any> = {
+      orgId,
       flag: flag._id,
+      ...(environmentId ? { environment: environmentId } : {}),
       $or: [{ userId: { $in: userIdsToMatch } }, { anonUserId: { $in: userIdsToMatch } }],
       goalEvent: eventName,
     };
@@ -91,13 +118,13 @@ export async function processTrackEvent({
       query.converted = false;
     }
 
-    const evalLog = await FlagpilotEvaluationLog.findOneAndUpdate(
+    const evalLog = await models.EvaluationLog.findOneAndUpdate(
       query,
       { $set: { converted: true } },
       { new: true }
     );
 
-    if (!evalLog) {
+    if (!evalLog || !isProduction) {
       continue;
     }
 
@@ -108,12 +135,12 @@ export async function processTrackEvent({
       continue;
     }
 
-    await FlagpilotFeatureFlag.updateOne(
-      { _id: flag._id, "variants.key": evalLog.variantKey },
+    await models.Flag.updateOne(
+      { _id: flag._id, orgId, "variants.key": evalLog.variantKey },
       { $inc: { "variants.$.conversions": 1 } }
     );
 
-    const updatedFlag = await FlagpilotFeatureFlag.findById(flag._id);
+    const updatedFlag = await models.Flag.findOne({ _id: flag._id, orgId });
     if (!updatedFlag) {
       continue;
     }
@@ -138,7 +165,7 @@ export async function processTrackEvent({
       totalConversions >= minConversions &&
       elapsedDays >= minRuntimeDays
     ) {
-      await recalculateFlagWeights(updatedFlag);
+      await recalculateFlagWeights(models, updatedFlag);
     }
   }
 }

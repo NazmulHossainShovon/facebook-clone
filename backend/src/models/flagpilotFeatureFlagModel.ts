@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { tenantScopePlugin } from "./plugins/tenantScopePlugin";
 
 export type FlagStatus = "active" | "paused" | "archived" | "completed";
 
@@ -22,6 +23,8 @@ export interface IFlagpilotTargetingRule {
 }
 
 export interface IFlagpilotFeatureFlag extends Document {
+  _id: mongoose.Types.ObjectId;
+  orgId: mongoose.Types.ObjectId;
   project: mongoose.Types.ObjectId;
   key: string;
   description?: string;
@@ -72,7 +75,8 @@ const targetingRuleSchema = new Schema<IFlagpilotTargetingRule>(
   { _id: false }
 );
 
-const flagpilotFeatureFlagSchema = new Schema<IFlagpilotFeatureFlag>({
+export const flagpilotFeatureFlagSchema = new Schema<IFlagpilotFeatureFlag>({
+  orgId: { type: Schema.Types.ObjectId, required: true, index: true },
   project: { type: Schema.Types.ObjectId, ref: "FlagpilotProject", required: true, index: true },
   key: {
     type: String,
@@ -106,6 +110,8 @@ const flagpilotFeatureFlagSchema = new Schema<IFlagpilotFeatureFlag>({
 });
 
 flagpilotFeatureFlagSchema.index({ project: 1, key: 1 }, { unique: true });
+flagpilotFeatureFlagSchema.index({ orgId: 1, project: 1 });
+flagpilotFeatureFlagSchema.plugin(tenantScopePlugin);
 
 export const FlagpilotFeatureFlag = mongoose.model<IFlagpilotFeatureFlag>(
   "FlagpilotFeatureFlag",

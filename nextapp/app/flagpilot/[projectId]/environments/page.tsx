@@ -2,7 +2,7 @@
 import React, { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import FlagModal from "../../../../components/flagpilot/FlagModal";
-import CopyKeyButton from "../../../../components/flagpilot/CopyKeyButton";
+import EnvironmentsPanel from "../../../../components/flagpilot/EnvironmentsPanel";
 import apiClient from "../../../lib/api-client";
 
 type Variant = {
@@ -25,7 +25,6 @@ type Flag = {
 type Project = {
   _id: string;
   name: string;
-  apiKey: string;
 };
 
 export default function ProjectFlagsPage() {
@@ -73,15 +72,7 @@ export default function ProjectFlagsPage() {
         </button>
       </div>
 
-      {project?.apiKey && (
-        <div className="border rounded p-3 mb-4 bg-gray-50 flex items-center justify-between">
-          <div>
-            <div className="text-xs text-gray-500">Project API Key (use as x-api-key in SDK)</div>
-            <div className="font-mono text-sm">{project.apiKey}</div>
-          </div>
-          <CopyKeyButton apiKey={project.apiKey} />
-        </div>
-      )}
+      <EnvironmentsPanel projectId={projectId} />
 
       <table className="w-full table-auto">
         <thead>

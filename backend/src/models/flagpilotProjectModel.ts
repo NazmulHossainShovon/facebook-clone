@@ -1,18 +1,21 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { tenantScopePlugin } from "./plugins/tenantScopePlugin";
 
+/** Data plane (tenant-owned). SDK keys live per environment in the control-plane FlagpilotApiKey. */
 export interface IFlagpilotProject extends Document {
+  _id: mongoose.Types.ObjectId;
   name: string;
   orgId: mongoose.Types.ObjectId;
-  apiKey: string;
   createdAt: Date;
 }
 
-const flagpilotProjectSchema = new Schema<IFlagpilotProject>({
+export const flagpilotProjectSchema = new Schema<IFlagpilotProject>({
   name: { type: String, required: true },
   orgId: { type: Schema.Types.ObjectId, required: true, index: true },
-  apiKey: { type: String, required: true, unique: true },
   createdAt: { type: Date, default: Date.now },
 });
+
+flagpilotProjectSchema.plugin(tenantScopePlugin);
 
 export const FlagpilotProject = mongoose.model<IFlagpilotProject>(
   "FlagpilotProject",

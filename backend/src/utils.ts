@@ -24,23 +24,30 @@ export const generateToken = (user: User) => {
 
 export const isAuth = (req: Request, res: Response, next: NextFunction) => {
   const { authorization } = req.headers;
-  if (authorization) {
-    const token = authorization.slice(7, authorization.length); // Bearer xxxxx
-    const decode = jwt.verify(
-      token,
-      process.env.JWT_SECRET as string
-    ) as JwtPayload & {
+  if (!authorization) {
+    res.status(401).json({ message: "No Token" });
+    return;
+  }
+  if (!authorization.startsWith("Bearer ")) {
+    res.status(401).json({ message: "Invalid token" });
+    return;
+  }
+
+  const token = authorization.slice(7); // Bearer xxxxx
+  try {
+    req.user = jwt.verify(token, process.env.JWT_SECRET as string) as JwtPayload & {
       _id: string;
       name: string;
       email: string;
       isAdmin: boolean;
       token: string;
     };
-    req.user = decode;
-    next();
-  } else {
-    res.status(401).json({ message: "No Token" });
+  } catch (_err) {
+    // Expired, malformed or wrongly signed tokens are an auth failure, not a server error
+    res.status(401).json({ message: "Invalid token" });
+    return;
   }
+  next();
 };
 
 export const checkTimeOffTeamLimit = async (

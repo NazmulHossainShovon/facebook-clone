@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { FLAGPILOT_ORG_HEADER, getSelectedOrgId, shouldSendOrgHeader } from './flagpilotOrg';
 
 const apiClient = axios.create({
   baseURL: process.env.NEXT_PUBLIC_API_URL,
@@ -14,6 +15,10 @@ apiClient.interceptors.request.use(
         config.headers.Authorization = `Bearer ${localStorage.getItem(
           'user-token'
         )}`;
+      }
+      const orgId = getSelectedOrgId();
+      if (orgId && shouldSendOrgHeader(config.url)) {
+        config.headers[FLAGPILOT_ORG_HEADER] = orgId;
       }
     }
     return config;

@@ -23,6 +23,8 @@ import { FlagpilotProvider } from "flagpilot-react";
 
 Default `baseUrl` is `http://localhost:4000/api/flagpilot/v1`.
 
+`apiKey` is the SDK key of one environment of your project: `fp_live_…` for production, `fp_test_…` for other environments. Use a different key per environment so staging traffic never counts toward experiment results. The dashboard shows a key only once, when it's created or rotated.
+
 ## Evaluate a flag
 
 ```tsx
@@ -67,7 +69,7 @@ function PurchaseComplete() {
 import { AutoFlagClient } from "flagpilot-react";
 
 const client = new AutoFlagClient({
-  apiKey: "fp_proj_...",
+  apiKey: "fp_live_...",
   baseUrl: "https://api.example.com/api/flagpilot/v1",
 });
 

@@ -8,6 +8,7 @@ import { redis } from "../utils/redis";
 // tuned with environment variables without code changes.
 const DEFAULT_LIMIT_PER_IP = 600;
 const DEFAULT_LIMIT_PER_API_KEY = 6000;
+const DEFAULT_LIMIT_PER_ORG = 30000;
 
 const readLimit = (envName: string, fallback: number) => {
   const value = Number(process.env[envName]);
@@ -47,6 +48,23 @@ export const flagpilotApiKeyLimiter = rateLimit({
     crypto.createHash("sha256").update(String(req.header("x-api-key"))).digest("hex").slice(0, 32),
   skip: (req: Request) => !req.header("x-api-key"),
   store: makeStore("key"),
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  passOnStoreError: true,
+  handler: tooManyRequests,
+});
+
+/**
+ * Per tenant (org), so one busy tenant can't crowd out the rest of the shared pool. Runs after the
+ * SDK key is resolved; an org's own `rateLimitPerMinute` overrides the FLAGPILOT_RATE_LIMIT_PER_ORG default.
+ */
+export const flagpilotOrgLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: (req: Request) =>
+    req.tenant?.rateLimitPerMinute ?? readLimit("FLAGPILOT_RATE_LIMIT_PER_ORG", DEFAULT_LIMIT_PER_ORG),
+  keyGenerator: (req: Request) => String(req.tenant?.orgId),
+  skip: (req: Request) => !req.tenant?.orgId,
+  store: makeStore("org"),
   standardHeaders: "draft-7",
   legacyHeaders: false,
   passOnStoreError: true,

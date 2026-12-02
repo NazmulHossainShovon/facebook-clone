@@ -26,7 +26,9 @@ describe("CreateProjectModal Integration Tests", () => {
     render(<CreateProjectModal {...defaultProps} />);
     expect(screen.getByText("Create Project")).toBeInTheDocument();
     expect(screen.getByLabelText(/project name/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/org id/i)).toBeInTheDocument();
+    // The org comes from the sidebar's org switcher, not a free-text field
+    expect(screen.queryByLabelText(/org id/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/organization selected in the sidebar/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
   });
@@ -56,7 +58,6 @@ describe("CreateProjectModal Integration Tests", () => {
     await waitFor(() => {
       expect(mockedApiClient.post).toHaveBeenCalledWith("/api/flagpilot/projects", {
         name: "My New Project",
-        orgId: undefined,
       });
       expect(defaultProps.onCreated).toHaveBeenCalledWith(createdProject);
       expect(defaultProps.onClose).toHaveBeenCalled();

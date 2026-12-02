@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import apiClient from "../../app/lib/api-client";
+import OrgSwitcher from "./OrgSwitcher";
 
 type Project = {
   _id: string;
@@ -43,9 +44,15 @@ export default function FlagpilotSidebar() {
       <h2 className="mb-1 text-lg font-bold text-gray-900">Flagpilot</h2>
       <p className="mb-4 text-xs text-gray-600">Manage projects, flags, and experiments.</p>
 
+      <OrgSwitcher />
+
       <nav className="space-y-1">
         <Link href="/flagpilot" className={getActiveClass(pathname === "/flagpilot")}>
           Projects
+        </Link>
+
+        <Link href="/flagpilot/settings/members" className={getActiveClass(pathname === "/flagpilot/settings/members")}>
+          Members
         </Link>
 
         <Link href="/flagpilot/test-playground" className={getActiveClass(pathname === "/flagpilot/test-playground")}>

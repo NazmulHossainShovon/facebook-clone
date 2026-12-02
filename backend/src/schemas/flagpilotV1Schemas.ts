@@ -2,7 +2,7 @@
  * Request and response shapes for the public FlagPilot SDK endpoints (/api/flagpilot/v1/*).
  *
  * These schemas are the single source of truth for that contract:
- * - the router validates incoming requests with them (see validateBody in flagpilotRouter.ts),
+ * - the router validates incoming requests with them (see validateBody in routers/flagpilot/sdk.ts),
  * - the OpenAPI document is generated from them (src/openapi/flagpilotV1Spec.ts),
  * - the React SDK's types are generated from that document,
  * - the contract tests check real responses against them.
