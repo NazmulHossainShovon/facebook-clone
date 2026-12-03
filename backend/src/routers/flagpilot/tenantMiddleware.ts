@@ -1,6 +1,7 @@
 import { NextFunction, Request, Response } from "express";
 import mongoose from "mongoose";
 import { isAuth } from "../../utils";
+import { logger } from "../../observability/logger";
 import { getCachedApiKey, getCachedOrg } from "../../services/flagpilotCacheService";
 import { getModelsForTarget, SiloTenantError } from "../../services/flagpilotDataPlane";
 import { ensurePersonalOrg, findMembershipRole } from "../../services/flagpilotOrgService";
@@ -17,7 +18,7 @@ function respondTenantError(res: Response, err: unknown) {
   if (err instanceof SiloTenantError) {
     return res.status(421).json({ error: err.message });
   }
-  console.error("Flagpilot tenant resolution failed", err);
+  logger.error({ err }, "Flagpilot tenant resolution failed");
   return res.status(500).json({ error: "failed to resolve tenant" });
 }
 

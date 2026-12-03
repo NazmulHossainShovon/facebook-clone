@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { dbMetricsPlugin } from "./plugins/dbMetricsPlugin";
 import { FlagpilotRole } from "../services/flagpilotTenantContext";
 
 /** Control plane: which users belong to which org, and with what role. */
@@ -17,6 +18,8 @@ export const flagpilotMembershipSchema = new Schema<IFlagpilotMembership>({
 });
 
 flagpilotMembershipSchema.index({ orgId: 1, userId: 1 }, { unique: true });
+
+flagpilotMembershipSchema.plugin(dbMetricsPlugin);
 
 export const FlagpilotMembership = mongoose.model<IFlagpilotMembership>(
   "FlagpilotMembership",

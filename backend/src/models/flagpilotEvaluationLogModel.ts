@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { dbMetricsPlugin } from "./plugins/dbMetricsPlugin";
 import { tenantScopePlugin } from "./plugins/tenantScopePlugin";
 
 /** Data plane (tenant-owned): one sticky assignment per flag, environment, user and goal. */
@@ -35,6 +36,8 @@ flagpilotEvaluationLogSchema.index({ flag: 1, environment: 1, userId: 1, goalEve
 flagpilotEvaluationLogSchema.index({ flag: 1, environment: 1, anonUserId: 1, goalEvent: 1 });
 flagpilotEvaluationLogSchema.index({ orgId: 1, flag: 1 });
 flagpilotEvaluationLogSchema.plugin(tenantScopePlugin);
+
+flagpilotEvaluationLogSchema.plugin(dbMetricsPlugin);
 
 export const FlagpilotEvaluationLog = mongoose.model<IFlagpilotEvaluationLog>(
   "FlagpilotEvaluationLog",

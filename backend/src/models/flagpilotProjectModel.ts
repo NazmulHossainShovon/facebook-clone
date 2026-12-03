@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { dbMetricsPlugin } from "./plugins/dbMetricsPlugin";
 import { tenantScopePlugin } from "./plugins/tenantScopePlugin";
 
 /** Data plane (tenant-owned). SDK keys live per environment in the control-plane FlagpilotApiKey. */
@@ -16,6 +17,8 @@ export const flagpilotProjectSchema = new Schema<IFlagpilotProject>({
 });
 
 flagpilotProjectSchema.plugin(tenantScopePlugin);
+
+flagpilotProjectSchema.plugin(dbMetricsPlugin);
 
 export const FlagpilotProject = mongoose.model<IFlagpilotProject>(
   "FlagpilotProject",

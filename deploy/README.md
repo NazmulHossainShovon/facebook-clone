@@ -47,3 +47,18 @@ Notes
 - The systemd unit uses `EnvironmentFile=/home/shovon/my-data/projects/facebook-clone/backend/.env`. Edit the unit if your repository is in a different path.
 - For production TLS, use `certbot --nginx` or terminate TLS at a load balancer.
 - If you prefer `pm2`, run `pm2 start build/index.js --name facebook-clone-api` instead of creating a systemd unit.
+
+Observability (OpenTelemetry)
+
+The API exports traces, metrics and logs over OTLP to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4318`). The systemd unit preloads `build/instrumentation.js` with `node -r`. Run an OpenTelemetry Collector (the `otelcol-contrib` distribution, which includes tail sampling) on the same host:
+
+```bash
+BACKEND_OTLP_ENDPOINT=https://otlp.example.com BACKEND_OTLP_AUTH="Bearer <token>" \
+  otelcol-contrib --config deploy/observability/otel-collector.yaml
+```
+
+- `deploy/observability/otel-collector.yaml`: receives OTLP on localhost, drops credential headers, tail-samples traces, and forwards everything to your backend. Changing vendors only means changing its `exporters` section.
+- `deploy/observability/alerts/flagpilot.rules.yaml`: Prometheus-format alert and recording rules (Prometheus, Mimir or Grafana).
+- `deploy/observability/grafana/dashboards/`: the FlagPilot fleet-overview and tenant drill-down dashboards; import them into Grafana.
+- For the collector's tail sampler to see every error, set `FLAGPILOT_TRACE_SAMPLE_RATIO_SDK=1` on the API so it doesn't head-sample first.
+- Locally, `docker compose up -d lgtm` runs the whole stack with these dashboards and rules (Grafana on http://localhost:3001).

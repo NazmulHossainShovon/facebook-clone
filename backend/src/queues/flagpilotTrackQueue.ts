@@ -1,4 +1,4 @@
-import { Queue, QueueScheduler, Worker } from "bullmq";
+import { Job, Queue, QueueScheduler, Worker } from "bullmq";
 import { getBullmqConnection } from "./bullmqConnection";
 import {
   FlagpilotTrackJobData,
@@ -6,24 +6,50 @@ import {
   resolveLegacyJobOrgId,
 } from "../services/flagpilotTrackService";
 import { runWithTenant } from "../services/flagpilotTenantContext";
+import { logger } from "../observability/logger";
+import { recordTrackJob, recordTrackQueueLag } from "../observability/metrics";
+import { withConsumerSpan, withProducerSpan } from "../observability/queueTracing";
 
-/** Runs a track job as the tenant it was enqueued for. */
-async function runTrackJob(data: FlagpilotTrackJobData): Promise<void> {
-  const orgId = data.orgId ?? (await resolveLegacyJobOrgId(data.projectId));
-  if (!orgId) {
-    console.warn(`Flagpilot: dropped track job for unknown project ${data.projectId}`);
-    return;
-  }
-  return runWithTenant(
-    {
-      orgId,
-      source: "worker",
-      projectId: data.projectId,
-      environmentId: data.environmentId,
-      isProduction: data.isProduction,
-    },
-    () => processTrackEvent({ ...data, orgId })
-  );
+/**
+ * Runs a track job as the tenant it was enqueued for, in a span that continues the trace of
+ * the /v1/track request that enqueued it.
+ */
+export async function runTrackJob(
+  data: FlagpilotTrackJobData,
+  job?: Pick<Job, "id" | "attemptsMade" | "timestamp" | "processedOn">
+): Promise<void> {
+  return withConsumerSpan(FLAGPILOT_TRACK_QUEUE, job ?? {}, data.traceContext, async (span) => {
+    // Wait time before the first attempt only; retries also include their backoff delay.
+    // (BullMQ 1.x already counts the running attempt in attemptsMade, newer versions don't.)
+    if (job?.timestamp && (job.attemptsMade ?? 0) <= 1) {
+      recordTrackQueueLag(((job.processedOn ?? Date.now()) - job.timestamp) / 1000, data.orgId);
+    }
+    const orgId = data.orgId ?? (await resolveLegacyJobOrgId(data.projectId));
+    if (!orgId) {
+      recordTrackJob("dropped");
+      span.addEvent("flagpilot.track.dropped", { reason: "unknown_project" });
+      logger.warn({ "flagpilot.project.id": data.projectId }, "Flagpilot: dropped track job for unknown project");
+      return;
+    }
+    await runWithTenant(
+      {
+        orgId,
+        source: "worker",
+        projectId: data.projectId,
+        environmentId: data.environmentId,
+        isProduction: data.isProduction,
+      },
+      () => processTrackEvent({ ...data, orgId })
+    );
+    recordTrackJob("completed", orgId);
+  });
+}
+
+/** Enqueues a track event, carrying the current trace so the worker can continue it. */
+export async function enqueueTrackEvent(data: Omit<FlagpilotTrackJobData, "traceContext">): Promise<void> {
+  await withProducerSpan(FLAGPILOT_TRACK_QUEUE, async (traceContext) => {
+    await flagpilotTrackQueue.add("track", { ...data, traceContext });
+  });
 }
 
 // Tests get a per-process queue so a locally running dev server's worker can't steal
@@ -54,7 +80,7 @@ export function startFlagpilotTrackWorker(): Worker<FlagpilotTrackJobData> {
 
   worker = new Worker<FlagpilotTrackJobData>(
     FLAGPILOT_TRACK_QUEUE,
-    async (job) => runTrackJob(job.data),
+    async (job) => runTrackJob(job.data, job),
     {
       connection,
       concurrency: Number(process.env.FLAGPILOT_TRACK_CONCURRENCY || 10),
@@ -64,11 +90,18 @@ export function startFlagpilotTrackWorker(): Worker<FlagpilotTrackJobData> {
   worker.on("failed", (job, err) => {
     const attempts = job?.opts.attempts ?? 1;
     const exhausted = (job?.attemptsMade ?? 0) >= attempts;
-    console.error(
-      `Flagpilot track job ${job?.id} failed (attempt ${job?.attemptsMade}/${attempts})${
-        exhausted ? " — giving up" : ""
-      }:`,
-      err?.message || err
+    recordTrackJob(exhausted ? "failed" : "retrying", job?.data.orgId);
+    logger.error(
+      {
+        err,
+        "tenant.id": job?.data.orgId,
+        "flagpilot.project.id": job?.data.projectId,
+        jobId: job?.id,
+        attempt: job?.attemptsMade,
+        maxAttempts: attempts,
+        exhausted,
+      },
+      exhausted ? "Flagpilot track job failed, giving up" : "Flagpilot track job failed, will retry"
     );
   });
 

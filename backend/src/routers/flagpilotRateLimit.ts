@@ -3,6 +3,8 @@ import { Request, Response } from "express";
 import rateLimit from "express-rate-limit";
 import { RedisStore } from "rate-limit-redis";
 import { redis } from "../utils/redis";
+import { trace } from "@opentelemetry/api";
+import { recordRateLimitRejection } from "../observability/metrics";
 
 // Limits for the public /v1/* SDK endpoints, per minute. Read on every request so they can be
 // tuned with environment variables without code changes.
@@ -25,7 +27,11 @@ const makeStore = (name: string) =>
     sendCommand: (...args: string[]) => redis.sendCommand(args),
   });
 
-const tooManyRequests = (_req: Request, res: Response) => {
+/** 429 handler that also counts the rejection per tenant and marks the request span. */
+const tooManyRequests = (scope: "ip" | "key" | "org") => (req: Request, res: Response) => {
+  // The ip/key limiters run before the API key is resolved, so their tenant is "unknown"
+  recordRateLimitRejection(scope, req.tenant?.orgId);
+  trace.getActiveSpan()?.addEvent("flagpilot.rate_limited", { scope });
   res.status(429).json({ error: "Too many requests, please slow down and retry later." });
 };
 
@@ -37,7 +43,7 @@ export const flagpilotIpLimiter = rateLimit({
   standardHeaders: "draft-7",
   legacyHeaders: false,
   passOnStoreError: true, // never block SDK traffic because Redis is unavailable
-  handler: tooManyRequests,
+  handler: tooManyRequests("ip"),
 });
 
 /** Per project API key, so one leaked key can't flood the system from many IPs. */
@@ -51,7 +57,7 @@ export const flagpilotApiKeyLimiter = rateLimit({
   standardHeaders: "draft-7",
   legacyHeaders: false,
   passOnStoreError: true,
-  handler: tooManyRequests,
+  handler: tooManyRequests("key"),
 });
 
 /**
@@ -68,5 +74,5 @@ export const flagpilotOrgLimiter = rateLimit({
   standardHeaders: "draft-7",
   legacyHeaders: false,
   passOnStoreError: true,
-  handler: tooManyRequests,
+  handler: tooManyRequests("org"),
 });

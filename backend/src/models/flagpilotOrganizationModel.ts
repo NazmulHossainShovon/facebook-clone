@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { dbMetricsPlugin } from "./plugins/dbMetricsPlugin";
 import { FlagpilotRole } from "../services/flagpilotTenantContext";
 
 /**
@@ -24,6 +25,8 @@ export interface IFlagpilotOrganization extends Document {
   isolationTier: FlagpilotIsolationTier;
   dataPlane?: string;
   rateLimitPerMinute?: number;
+  // Operator setting: trace sample rate (0..1) for this org's requests, overriding the defaults
+  traceSampleRate?: number;
   // Reserved: map identity-provider groups to org roles once a SAML/OIDC provider exists
   idpGroupMappings: IFlagpilotIdpGroupMapping[];
   createdAt: Date;
@@ -44,9 +47,12 @@ export const flagpilotOrganizationSchema = new Schema<IFlagpilotOrganization>({
   isolationTier: { type: String, enum: ["pool", "bridge", "silo"], default: "pool" },
   dataPlane: { type: String, match: /^[A-Za-z0-9_]+$/ },
   rateLimitPerMinute: { type: Number, min: 1 },
+  traceSampleRate: { type: Number, min: 0, max: 1 },
   idpGroupMappings: { type: [idpGroupMappingSchema], default: [] },
   createdAt: { type: Date, default: Date.now },
 });
+
+flagpilotOrganizationSchema.plugin(dbMetricsPlugin);
 
 export const FlagpilotOrganization = mongoose.model<IFlagpilotOrganization>(
   "FlagpilotOrganization",

@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { dbMetricsPlugin } from "./plugins/dbMetricsPlugin";
 
 /**
  * Control plane: the directory that maps an SDK key to its tenant. It lives in the shared database
@@ -28,5 +29,7 @@ export const flagpilotApiKeySchema = new Schema<IFlagpilotApiKey>({
 });
 
 flagpilotApiKeySchema.index({ orgId: 1, environmentId: 1, revokedAt: 1 });
+
+flagpilotApiKeySchema.plugin(dbMetricsPlugin);
 
 export const FlagpilotApiKey = mongoose.model<IFlagpilotApiKey>("FlagpilotApiKey", flagpilotApiKeySchema);

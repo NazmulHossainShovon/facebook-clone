@@ -1,0 +1,18 @@
+# Prometheus config for the local grafana/otel-lgtm stack (docker-compose `lgtm` service).
+# Same as the image's default, plus FlagPilot's resource attributes as labels and its alert rules.
+otlp:
+  keep_identifying_resource_attributes: true
+  promote_resource_attributes:
+    - service.instance.id
+    - service.name
+    - service.namespace
+    - service.version
+    - deployment.environment.name
+    - flagpilot.isolation_tier
+
+storage:
+  tsdb:
+    out_of_order_time_window: 10m
+
+rule_files:
+  - /otel-lgtm/flagpilot-alerts/*.yaml

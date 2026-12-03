@@ -246,6 +246,53 @@ npm run flagpilot:migrate-tenancy                # apply (safe to re-run)
 
 It creates each owner's personal org, a Production environment per project, moves plaintext project keys into the hashed key directory (so existing SDK installs keep working), stamps the tenant on flags and logs, and swaps the legacy indexes.
 
+## Observability (tenant-aware)
+
+Every trace span, log line and metric the API produces inside a tenant carries **`tenant.id`** (the org id), so you can isolate one customer's requests, debug a single failed call, and see who a noisy neighbour is. It's built on OpenTelemetry and exports OTLP, so the backend is your choice.
+
+**How the tenant gets on every signal**: the tenant middleware and the queue worker already run each request or job inside `runWithTenant`. That call tags the request's server span, a span processor tags every child span (MongoDB, Redis, outgoing HTTP), the pino logger's mixin adds it to each log line, and the metric helpers read it from the same context. Handlers never pass it around.
+
+| Signal | What carries the tenant |
+|---|---|
+| Traces | `tenant.id`, `flagpilot.project.id`, `flagpilot.environment.id`, `flagpilot.environment.production`, `flagpilot.tenant.source`, plus `enduser.id` on dashboard calls. `/v1/track` -> queue -> worker -> MongoDB is one trace (W3C trace context travels in the job). |
+| Logs | Same fields plus `trace_id` / `span_id`, as JSON on stdout and over OTLP. API keys, tokens, cookies and passwords are redacted. |
+| Metrics | `tenant.id` only (plus low-cardinality labels). Project, environment, user and flag ids never become metric labels. |
+
+**Metrics** (Prometheus names in brackets):
+
+| Metric | Labels | Use |
+|---|---|---|
+| `flagpilot.http.server.duration` [`flagpilot_http_server_duration_seconds`] | tenant, route template, method, status | Per-tenant SLA latency and error rate |
+| `flagpilot.evaluations` | tenant, outcome (`assigned`, `sticky`, `targeted_out`, `completed`, `not_found`, `error`), production | Usage and cost attribution |
+| `flagpilot.conversions`, `flagpilot.conversions.dropped` | tenant, reason (`over_cap`, `unmatched`, `duplicate_event`) | Data quality |
+| `flagpilot.rate_limit.rejections` | tenant, scope (`ip`, `key`, `org`) | Noisy neighbours (ip/key rejections happen before the tenant is known: `tenant.id="unknown"`) |
+| `flagpilot.track.queue.lag`, `flagpilot.track.jobs` | tenant, outcome | Worker health |
+| `flagpilot.cache.lookups` | tenant, cache, result (`l1_hit`, `l2_hit`, `miss`, `error`) | `error` = Redis down, serving from MongoDB |
+| `flagpilot.db.operation.duration` | tenant, collection, operation, database | Tenants that need a dedicated database |
+
+To bound cardinality, each process labels at most `FLAGPILOT_METRICS_MAX_TENANTS` tenants (default 500); later ones are reported as `tenant.id="other"` (an alert fires when that happens).
+
+**Sampling**: `/v1/*` keeps `FLAGPILOT_TRACE_SAMPLE_RATIO_SDK` of traces (default `0.1`), everything else `FLAGPILOT_TRACE_SAMPLE_RATIO` (default `1`). To trace one customer at 100% while debugging, set `traceSampleRate: 1` on their `flagpilotorganizations` document (an operator setting, like `rateLimitPerMinute`; it takes effect once their key and org are in the in-memory cache). A `traceparent` sent by a client can't force sampling.
+
+**Running it locally**: start the bundled stack (OpenTelemetry Collector, Prometheus, Tempo, Loki and Grafana) and run the API as usual. `npm run dev` / `npm start` preload `src/instrumentation.ts`, which must load before express and mongoose:
+
+```bash
+docker compose up -d lgtm
+```
+
+Grafana is on http://localhost:3001 with two provisioned dashboards in the **FlagPilot** folder: **fleet overview** (top tenants by traffic, errors, latency, quota hits, queue and cache health, 24h usage) and **tenant drill-down** (pick an org id: latency percentiles, outcomes, conversions, quota, MongoDB, queue, plus that tenant's logs and traces). Alert rules (per-tenant error-budget burn, slow evaluations, quota hits, traffic share, queue lag, failing jobs, cache fail-open) live in `deploy/observability/alerts/` and are loaded by the local Prometheus.
+
+| Setting | Default | |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | Where the collector listens |
+| `OTEL_SDK_DISABLED` | `false` | `true` turns off traces, metrics and OTLP logs (always off under `NODE_ENV=test`) |
+| `OTEL_SERVICE_NAME` | `flagpilot-api` | |
+| `DEPLOYMENT_ENVIRONMENT` | `NODE_ENV` | `deployment.environment.name` |
+| `FLAGPILOT_ISOLATION_TIER` | `pool` | Set on a dedicated (silo) deployment so dashboards can tell it apart |
+| `LOG_LEVEL` | `info` | Successful requests log at `debug`, 4xx at `warn`, 5xx at `error` |
+
+In production, run an OpenTelemetry Collector next to the API with `deploy/observability/otel-collector.yaml`: it strips credential headers, tail-samples (always keeps errors, slow and rate-limited traces, plus any org ids you list) and forwards to your backend. See `deploy/README.md`.
+
 ## Trust Model & Abuse Protection
 
 The SDK's API key is shipped to browsers, so anyone can call the public `/v1/*` endpoints with it. Flagpilot does **not** verify that a caller really is the `userId` it sends. The endpoints are designed so that an unverified caller can do as little damage as possible:

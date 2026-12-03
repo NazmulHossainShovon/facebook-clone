@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { dbMetricsPlugin } from "./plugins/dbMetricsPlugin";
 import { tenantScopePlugin } from "./plugins/tenantScopePlugin";
 
 export type FlagStatus = "active" | "paused" | "archived" | "completed";
@@ -112,6 +113,8 @@ export const flagpilotFeatureFlagSchema = new Schema<IFlagpilotFeatureFlag>({
 flagpilotFeatureFlagSchema.index({ project: 1, key: 1 }, { unique: true });
 flagpilotFeatureFlagSchema.index({ orgId: 1, project: 1 });
 flagpilotFeatureFlagSchema.plugin(tenantScopePlugin);
+
+flagpilotFeatureFlagSchema.plugin(dbMetricsPlugin);
 
 export const FlagpilotFeatureFlag = mongoose.model<IFlagpilotFeatureFlag>(
   "FlagpilotFeatureFlag",

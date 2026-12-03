@@ -1,3 +1,4 @@
+import { logger } from "../../observability/logger";
 import crypto from "crypto";
 import express from "express";
 import mongoose from "mongoose";
@@ -225,5 +226,5 @@ export function selectWeightedVariant(variants: IFlagpilotVariant[]): IFlagpilot
 
 /** For best-effort cleanup whose failure must not mask the original error. */
 export function logCleanupError(err: unknown): void {
-  console.error("Flagpilot cleanup step failed", err);
+  logger.error({ err }, "Flagpilot cleanup step failed");
 }

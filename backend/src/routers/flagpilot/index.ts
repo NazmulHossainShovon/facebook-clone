@@ -1,6 +1,7 @@
 import express from "express";
 import { flagpilotApiKeyLimiter, flagpilotIpLimiter } from "../flagpilotRateLimit";
 import { requireUserTenant } from "./tenantMiddleware";
+import { httpLogger, httpMetrics } from "../../observability/httpTelemetry";
 import sdkRouter from "./sdk";
 import orgsRouter from "./orgs";
 import projectsRouter from "./projects";
@@ -18,6 +19,9 @@ export { MAX_ATTRIBUTE_KEYS, MAX_ATTRIBUTE_VALUE_LENGTH } from "../../schemas/fl
  * - everything else (dashboard): the signed-in user's selected org (x-flagpilot-org-id)
  */
 const router = express.Router();
+
+// Per-tenant access logs and latency metrics (the tenant is read when the response finishes)
+router.use(httpLogger, httpMetrics);
 
 // Public SDK endpoints are reachable with a key shipped to browsers, so rate-limit them
 router.use("/v1", flagpilotIpLimiter, flagpilotApiKeyLimiter, sdkRouter);

@@ -14,3 +14,20 @@ services:
       - "5173:5173"
     volumes:
       - ./frontend:/app
+  # Local observability stack: OpenTelemetry Collector + Prometheus + Tempo + Loki + Grafana.
+  # Grafana on http://localhost:3001 (admin/admin); the API exports OTLP to localhost:4318.
+  lgtm:
+    image: grafana/otel-lgtm:0.11.0
+    container_name: fb-lgtm
+    # Five services in one container; cap it so it can't starve the rest of a dev machine
+    mem_limit: 2g
+    ports:
+      - "3001:3000"
+      - "4317:4317"
+      - "4318:4318"
+      - "9090:9090"
+    volumes:
+      - ./deploy/observability/prometheus.yaml:/otel-lgtm/prometheus.yaml:ro
+      - ./deploy/observability/alerts:/otel-lgtm/flagpilot-alerts:ro
+      - ./deploy/observability/grafana/provisioning/flagpilot-dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/flagpilot-dashboards.yaml:ro
+      - ./deploy/observability/grafana/dashboards:/otel-lgtm/flagpilot-dashboards:ro

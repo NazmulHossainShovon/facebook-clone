@@ -1,4 +1,7 @@
 import { AsyncLocalStorage } from "async_hooks";
+import { context, trace } from "@opentelemetry/api";
+import { getRPCMetadata } from "@opentelemetry/core";
+import { tenantAttributes } from "../observability/attributes";
 
 export type FlagpilotRole = "owner" | "admin" | "member";
 
@@ -20,8 +23,16 @@ export interface TenantContext {
 
 const storage = new AsyncLocalStorage<TenantContext>();
 
-/** Runs `fn` (and everything it awaits) as the given tenant. */
+/**
+ * Runs `fn` (and everything it awaits) as the given tenant. Also tags the active span (the
+ * request's server span, or a job's consumer span) with the tenant, since it started before the
+ * tenant was known; spans started inside `fn` are tagged by TenantSpanProcessor.
+ */
 export function runWithTenant<T>(ctx: TenantContext, fn: () => T): T {
+  const attrs = tenantAttributes(ctx);
+  trace.getActiveSpan()?.setAttributes(attrs);
+  // The active span may be an express middleware span; tag the HTTP server span too
+  getRPCMetadata(context.active())?.span?.setAttributes(attrs);
   return storage.run(ctx, fn);
 }
 

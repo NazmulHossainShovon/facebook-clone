@@ -5,6 +5,10 @@ import { FlagpilotOrganization, FlagpilotIsolationTier } from "../models/flagpil
 import type { TenantModels } from "./flagpilotDataPlane";
 import { getJson, setJson, delKey, publishChannel, subscribeChannel } from "../utils/redis";
 import crypto from "crypto";
+import { trace } from "@opentelemetry/api";
+import { logger } from "../observability/logger";
+import { recordCacheLookup } from "../observability/metrics";
+import { registerSampleRateResolver } from "../observability/sampling";
 
 export const FLAGPILOT_CACHE_CHANNEL = "flagpilot:cache:invalidation";
 const DEFAULT_CACHE_TTL_SECONDS = 3600; // 1 hour for Redis
@@ -32,6 +36,8 @@ export interface CachedOrg {
   isolationTier: FlagpilotIsolationTier;
   dataPlane?: string;
   rateLimitPerMinute?: number;
+  // Trace sample rate override (0..1), e.g. 1 while debugging this customer
+  traceSampleRate?: number;
 }
 
 // Local in-process memory L1 caches
@@ -75,16 +81,16 @@ export function handleInvalidationMessage(rawMsg: string): void {
     if (msg.type === "flag" && msg.orgId && msg.projectId && msg.flagKey) {
       const cacheKey = buildFlagCacheKey(msg.orgId, msg.projectId, msg.flagKey);
       localFlagCache.delete(cacheKey);
-      console.log(`[PID ${process.pid}] Evicted local L1 flag cache for key: ${cacheKey}`);
+      logger.debug({ cacheKey }, "Evicted local L1 flag cache entry");
     } else if (msg.type === "apiKey" && msg.keyHash) {
       localApiKeyCache.delete(buildApiKeyCacheKey(msg.keyHash));
-      console.log(`[PID ${process.pid}] Evicted local L1 API key cache entry`);
+      logger.debug("Evicted local L1 API key cache entry");
     } else if (msg.type === "org" && msg.orgId) {
       localOrgCache.delete(buildOrgCacheKey(msg.orgId));
-      console.log(`[PID ${process.pid}] Evicted local L1 org cache for org: ${msg.orgId}`);
+      logger.debug({ "tenant.id": msg.orgId }, "Evicted local L1 org cache entry");
     }
   } catch (err) {
-    console.error("Flagpilot handle invalidation error:", err);
+    logger.error({ err }, "Flagpilot handle invalidation error");
   }
 }
 
@@ -105,19 +111,26 @@ async function readThrough<T>(
 ): Promise<T | null> {
   const now = Date.now();
 
+  const cache = cacheKey.split(":")[1];
   const hit = l1.get(cacheKey);
   if (hit && hit.expiresAt > now) {
+    recordCacheLookup(cache, "l1_hit");
     return hit.value;
   }
 
   try {
     const cached = await getJson(cacheKey);
     if (cached) {
+      recordCacheLookup(cache, "l2_hit");
       l1.set(cacheKey, { value: cached as T, expiresAt: now + DEFAULT_L1_TTL_MS });
       return cached as T;
     }
+    recordCacheLookup(cache, "miss");
   } catch (err) {
-    console.error(`Flagpilot cache get error for ${cacheKey.split(":")[1]}; falling back to DB`, err);
+    // Fail open: Redis being down must not take the API down, but it should be visible
+    recordCacheLookup(cache, "error");
+    trace.getActiveSpan()?.addEvent("flagpilot.cache.fail_open", { cache });
+    logger.error({ err, cache }, "Flagpilot cache get failed; falling back to DB");
   }
 
   const value = await load();
@@ -125,7 +138,7 @@ async function readThrough<T>(
     try {
       await setJson(cacheKey, value, DEFAULT_CACHE_TTL_SECONDS);
     } catch (err) {
-      console.error(`Flagpilot cache set error for ${cacheKey.split(":")[1]}`, err);
+      logger.error({ err, cache }, "Flagpilot cache set failed");
     }
     l1.set(cacheKey, { value, expiresAt: now + DEFAULT_L1_TTL_MS });
   }
@@ -140,14 +153,14 @@ async function evict(l1: Map<string, unknown>, cacheKey: string, message: Flagpi
   try {
     await delKey(cacheKey);
   } catch (err) {
-    console.error(`Flagpilot cache invalidate ${message.type} error`, err);
+    logger.error({ err, cache: message.type }, "Flagpilot cache invalidate failed");
   }
 
   // 3. Broadcast invalidation to all other backend instances via Redis Pub/Sub
   try {
     await publishChannel(FLAGPILOT_CACHE_CHANNEL, { ...message, sourcePid: process.pid });
   } catch (err) {
-    console.error(`Flagpilot publish ${message.type} invalidation error`, err);
+    logger.error({ err, cache: message.type }, "Flagpilot cache invalidation publish failed");
   }
 }
 
@@ -185,9 +198,28 @@ export async function getCachedOrg(orgId: Id): Promise<CachedOrg | null> {
       isolationTier: org.isolationTier ?? "pool",
       dataPlane: org.dataPlane,
       rateLimitPerMinute: org.rateLimitPerMinute,
+      traceSampleRate: org.traceSampleRate,
     };
   });
 }
+
+/**
+ * An org's trace sample rate override, from the in-memory cache only: the sampler runs
+ * synchronously before the request is routed, so a cold cache just means the default rate.
+ */
+export function peekTraceSampleRate(headers: { apiKey?: string; orgId?: string }): number | undefined {
+  const now = Date.now();
+  let orgId = headers.orgId;
+  if (headers.apiKey) {
+    const key = localApiKeyCache.get(buildApiKeyCacheKey(hashApiKey(headers.apiKey)));
+    if (key && key.expiresAt > now) orgId = key.value.orgId;
+  }
+  if (!orgId) return undefined;
+  const org = localOrgCache.get(buildOrgCacheKey(orgId));
+  return org && org.expiresAt > now ? org.value.traceSampleRate : undefined;
+}
+
+registerSampleRateResolver(peekTraceSampleRate);
 
 /** Call after changing an org's tier, data plane or quota. */
 export async function invalidateOrgCache(orgId: Id): Promise<void> {

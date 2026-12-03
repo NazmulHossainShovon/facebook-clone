@@ -1,0 +1,114 @@
+# FlagPilot alert rules (Prometheus rule format; loadable by Prometheus, Mimir or Grafana).
+# Metric names are the OTLP -> Prometheus translations of the instruments in
+# backend/src/observability/metrics.ts (dots become underscores, `tenant.id` becomes `tenant_id`).
+#
+# SLO: 99.9% of /v1/evaluate requests succeed and 99% finish under 250ms, per tenant.
+groups:
+  - name: flagpilot-recording
+    interval: 30s
+    rules:
+      - record: tenant:flagpilot_evaluate_requests:rate5m
+        expr: |
+          sum by (tenant_id) (rate(flagpilot_http_server_duration_seconds_count{http_route="/api/flagpilot/v1/evaluate"}[5m]))
+      - record: tenant:flagpilot_evaluate_errors:rate5m
+        expr: |
+          sum by (tenant_id) (rate(flagpilot_http_server_duration_seconds_count{http_route="/api/flagpilot/v1/evaluate", http_response_status_code=~"5.."}[5m]))
+      - record: tenant:flagpilot_evaluate_error_ratio:rate1h
+        expr: |
+          sum by (tenant_id) (rate(flagpilot_http_server_duration_seconds_count{http_route="/api/flagpilot/v1/evaluate", http_response_status_code=~"5.."}[1h]))
+          /
+          sum by (tenant_id) (rate(flagpilot_http_server_duration_seconds_count{http_route="/api/flagpilot/v1/evaluate"}[1h]))
+      - record: tenant:flagpilot_evaluate_error_ratio:rate5m
+        expr: |
+          tenant:flagpilot_evaluate_errors:rate5m / tenant:flagpilot_evaluate_requests:rate5m
+      - record: tenant:flagpilot_evaluate_latency_p95:5m
+        expr: |
+          histogram_quantile(0.95, sum by (tenant_id, le) (rate(flagpilot_http_server_duration_seconds_bucket{http_route="/api/flagpilot/v1/evaluate"}[5m])))
+      - record: tenant:flagpilot_org_rate_limited:rate5m
+        expr: |
+          sum by (tenant_id) (rate(flagpilot_rate_limit_rejections_total{scope="org"}[5m]))
+
+  - name: flagpilot-alerts
+    rules:
+      # Multi-window burn rate on the 99.9% availability SLO (14.4x burn = 2% of a 30d budget in 1h)
+      - alert: FlagpilotTenantErrorBudgetBurn
+        expr: |
+          tenant:flagpilot_evaluate_error_ratio:rate5m > (14.4 * 0.001)
+          and
+          tenant:flagpilot_evaluate_error_ratio:rate1h > (14.4 * 0.001)
+          and
+          tenant:flagpilot_evaluate_requests:rate5m > 0.1
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Tenant {{ $labels.tenant_id }} is burning its evaluate error budget"
+          description: "{{ $value | humanizePercentage }} of /v1/evaluate requests for tenant {{ $labels.tenant_id }} are failing."
+
+      - alert: FlagpilotTenantSlowEvaluations
+        expr: |
+          tenant:flagpilot_evaluate_latency_p95:5m > 0.25
+          and
+          tenant:flagpilot_evaluate_requests:rate5m > 0.1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "p95 evaluate latency for tenant {{ $labels.tenant_id }} is {{ $value | humanizeDuration }}"
+
+      # Noisy neighbour: one tenant hitting its org quota hard (its own traffic is being shed)
+      - alert: FlagpilotTenantRateLimited
+        expr: tenant:flagpilot_org_rate_limited:rate5m > 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Tenant {{ $labels.tenant_id }} is being rate limited ({{ $value | humanize }} rejections/s)"
+          description: "Consider raising its rateLimitPerMinute or moving it to a dedicated data plane."
+
+      # One tenant taking more than half of all SDK traffic on the shared pool
+      - alert: FlagpilotTenantTrafficShare
+        expr: |
+          tenant:flagpilot_evaluate_requests:rate5m
+          / scalar(sum(tenant:flagpilot_evaluate_requests:rate5m)) > 0.5
+          and
+          tenant:flagpilot_evaluate_requests:rate5m > 50
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "Tenant {{ $labels.tenant_id }} serves {{ $value | humanizePercentage }} of evaluate traffic"
+
+      - alert: FlagpilotTrackQueueLag
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(flagpilot_track_queue_lag_seconds_bucket[5m]))) > 30
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Conversions are waiting {{ $value | humanizeDuration }} (p95) before processing"
+
+      - alert: FlagpilotTrackJobsFailing
+        expr: sum by (tenant_id) (rate(flagpilot_track_jobs_total{outcome="failed"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Track jobs for tenant {{ $labels.tenant_id }} are failing after all retries"
+
+      # Redis down: requests still work (fail open) but every lookup hits MongoDB
+      - alert: FlagpilotCacheFailingOpen
+        expr: sum(rate(flagpilot_cache_lookups_total{result="error"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "FlagPilot cache lookups are failing; serving from MongoDB"
+
+      - alert: FlagpilotTenantLabelOverflow
+        expr: sum(rate(flagpilot_evaluations_total{tenant_id="other"}[15m])) > 0
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "More tenants than FLAGPILOT_METRICS_MAX_TENANTS; some are reported as tenant_id=\"other\""

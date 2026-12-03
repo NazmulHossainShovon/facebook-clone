@@ -5,6 +5,9 @@ import { redis } from "../utils/redis";
 import { invalidateFlagCache } from "./flagpilotCacheService";
 import { poolModels, TenantModels } from "./flagpilotDataPlane";
 import { getTenantModels } from "./flagpilotOrgService";
+import { logger } from "../observability/logger";
+import { recordConversion, recordConversionDropped } from "../observability/metrics";
+import { trace } from "@opentelemetry/api";
 
 export type FlagpilotTrackJobData = {
   // Jobs enqueued before multi-tenancy carry only projectId; the tenant is looked up for those
@@ -14,6 +17,8 @@ export type FlagpilotTrackJobData = {
   isProduction?: boolean;
   eventName: string;
   userIdsToMatch: string[];
+  // W3C trace context of the request that enqueued the job, so the worker continues its trace
+  traceContext?: Record<string, string>;
 };
 
 /** Finds the org of a legacy job that was enqueued without one (pool tenants only). */
@@ -69,7 +74,7 @@ async function isWithinRepeatableConversionCap(
     }
     return count <= cap;
   } catch (error) {
-    console.error("Flagpilot conversion cap check failed; allowing conversion", error);
+    logger.error({ err: error }, "Flagpilot conversion cap check failed; allowing conversion");
     return true;
   }
 }
@@ -100,6 +105,9 @@ export async function processTrackEvent({
     trackedGoals: eventName,
     status: { $in: ["active", "archived", "paused", "completed"] },
   });
+  if (matchingFlags.length === 0) {
+    recordConversionDropped("unmatched");
+  }
 
   for (const flag of matchingFlags) {
     const setting = flag.goalSettings?.find((gs) => gs.eventName === eventName);
@@ -124,16 +132,24 @@ export async function processTrackEvent({
       { new: true }
     );
 
-    if (!evalLog || !isProduction) {
+    if (!evalLog) {
+      recordConversionDropped("unmatched");
+      continue;
+    }
+    if (!isProduction) {
       continue;
     }
 
     if (isRepeatable && !(await isWithinRepeatableConversionCap(flag, String(evalLog._id)))) {
-      console.warn(
-        `Flagpilot: dropped repeatable conversion over hourly cap (flag ${flag._id}, goal ${eventName}, log ${evalLog._id})`
+      recordConversionDropped("over_cap");
+      trace.getActiveSpan()?.addEvent("flagpilot.conversion.dropped", { reason: "over_cap", "flagpilot.flag.key": flag.key });
+      logger.warn(
+        { "flagpilot.flag.key": flag.key, goal: eventName, evaluationLogId: String(evalLog._id) },
+        "Flagpilot: dropped repeatable conversion over hourly cap"
       );
       continue;
     }
+    recordConversion();
 
     await models.Flag.updateOne(
       { _id: flag._id, orgId, "variants.key": evalLog.variantKey },

@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { dbMetricsPlugin } from "./plugins/dbMetricsPlugin";
 import { tenantScopePlugin } from "./plugins/tenantScopePlugin";
 
 /**
@@ -24,6 +25,8 @@ export const flagpilotEnvironmentSchema = new Schema<IFlagpilotEnvironment>({
 
 flagpilotEnvironmentSchema.index({ orgId: 1, project: 1, name: 1 }, { unique: true });
 flagpilotEnvironmentSchema.plugin(tenantScopePlugin);
+
+flagpilotEnvironmentSchema.plugin(dbMetricsPlugin);
 
 export const FlagpilotEnvironment = mongoose.model<IFlagpilotEnvironment>(
   "FlagpilotEnvironment",

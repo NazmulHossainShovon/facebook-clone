@@ -1,6 +1,9 @@
 import express from "express";
 import { getCachedFlag, invalidateFlagCache } from "../../services/flagpilotCacheService";
-import { flagpilotTrackQueue } from "../../queues/flagpilotTrackQueue";
+import { enqueueTrackEvent } from "../../queues/flagpilotTrackQueue";
+import { trace } from "@opentelemetry/api";
+import { logger } from "../../observability/logger";
+import { EvaluationOutcome, recordConversionDropped, recordEvaluation } from "../../observability/metrics";
 import { flagpilotOrgLimiter } from "../flagpilotRateLimit";
 import {
   EvaluateRequest,
@@ -121,10 +124,18 @@ router.post("/identify", ...sdkRoute(IdentifyRequestSchema), async (req, res) =>
 
     return res.json({ status: "success", mergedCount });
   } catch (error) {
-    console.error("Flagpilot identify failed", error);
+    logger.error({ err: error }, "Flagpilot identify failed");
     return res.status(500).json({ error: "failed to identify user" });
   }
 });
+
+/** Counts an evaluation and labels the request span with its outcome. */
+function evaluated(outcome: EvaluationOutcome, flagKey?: string): void {
+  recordEvaluation(outcome);
+  const span = trace.getActiveSpan();
+  span?.setAttribute("flagpilot.evaluation.outcome", outcome);
+  if (flagKey) span?.setAttribute("flagpilot.flag.key", flagKey);
+}
 
 // Evaluate & track remain public/unauthenticated endpoints since they are called from external client SDKs
 router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) => {
@@ -150,6 +161,7 @@ router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) =>
     const flag = await getCachedFlag(models, orgId, tenant.projectId!, flagKey);
 
     if (!flag) {
+      evaluated("not_found", flagKey);
       return res.status(404).json({ error: "Flag not found or inactive" });
     }
 
@@ -188,6 +200,7 @@ router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) =>
           const matchedKey = existingLog.variantKey;
           const historicalVariant = flag.variants.find((v) => v.key === matchedKey);
           if (historicalVariant) {
+            evaluated("completed", flagKey);
             return res.json({
               variant: historicalVariant.key,
               value: historicalVariant.value,
@@ -202,6 +215,7 @@ router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) =>
       }
 
       // Option 1 ("all") OR new users under Option 2: Return winning variant
+      evaluated("completed", flagKey);
       return res.json({
         variant: winningVariant.key,
         value: winningVariant.value,
@@ -217,6 +231,8 @@ router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) =>
     const isTargetMatch = matchesTargetingRules(flag.targetingRules, attributes);
     if (!isTargetMatch) {
       const defaultVariant = flag.variants[0] || { key: "control", value: null };
+      evaluated("targeted_out", flagKey);
+      trace.getActiveSpan()?.addEvent("flagpilot.targeting.miss");
       return res.json({
         variant: defaultVariant.key,
         value: defaultVariant.value,
@@ -267,6 +283,7 @@ router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) =>
         return res.status(409).json({ error: "Assigned variant no longer exists for this flag" });
       }
 
+      evaluated("sticky", flagKey);
       return res.json({
         variant: existingVariant.key,
         value: existingVariant.value,
@@ -315,10 +332,11 @@ router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) =>
         { _id: flag._id, orgId, "variants.key": assignedVariant.key },
         { $inc: { "variants.$.impressions": 1 } }
       ).catch((error) => {
-        console.error("Flagpilot impression increment failed", error);
+        logger.error({ err: error, "flagpilot.flag.key": flagKey }, "Flagpilot impression increment failed");
       });
     }
 
+    evaluated(inserted ? "assigned" : "sticky", flagKey);
     return res.json({
       variant: assignedVariant.key,
       value: assignedVariant.value,
@@ -326,7 +344,8 @@ router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) =>
       userId: activeUserId,
     });
   } catch (err) {
-    console.error("Flagpilot evaluate failed", err);
+    evaluated("error");
+    logger.error({ err }, "Flagpilot evaluate failed");
     return res.status(500).json({ error: "failed to evaluate flag" });
   }
 });
@@ -356,6 +375,7 @@ router.post("/track", ...sdkRoute(TrackRequestSchema), async (req, res) => {
       } catch (err: any) {
         if (err.code === 11000) {
           // Already accepted earlier; acknowledge without enqueueing again
+          recordConversionDropped("duplicate_event");
           return res.status(200).json({ status: "queued" });
         }
         throw err;
@@ -363,7 +383,7 @@ router.post("/track", ...sdkRoute(TrackRequestSchema), async (req, res) => {
     }
 
     try {
-      await flagpilotTrackQueue.add("track", {
+      await enqueueTrackEvent({
         orgId: tenant.orgId,
         projectId: String(tenant.projectId),
         environmentId: tenant.environmentId,
@@ -376,13 +396,13 @@ router.post("/track", ...sdkRoute(TrackRequestSchema), async (req, res) => {
       if (idempotencyKey) {
         await models.TrackedEvent.deleteOne({ eventId: idempotencyKey }).catch(logCleanupError);
       }
-      console.error("Flagpilot track enqueue failed", err);
+      logger.error({ err }, "Flagpilot track enqueue failed");
       return res.status(503).json({ error: "Event could not be queued, please retry" });
     }
 
     return res.status(200).json({ status: "queued" });
   } catch (error) {
-    console.error("Flagpilot track failed", error);
+    logger.error({ err: error }, "Flagpilot track failed");
     return res.status(500).json({ error: "failed to track event" });
   }
 });
