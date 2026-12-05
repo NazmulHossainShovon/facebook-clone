@@ -18,6 +18,7 @@ import { dpsRouter } from "./routers/dpsRouter";
 import { segmentRouter } from "./routers/segmentRouter";
 import flagpilotRouter from "./routers/flagpilot";
 import { startFlagpilotTrackWorker } from "./queues/flagpilotTrackQueue";
+import { installProcessErrorReporting } from "./observability/errors";
 import { createServer } from "http";
 import { Server } from "socket.io";
 import { registerChatHandlers } from "./socketHandlers/chatHandler";
@@ -123,6 +124,8 @@ if (process.env.NODE_ENV !== "test" && process.env.FLAGPILOT_TRACK_WORKER !== "f
 }
 
 if (process.env.NODE_ENV !== "test") {
+  // Get the stack of an uncaught exception or unhandled rejection into the logs before Node exits
+  installProcessErrorReporting();
   httpServer.listen(PORT, () => {
     console.log(`server started at http://localhost:${PORT}`);
   });

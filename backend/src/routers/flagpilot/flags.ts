@@ -1,8 +1,11 @@
 import express from "express";
+import { reportError } from "../../observability/errors";
 import { recalculateFlagWeights } from "../../services/flagpilotTrackService";
 import { invalidateFlagCache } from "../../services/flagpilotCacheService";
 import {
   CreateVariantInput,
+  isClientError,
+  isDuplicateKeyError,
   isValidObjectId,
   mergeAndValidateVariants,
   normalizeVariants,
@@ -66,14 +69,13 @@ router.post("/flags", async (req, res) => {
     await invalidateFlagCache(flag.orgId, flag.project, flag.key);
     return res.status(201).json(flag);
   } catch (err: unknown) {
-    if (typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === 11000) {
+    if (isDuplicateKeyError(err)) {
       return res.status(400).json({ error: "duplicate flag key for project" });
     }
-
-    if (err instanceof Error) {
+    if (isClientError(err)) {
       return res.status(400).json({ error: err.message });
     }
-
+    reportError(err);
     return res.status(500).json({ error: "failed to create flag" });
   }
 });
@@ -100,7 +102,8 @@ router.get("/flags", async (req, res) => {
       .lean();
 
     return res.json(flags);
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to fetch flags" });
   }
 });
@@ -117,7 +120,8 @@ router.get("/flags/:id", async (req, res) => {
     }
 
     return res.json(flag);
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to fetch flag" });
   }
 });
@@ -225,10 +229,10 @@ router.put("/flags/:id", async (req, res) => {
     await invalidateFlagCache(flag.orgId, flag.project, flag.key);
     return res.json(flag);
   } catch (err: unknown) {
-    if (err instanceof Error) {
+    if (isClientError(err)) {
       return res.status(400).json({ error: err.message });
     }
-
+    reportError(err);
     return res.status(500).json({ error: "failed to update flag" });
   }
 });
@@ -279,9 +283,10 @@ router.post("/flags/:id/declare-winner", async (req, res) => {
     await invalidateFlagCache(flag.orgId, flag.project, flag.key);
     return res.json(flag);
   } catch (err: unknown) {
-    if (err instanceof Error) {
+    if (isClientError(err)) {
       return res.status(400).json({ error: err.message });
     }
+    reportError(err);
     return res.status(500).json({ error: "failed to declare winner" });
   }
 });

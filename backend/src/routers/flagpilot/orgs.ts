@@ -1,4 +1,5 @@
 import express from "express";
+import { reportError } from "../../observability/errors";
 import mongoose from "mongoose";
 import { isAuth } from "../../utils";
 import { UserModel } from "../../models/userModel";
@@ -67,7 +68,8 @@ router.get("/", async (req, res) => {
       }))
       .sort((a, b) => Number(b.isPersonal) - Number(a.isPersonal) || a.name.localeCompare(b.name));
     return res.json(result);
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to fetch organizations" });
   }
 });
@@ -97,7 +99,8 @@ router.post("/", async (req, res) => {
       role: "owner",
       createdAt: org.createdAt,
     });
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to create organization" });
   }
 });
@@ -113,7 +116,8 @@ router.get("/:orgId/members", async (req, res) => {
       .select("name email")
       .lean();
     return res.json(serializeMembers(memberships, users));
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to fetch members" });
   }
 });
@@ -157,7 +161,8 @@ router.post("/:orgId/members", async (req, res) => {
       }
       throw err;
     }
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to add member" });
   }
 });
@@ -195,7 +200,8 @@ router.patch("/:orgId/members/:userId", async (req, res) => {
     await target.save();
     const users = await UserModel.find({ _id: target.userId }).select("name email").lean();
     return res.json(serializeMembers([target], users)[0]);
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to update member" });
   }
 });
@@ -225,7 +231,8 @@ router.delete("/:orgId/members/:userId", async (req, res) => {
 
     await FlagpilotMembership.deleteOne({ _id: target._id });
     return res.json({ status: "removed" });
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to remove member" });
   }
 });

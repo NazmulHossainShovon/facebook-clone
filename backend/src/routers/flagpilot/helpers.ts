@@ -1,4 +1,4 @@
-import { logger } from "../../observability/logger";
+import { reportError } from "../../observability/errors";
 import crypto from "crypto";
 import express from "express";
 import mongoose from "mongoose";
@@ -13,6 +13,30 @@ export function tenantOf(req: express.Request): { tenant: TenantContext; models:
     throw new Error("FlagPilot route reached without tenant middleware");
   }
   return { tenant: req.tenant, models: req.models };
+}
+
+/** Bad input from the caller: answered with 400 and its message, never reported as an error. */
+export class FlagpilotInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FlagpilotInputError";
+  }
+}
+
+/**
+ * Errors caused by the request rather than by a bug: our own input checks and Mongoose schema
+ * validation / casting. Anything else in a catch block is unexpected and gets reported.
+ */
+export function isClientError(err: unknown): err is Error {
+  return (
+    err instanceof FlagpilotInputError ||
+    err instanceof mongoose.Error.ValidationError ||
+    err instanceof mongoose.Error.CastError
+  );
+}
+
+export function isDuplicateKeyError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === 11000;
 }
 
 export function isValidObjectId(value: unknown): value is string {
@@ -100,17 +124,17 @@ export function fillMissingAttributes(
 
 export function normalizeVariants(variants: CreateVariantInput[]): IFlagpilotVariant[] {
   if (!Array.isArray(variants) || variants.length < 2) {
-    throw new Error("At least two variants are required");
+    throw new FlagpilotInputError("At least two variants are required");
   }
 
   const dedupe = new Set<string>();
   return variants.map((variant) => {
     const key = (variant.key || "").trim();
     if (!key) {
-      throw new Error("Variant key is required");
+      throw new FlagpilotInputError("Variant key is required");
     }
     if (dedupe.has(key)) {
-      throw new Error(`Duplicate variant key: ${key}`);
+      throw new FlagpilotInputError(`Duplicate variant key: ${key}`);
     }
     dedupe.add(key);
 
@@ -140,7 +164,7 @@ export function mergeAndValidateVariants(
     if (oldVar.impressions > 0) {
       const newVar = normalizedIncoming.find((v) => v.key === oldVar.key);
       if (!newVar) {
-        throw new Error(`Cannot delete variant '${oldVar.key}' because it has already been served to users.`);
+        throw new FlagpilotInputError(`Cannot delete variant '${oldVar.key}' because it has already been served to users.`);
       }
       // Note: We deliberately allow modifying the "value" of the variant here to support typo/minor corrections
       // without breaking historical impressions, conversions, or weights!
@@ -226,5 +250,5 @@ export function selectWeightedVariant(variants: IFlagpilotVariant[]): IFlagpilot
 
 /** For best-effort cleanup whose failure must not mask the original error. */
 export function logCleanupError(err: unknown): void {
-  logger.error({ err }, "Flagpilot cleanup step failed");
+  reportError(err, { msg: "Flagpilot cleanup step failed" });
 }

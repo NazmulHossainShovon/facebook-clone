@@ -3,6 +3,7 @@ import { getCachedFlag, invalidateFlagCache } from "../../services/flagpilotCach
 import { enqueueTrackEvent } from "../../queues/flagpilotTrackQueue";
 import { trace } from "@opentelemetry/api";
 import { logger } from "../../observability/logger";
+import { reportError } from "../../observability/errors";
 import { EvaluationOutcome, recordConversionDropped, recordEvaluation } from "../../observability/metrics";
 import { flagpilotOrgLimiter } from "../flagpilotRateLimit";
 import {
@@ -124,7 +125,7 @@ router.post("/identify", ...sdkRoute(IdentifyRequestSchema), async (req, res) =>
 
     return res.json({ status: "success", mergedCount });
   } catch (error) {
-    logger.error({ err: error }, "Flagpilot identify failed");
+    reportError(error, { msg: "Flagpilot identify failed" });
     return res.status(500).json({ error: "failed to identify user" });
   }
 });
@@ -345,7 +346,7 @@ router.post("/evaluate", ...sdkRoute(EvaluateRequestSchema), async (req, res) =>
     });
   } catch (err) {
     evaluated("error");
-    logger.error({ err }, "Flagpilot evaluate failed");
+    reportError(err, { msg: "Flagpilot evaluate failed" });
     return res.status(500).json({ error: "failed to evaluate flag" });
   }
 });
@@ -396,13 +397,13 @@ router.post("/track", ...sdkRoute(TrackRequestSchema), async (req, res) => {
       if (idempotencyKey) {
         await models.TrackedEvent.deleteOne({ eventId: idempotencyKey }).catch(logCleanupError);
       }
-      logger.error({ err }, "Flagpilot track enqueue failed");
+      reportError(err, { msg: "Flagpilot track enqueue failed" });
       return res.status(503).json({ error: "Event could not be queued, please retry" });
     }
 
     return res.status(200).json({ status: "queued" });
   } catch (error) {
-    logger.error({ err: error }, "Flagpilot track failed");
+    reportError(error, { msg: "Flagpilot track failed" });
     return res.status(500).json({ error: "failed to track event" });
   }
 });

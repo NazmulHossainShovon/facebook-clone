@@ -26,6 +26,7 @@ export function metricViews(): View[] {
       "flagpilot.rate_limit.rejections",
       "flagpilot.track.jobs",
       "flagpilot.cache.lookups",
+      "flagpilot.errors",
     ].map((name) => new View({ instrumentName: name, aggregationCardinalityLimit: CARDINALITY_LIMIT })),
   ];
 }

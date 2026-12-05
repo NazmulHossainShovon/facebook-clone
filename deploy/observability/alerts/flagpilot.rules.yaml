@@ -112,3 +112,19 @@ groups:
           severity: info
         annotations:
           summary: "More tenants than FLAGPILOT_METRICS_MAX_TENANTS; some are reported as tenant_id=\"other\""
+
+      # A kind of exception (class + file:function, from reportError()) that hasn't been seen in
+      # the previous 7 days: usually a bug a deploy just introduced. It fires once, for about 15
+      # minutes, however often the error repeats; recurring known errors are on the dashboard.
+      # Matches on the series existing rather than increase(), which misses a counter's first
+      # increment. Covers every FlagPilot route, not just /v1/evaluate, and any tenant size.
+      - alert: FlagpilotNewErrorType
+        expr: |
+          sum by (error_type, error_location, error_source) (flagpilot_errors_total)
+          unless
+          sum by (error_type, error_location, error_source) (max_over_time(flagpilot_errors_total[7d] offset 15m))
+        labels:
+          severity: ticket
+        annotations:
+          summary: "New FlagPilot error: {{ $labels.error_type }} at {{ $labels.error_location }}"
+          description: "First {{ $labels.error_type }} from {{ $labels.error_location }} ({{ $labels.error_source }}) in 7 days. Find its stack trace in Loki with {service_name=\"flagpilot-api\"} | error_type=\"{{ $labels.error_type }}\", or on the FlagPilot overview dashboard."

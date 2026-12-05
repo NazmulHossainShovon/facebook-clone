@@ -1,4 +1,5 @@
 import express from "express";
+import { reportError } from "../../observability/errors";
 import {
   activeKeyPrefixes,
   issueApiKey,
@@ -32,7 +33,8 @@ router.get("/projects/:id/environments", async (req, res) => {
     return res.json(
       environments.map((env) => ({ ...env, keyPrefix: prefixes.get(String(env._id)) ?? null }))
     );
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to fetch environments" });
   }
 });
@@ -77,6 +79,7 @@ router.post("/environments", requireRole("admin"), async (req, res) => {
     if ((err as { code?: number })?.code === 11000) {
       return res.status(400).json({ error: "an environment with this name already exists in the project" });
     }
+    reportError(err);
     return res.status(500).json({ error: "failed to create environment" });
   }
 });
@@ -100,7 +103,8 @@ router.post("/environments/:id/rotate-key", requireRole("admin"), async (req, re
       isProduction: environment.isProduction,
     });
     return res.json({ ...environment, apiKey, keyPrefix });
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to rotate key" });
   }
 });
@@ -125,7 +129,8 @@ router.delete("/environments/:id", requireRole("admin"), async (req, res) => {
     await revokeEnvironmentKeys(tenant.orgId, environment._id);
     await models.Environment.deleteOne({ orgId: tenant.orgId, _id: environment._id });
     return res.json({ status: "deleted" });
-  } catch (_err) {
+  } catch (err) {
+    reportError(err);
     return res.status(500).json({ error: "failed to delete environment" });
   }
 });

@@ -53,6 +53,7 @@ type Instruments = {
   trackQueueLag: Histogram;
   cacheLookups: Counter;
   dbDuration: Histogram;
+  errors: Counter;
 };
 let instruments: Instruments | null = null;
 
@@ -89,6 +90,9 @@ function get(): Instruments {
     dbDuration: meter.createHistogram("flagpilot.db.operation.duration", {
       description: "MongoDB operation duration on FlagPilot collections",
       unit: "s",
+    }),
+    errors: meter.createCounter("flagpilot.errors", {
+      description: "Unexpected exceptions reported by reportError(), by error type and code location",
     }),
   };
   return instruments;
@@ -159,5 +163,18 @@ export function recordDbOperation(
     "db.operation.name": attrs.operation,
     "db.namespace": attrs.database,
     "error.type": attrs.error ? "error" : "none",
+  });
+}
+
+/**
+ * One unexpected exception. `error.location` is a file:function in our code (no line numbers),
+ * so it stays bounded by the size of the codebase, not by traffic.
+ */
+export function recordError(attrs: { type: string; location: string; source: string }): void {
+  get().errors.add(1, {
+    ...tenantAttrs(),
+    "error.type": attrs.type,
+    "error.location": attrs.location,
+    "error.source": attrs.source,
   });
 }

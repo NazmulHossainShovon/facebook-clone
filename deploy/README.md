@@ -60,5 +60,6 @@ BACKEND_OTLP_ENDPOINT=https://otlp.example.com BACKEND_OTLP_AUTH="Bearer <token>
 - `deploy/observability/otel-collector.yaml`: receives OTLP on localhost, drops credential headers, tail-samples traces, and forwards everything to your backend. Changing vendors only means changing its `exporters` section.
 - `deploy/observability/alerts/flagpilot.rules.yaml`: Prometheus-format alert and recording rules (Prometheus, Mimir or Grafana).
 - `deploy/observability/grafana/dashboards/`: the FlagPilot fleet-overview and tenant drill-down dashboards; import them into Grafana.
+- Unexpected exceptions go through `reportError()` (`backend/src/observability/errors.ts`): the stack lands on the span and in an error log line, and `flagpilot_errors_total{error_type, error_location}` feeds the dashboards' error panels and the `FlagpilotNewErrorType` alert. Expected client errors (400/404) are not reported.
 - For the collector's tail sampler to see every error, set `FLAGPILOT_TRACE_SAMPLE_RATIO_SDK=1` on the API so it doesn't head-sample first.
 - Locally, `docker compose up -d lgtm` runs the whole stack with these dashboards and rules (Grafana on http://localhost:3001).

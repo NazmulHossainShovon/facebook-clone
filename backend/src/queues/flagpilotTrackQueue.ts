@@ -7,6 +7,7 @@ import {
 } from "../services/flagpilotTrackService";
 import { runWithTenant } from "../services/flagpilotTenantContext";
 import { logger } from "../observability/logger";
+import { reportError } from "../observability/errors";
 import { recordTrackJob, recordTrackQueueLag } from "../observability/metrics";
 import { withConsumerSpan, withProducerSpan } from "../observability/queueTracing";
 
@@ -91,18 +92,20 @@ export function startFlagpilotTrackWorker(): Worker<FlagpilotTrackJobData> {
     const attempts = job?.opts.attempts ?? 1;
     const exhausted = (job?.attemptsMade ?? 0) >= attempts;
     recordTrackJob(exhausted ? "failed" : "retrying", job?.data.orgId);
-    logger.error(
-      {
-        err,
-        "tenant.id": job?.data.orgId,
-        "flagpilot.project.id": job?.data.projectId,
-        jobId: job?.id,
-        attempt: job?.attemptsMade,
-        maxAttempts: attempts,
-        exhausted,
-      },
-      exhausted ? "Flagpilot track job failed, giving up" : "Flagpilot track job failed, will retry"
-    );
+    const fields = {
+      "tenant.id": job?.data.orgId,
+      "flagpilot.project.id": job?.data.projectId,
+      jobId: job?.id,
+      attempt: job?.attemptsMade,
+      maxAttempts: attempts,
+      exhausted,
+    };
+    if (exhausted) {
+      // Out of retries, so the event is lost: report it. Failures that will be retried only warn.
+      reportError(err, { msg: "Flagpilot track job failed, giving up", source: "queue", fields });
+    } else {
+      logger.warn({ err, ...fields }, "Flagpilot track job failed, will retry");
+    }
   });
 
   return worker;

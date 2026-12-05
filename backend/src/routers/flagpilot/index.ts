@@ -2,6 +2,7 @@ import express from "express";
 import { flagpilotApiKeyLimiter, flagpilotIpLimiter } from "../flagpilotRateLimit";
 import { requireUserTenant } from "./tenantMiddleware";
 import { httpLogger, httpMetrics } from "../../observability/httpTelemetry";
+import { errorHandler } from "../../observability/errors";
 import sdkRouter from "./sdk";
 import orgsRouter from "./orgs";
 import projectsRouter from "./projects";
@@ -32,5 +33,8 @@ router.use(requireUserTenant);
 router.use(projectsRouter);
 router.use(environmentsRouter);
 router.use(flagsRouter);
+
+// Reports anything a route passed to next(err) or threw synchronously; must stay last
+router.use(errorHandler);
 
 export default router;
