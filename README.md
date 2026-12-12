@@ -9,7 +9,9 @@ Each part below maps to an AWS service:
 | Docker image `fb-backend:prod` | What you'd push to ECR or run on EC2 |
 | LocalStack | AWS APIs (S3, SES, Lambda, IAM, STS) |
 | Terraform in `deploy/terraform/local` | Infrastructure as code for those AWS resources |
-| Multipass VM `api-server` | An EC2 instance (about a `t3.small`) |
+| Multipass VMs `api-server` and `api-server-2` | EC2 instances (about a `t3.small` each) |
+| `deploy/cloud-init/api-server.yaml.tftpl` | EC2 `user_data`: the setup recipe a new server runs on first boot |
+| Terraform in `deploy/terraform/vm` | Terraform `aws_instance`: creates and deletes the server from code |
 | Compose port bindings + `ufw` on the VM | Security groups |
 | GitHub Actions + a self-hosted runner in the VM | A CI/CD pipeline (like CodePipeline + the CodeDeploy agent) |
 
@@ -17,15 +19,15 @@ Each part below maps to an AWS service:
 git push origin dev ──► GitHub: build + test on GitHub's machine
                                    │ release (artifact)
                                    ▼
-                        runner inside the VM picks up the deploy job
-                        (it connects out to GitHub; nothing is opened inbound)
+                        a runner inside EACH VM picks up its own deploy job
+                        (they connect out to GitHub; nothing is opened inbound)
 
 Your laptop / browser
         │  only 22 (SSH) and 80 (HTTP) are open: ufw
         ▼
-┌─ VM "api-server" 10.97.0.206 (fake EC2) ─┐
-│  nginx :80  →  Node app :4000 (pm2)      │  starts on boot (systemd)
-└──────────────────────────────────────────┘
+┌─ VM "api-server" 10.97.0.206 ─┐   ┌─ VM "api-server-2" (built by Terraform) ─┐
+│  nginx :80 → Node :4000 (pm2) │   │  same setup, from the cloud-init recipe   │
+└───────────────────────────────┘   └───────────────────────────────────────────┘
         │  outgoing only, to 10.97.0.1 (the laptop as seen from the VM)
         ▼
 Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi-Fi
@@ -35,7 +37,7 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 
 ---
 
-## The 5-step path
+## The practice path
 
 | Step | What | Status |
 |---|---|---|
@@ -43,7 +45,8 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 2 | Local stack: LocalStack + Mongo + Redis (Docker Compose) | ✅ done |
 | 3 | Terraform for the AWS resources | ✅ done |
 | 4 | Fake EC2: VM with SSH keys, pm2, systemd, nginx, firewall | ✅ done |
-| 5 | Automated deploys: push to `dev` → GitHub builds and tests → runner in the VM deploys | ✅ done (a second VM behind nginx: not started) |
+| 5 | Automated deploys: push to `dev` → GitHub builds and tests → runner in each VM deploys | ✅ done |
+| 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done (load balancing across the two VMs: not started) |
 
 ### Step 1: production Docker image
 
@@ -160,16 +163,16 @@ push to dev (only changes in backend/ or the workflow)
   │     throwaway Mongo + Redis containers → npm ci → tsc → 132 tests
   │     → upload the release: build/ public/ openapi/ package*.json (kept 3 days)
   │
-  └─ job 2 "Deploy" on [self-hosted, local-vm], environment local-vm (only if job 1 passed)
+  └─ job 2 "Deploy", once per VM: vm-1 and vm-2 (only if job 1 passed), environment local-vm
         download release → rsync into ~/app (never touches .env or node_modules)
-        → npm ci --omit=dev → pm2 restart api && pm2 save
+        → npm ci --omit=dev → pm2 restart api (or start it, on a brand-new VM) && pm2 save
         → health check through nginx for up to 30 s (fails the deploy and prints pm2 logs if not up)
 ```
 
 | Piece | Details |
 |---|---|
-| Runner | v2.339.0 in `/home/ubuntu/actions-runner` (checksum verified). Name `api-server`, labels `self-hosted, Linux, X64, local-vm`. About 50 MB RAM while idle. |
-| Service | systemd unit `actions.runner.NazmulHossainShovon-facebook-clone.api-server`, runs as `ubuntu`, starts on boot |
+| Runners | v2.339.0 in `/home/ubuntu/actions-runner` (checksum verified), one per VM: `api-server` (label `vm-1`) and `api-server-2` (label `vm-2`), both also `local-vm`. About 50 MB RAM each while idle. |
+| Service | systemd unit `actions.runner.NazmulHossainShovon-facebook-clone.<vm name>`, runs as `ubuntu`, starts on boot |
 | GitHub environment | `local-vm`, which accepts the `dev` branch only (Settings → Environments) |
 | Re-run by hand | Actions tab → "Deploy backend to local VM" → Run workflow |
 
@@ -186,6 +189,35 @@ Lessons learned (the first two runs failed, which is "works on my machine" caugh
 - **Build once, deploy the same files.** The VM never compiles; it only installs production dependencies. That matters on a 2 GB VM, since `tsc` alone needs about 2.5 GB.
 - `concurrency: deploy-local-vm` means two quick pushes can't deploy over each other.
 - If the VM or laptop is off when you push, the deploy job waits in the queue and runs once the runner is back (it gives up after about 24 hours).
+- **One label per server.** With two VMs both labelled only `local-vm`, GitHub hands the single deploy job to whichever runner is free, so only one VM gets the update. A `matrix` over `vm-1`/`vm-2` makes one job per VM. `fail-fast: false` means one broken VM doesn't stop the other from updating.
+
+### Step 6: the server as code (rebuild it with one command)
+
+Step 4's server was set up by hand, so losing it meant redoing everything from memory. Now a new server is built from files in the repo:
+
+| File | What it does |
+|---|---|
+| `deploy/cloud-init/api-server.yaml.tftpl` | **The recipe.** Runs on the VM's first boot: Node 22 (NodeSource key fingerprint checked), pm2 started by systemd, nginx with `deploy/nginx/facebook-clone.conf`, ufw (22 and 80 only), SSH key login only, runner download with checksum. On AWS this is `user_data`. |
+| `deploy/terraform/vm/` | **The builder.** `terraform apply` creates the VM with the recipe; `terraform destroy` deletes it. Outputs the IP and an `ssh` command. |
+| `deploy/scripts/bootstrap-vm.sh <vm> <label>` | **The secrets step.** Copies `deploy/vm.env` (git-ignored, `chmod 600`) to `~/app/.env` and registers the deploy runner with a piped one-time token. |
+
+Rebuild `api-server-2` from nothing (about 5 minutes):
+```bash
+cd deploy/terraform/vm && terraform destroy && terraform apply
+cd ../../.. && deploy/scripts/bootstrap-vm.sh api-server-2 vm-2
+gh workflow run deploy-local.yml --ref dev     # puts the app on it
+```
+
+- **Secrets aren't in the recipe or in Terraform.** The recipe is committed and Terraform state is a plain file, so `.env` and the runner token go in through the separate script.
+- **Change the recipe, get a new server.** cloud-init only runs on the first boot, so Terraform's `triggers_replace` includes the recipe's SHA-256. Edit it, and `plan` says "must be replaced". Rebuild servers; don't patch them by hand.
+- **The app isn't in the recipe.** The recipe builds the server; CI/CD puts the app on it.
+
+Lessons learned:
+- **The community Multipass provider was broken.** `larstobi/multipass` 1.4.3 reads the name from `Launched: api-server-2 in zone1` (Multipass 1.17 added zones) and looks for a VM called "api-server-2 in zone1". The VM got created, but Terraform lost track of it. Found by reading the provider's source. Replaced with Terraform's built-in `terraform_data`, which runs `multipass launch`/`multipass delete`. The trade-off: Terraform no longer notices if someone changes the VM by hand.
+- **Terraform templates read `${...}` everywhere, even in comments.** Write `$${...}` for a literal one, and use `$VAR` (no braces) in shell code.
+- **Multipass is a snap and can't read `/tmp`,** so the rendered recipe is written to `deploy/terraform/vm/rendered/` (git-ignored).
+- **Testing the rebuild found a real bug.** pm2's boot service was enabled but not started. The first deploy job then started pm2 itself, and the GitHub runner **kills every process a job started when the job ends**. The health check passed, then the site went to 502. Fix: `systemctl enable --now pm2-ubuntu`. Lesson: check again after the deploy has finished, not only during it.
+- **Deploys must work on old and new servers** (idempotent): restart the app if it's running, start it if it isn't.
 
 ---
 
@@ -194,7 +226,7 @@ Lessons learned (the first two runs failed, which is "works on my machine" caugh
 **Start everything** (in about this order):
 ```bash
 export DOCKER_API_VERSION=1.44   # this machine's Docker Compose (v2.3.3) is older than Docker 29 accepts
-multipass start api-server        # check the IP with: multipass list
+multipass start api-server api-server-2   # check the IPs with: multipass list
 docker compose -f docker-compose.local-aws.yaml up -d --no-deps localstack mongo redis
 cd deploy/terraform/local && terraform apply   # recreate the bucket (LocalStack forgets on restart)
 curl -I http://10.97.0.206/                    # the app starts itself on the VM
@@ -203,7 +235,7 @@ curl -I http://10.97.0.206/                    # the app starts itself on the VM
 
 **Stop everything** (frees about 2–3 GB of RAM):
 ```bash
-multipass stop api-server
+multipass stop api-server api-server-2   # or delete api-server-2 for good: terraform destroy in deploy/terraform/vm
 docker stop la-localstack la-mongo la-redis la-api
 sudo snap stop multipass   # optional: Multipass's own service uses ~335 MB
 ```
@@ -217,6 +249,7 @@ sudo tail -f /var/log/nginx/facebook-clone.access.log
 gh run list --workflow deploy-local.yml        # recent deploys
 gh run watch                                   # follow a deploy live
 cd ~/actions-runner && sudo ./svc.sh status    # on the VM: runner service status
+terraform -chdir=deploy/terraform/vm output     # api-server-2's IP and ssh command
 docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 ```
 
@@ -224,7 +257,7 @@ docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 
 | Part | Typical RAM |
 |---|---|
-| VM (capped at 2 GB) | ~0.5 GB used inside |
+| Each VM (capped at 2 GB) | ~0.5 GB used inside; two VMs take the laptop from ~57% to ~70% |
 | LocalStack | ~0.4 GB (cap 1 GB) |
 | Mongo + Redis | ~0.12 GB |
 | Docker image build | peaks ~2.5 GB (capped at 3 GB) |
@@ -243,4 +276,6 @@ Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
 - Rotate the LocalStack token, which was shared in a chat.
 - `backend/public/` isn't in git (locally it's an empty `static/` folder), so CI doesn't ship it and `rsync --delete` removed it from the VM. Nothing uses it today. The Dockerfile's `COPY public ./public` will fail when building from a fresh clone: add a tracked `.gitkeep` or drop that line.
 - GitHub warns that `actions/checkout@v4` and `actions/setup-node@v4` run on deprecated Node 20. Move to newer major versions.
-- Step 5 extra: a second VM behind nginx to practise load balancing.
+- Load balancing: put nginx in front of both VMs.
+- `terraform destroy` leaves the old runner listed as offline on GitHub (re-registering with `--replace` reuses the name). Remove it in the destroy step.
+- `api-server` (vm-1) is still the hand-built server. Rebuild it from the recipe too, then nothing is hand-made.
