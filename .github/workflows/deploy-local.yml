@@ -91,9 +91,15 @@ jobs:
             backend/package-lock.json
 
   deploy:
-    name: Deploy (runner inside the VM)
+    # One deploy job per VM. Each VM's runner has its own label (vm-1, vm-2), so every server
+    # gets the release. With only "local-vm", one random free runner would take the single job.
+    name: Deploy to ${{ matrix.vm }} (runner inside the VM)
     needs: build-and-test
-    runs-on: [self-hosted, local-vm]
+    strategy:
+      matrix:
+        vm: [vm-1, vm-2]
+      fail-fast: false # one broken server shouldn't stop the other from updating
+    runs-on: [self-hosted, local-vm, "${{ matrix.vm }}"]
     environment: local-vm
     steps:
       - name: Download the release
@@ -115,9 +121,18 @@ jobs:
         working-directory: /home/ubuntu/app
         run: npm ci --omit=dev --legacy-peer-deps --no-audit --no-fund
 
-      - name: Restart the app
+      # Restart if the app is already running; on a freshly built VM (cloud-init) it isn't yet,
+      # so start it the same way it was first started by hand in step 4.
+      - name: Start or restart the app
+        working-directory: /home/ubuntu/app
         run: |
-          pm2 restart api --update-env
+          if pm2 describe api > /dev/null 2>&1; then
+            pm2 restart api --update-env
+          else
+            pm2 start build/index.js --name api \
+              --node-args="-r ./build/instrumentation.js" \
+              --max-memory-restart 600M
+          fi
           pm2 save
 
       # Go through nginx, like a real visitor. Fail the deploy if the app doesn't come back.
