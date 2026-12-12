@@ -1,0 +1,100 @@
+#cloud-config
+# Builds the "fake EC2" api-server from a plain Ubuntu 24.04 image: everything that was done
+# by hand over SSH in step 4 of README.md. On real AWS the same file would be EC2 user_data.
+#
+# This is a Terraform template (templatefile()): $${ssh_public_key} and $${nginx_conf} are filled in
+# when the VM is created. Shell variables below are written without braces ($HOME, not
+# the braced form), because a dollar sign followed by { is Terraform syntax in this file.
+#
+# Deliberately NOT in here (they are secrets, see README.md):
+#   - the app's ~/app/.env
+#   - the GitHub runner registration token
+# The app itself isn't here either: the CI/CD pipeline deploys it once the runner is registered.
+#
+# Logs on the VM: /var/log/cloud-init-output.log   Status: cloud-init status --long
+
+# ---- SSH: our practice key, and no password logins -------------------------------------------
+ssh_pwauth: false
+ssh_authorized_keys:
+  - ${ssh_public_key}
+
+# ---- Packages from Ubuntu's own repos -------------------------------------------------------
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - gnupg
+  - nginx
+  - rsync
+  - ufw
+
+# ---- Files ----------------------------------------------------------------------------------
+write_files:
+  # nginx: port 80 -> the Node app on 127.0.0.1:4000 (the content is deploy/nginx/facebook-clone.conf)
+  - path: /etc/nginx/conf.d/facebook-clone.conf
+    permissions: "0644"
+    content: |
+      ${indent(6, nginx_conf)}
+
+  # Everything else, as one script that stops at the first error (easier to read and debug
+  # than a long runcmd list).
+  - path: /usr/local/sbin/setup-api-server.sh
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -euxo pipefail
+
+      # -- Node 22 from NodeSource, trusting only their signing key --------------------------
+      NODESOURCE_FPR=6F71F525282841EEDAF851B42F59B5F99B1BE0B4
+      install -d -m 0755 /etc/apt/keyrings
+      curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+      # Refuse to continue if the downloaded key isn't the one we expect.
+      gpg --show-keys --with-colons /etc/apt/keyrings/nodesource.gpg \
+        | grep -q "^fpr:::::::::$NODESOURCE_FPR:"
+      echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+        > /etc/apt/sources.list.d/nodesource.list
+      apt-get update
+      apt-get install -y nodejs
+
+      # -- pm2, started on boot by systemd as the ubuntu user (unit pm2-ubuntu) --------------
+      npm install -g pm2@7.1.4
+      env PATH="$PATH:/usr/bin" pm2 startup systemd -u ubuntu --hp /home/ubuntu
+      systemctl enable pm2-ubuntu
+
+      # -- App folder (filled in by the deploy job; .env is added separately, chmod 600) -----
+      install -d -o ubuntu -g ubuntu -m 0755 /home/ubuntu/app
+
+      # -- nginx: drop the default site, check the config, apply it --------------------------
+      rm -f /etc/nginx/sites-enabled/default
+      nginx -t
+      systemctl enable nginx
+      systemctl reload-or-restart nginx
+
+      # -- Firewall: deny incoming except SSH and HTTP (allow SSH BEFORE enabling!) ----------
+      ufw default deny incoming
+      ufw default allow outgoing
+      ufw allow 22/tcp comment 'SSH'
+      ufw allow 80/tcp comment 'HTTP via nginx'
+      ufw --force enable
+
+      # -- GitHub Actions runner: download and verify only. Registering it needs a one-time
+      #    token (a secret), which is done after the VM is up.
+      RUNNER_VERSION=2.339.0
+      RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
+      RUNNER_TGZ="actions-runner-linux-x64-$RUNNER_VERSION.tar.gz"
+      sudo -u ubuntu bash -euxo pipefail -c "
+        mkdir -p /home/ubuntu/actions-runner && cd /home/ubuntu/actions-runner
+        curl -fsSL -o $RUNNER_TGZ https://github.com/actions/runner/releases/download/v$RUNNER_VERSION/$RUNNER_TGZ
+        echo '$RUNNER_SHA256  $RUNNER_TGZ' | sha256sum -c
+        tar xzf $RUNNER_TGZ && rm $RUNNER_TGZ
+      "
+
+      echo "api-server setup finished"
+
+runcmd:
+  - /usr/local/sbin/setup-api-server.sh
+
+final_message: "api-server is ready after $UPTIME seconds"

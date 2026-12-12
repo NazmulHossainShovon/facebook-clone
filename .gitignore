@@ -15,3 +15,5 @@ dist
 *.tfstate
 *.tfstate.*
 *.tfplan
+deploy/terraform/vm/rendered/
+deploy/vm.env
