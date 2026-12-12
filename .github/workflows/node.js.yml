@@ -3,9 +3,12 @@
 
 name: Node.js CI
 
+# DISABLED (manual-only): this old deploy uses "runs-on: self-hosted", which matches ANY
+# self-hosted runner, including the local Multipass VM runner used by deploy-local.yml.
+# A push to main would otherwise send this job (and the PROD_ENV_FILE secret) to that VM.
+# To use it again, give it a specific runner label instead of plain "self-hosted".
 on:
-  push:
-    branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   build:
