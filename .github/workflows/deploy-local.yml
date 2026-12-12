@@ -58,9 +58,18 @@ jobs:
 
       - name: Run tests
         run: npm test
+        # Some modules check for these when they are first loaded, so the tests need them set.
+        # Fake values only: no test talks to AWS or Google. On your laptop backend/.env fills them in.
         env:
           TEST_MONGODB_URI: mongodb://localhost:27017/flagpilot-test
           OTEL_SDK_DISABLED: "true"
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_S3_BUCKET: ci-placeholder
+          JWT_SECRET: ci-only
+          GOOGLE_CLIENT_ID: ci-placeholder
+          GOOGLE_CLIENT_SECRET: ci-placeholder
 
       # Only what the server needs to run. node_modules is installed on the VM itself,
       # and the VM's .env never leaves the VM.
