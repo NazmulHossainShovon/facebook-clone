@@ -10,3 +10,8 @@ node_modules
 Thumbs.db
 package-lock.json
 dist
+# Terraform: downloaded plugins and state (state can contain secrets)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan

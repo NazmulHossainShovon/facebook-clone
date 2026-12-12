@@ -23,6 +23,8 @@ const s3 = new S3Client({
     accessKeyId,
     secretAccessKey,
   },
+  // Bucket in the URL path when using a custom endpoint like LocalStack (see s3Service.ts)
+  forcePathStyle: Boolean(process.env.AWS_ENDPOINT_URL),
 });
 
 const s3Router = express.Router();

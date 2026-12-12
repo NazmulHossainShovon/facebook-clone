@@ -23,6 +23,10 @@ const s3 = new S3Client({
     accessKeyId,
     secretAccessKey,
   },
+  // With a custom endpoint (e.g. LocalStack), put the bucket in the URL path
+  // (http://host/bucket/key) instead of the hostname (http://bucket.host/key).
+  // On real AWS AWS_ENDPOINT_URL is unset, so this stays false.
+  forcePathStyle: Boolean(process.env.AWS_ENDPOINT_URL),
 });
 
 /**
