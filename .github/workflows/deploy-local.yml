@@ -31,12 +31,17 @@ jobs:
       run:
         working-directory: backend
 
-    # A throwaway MongoDB for the tests, like the one the tests use on your laptop.
+    # Throwaway MongoDB and Redis for the tests (BullMQ queues and rate limits need a real Redis),
+    # like the ones the tests use on your laptop.
     services:
       mongo:
         image: mongo:8.0
         ports:
           - 27017:27017
+      redis:
+        image: redis:7.2.4
+        ports:
+          - 6379:6379
 
     steps:
       - uses: actions/checkout@v4
