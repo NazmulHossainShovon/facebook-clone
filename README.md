@@ -11,8 +11,15 @@ Each part below maps to an AWS service:
 | Terraform in `deploy/terraform/local` | Infrastructure as code for those AWS resources |
 | Multipass VM `api-server` | An EC2 instance (about a `t3.small`) |
 | Compose port bindings + `ufw` on the VM | Security groups |
+| GitHub Actions + a self-hosted runner in the VM | A CI/CD pipeline (like CodePipeline + the CodeDeploy agent) |
 
 ```
+git push origin dev ──► GitHub: build + test on GitHub's machine
+                                   │ release (artifact)
+                                   ▼
+                        runner inside the VM picks up the deploy job
+                        (it connects out to GitHub; nothing is opened inbound)
+
 Your laptop / browser
         │  only 22 (SSH) and 80 (HTTP) are open: ufw
         ▼
@@ -36,7 +43,7 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 2 | Local stack: LocalStack + Mongo + Redis (Docker Compose) | ✅ done |
 | 3 | Terraform for the AWS resources | ✅ done |
 | 4 | Fake EC2: VM with SSH keys, pm2, systemd, nginx, firewall | ✅ done |
-| 5 | Automated deploys (GitHub Actions run locally with `act`), then a second VM behind nginx | ⏳ next |
+| 5 | Automated deploys: push to `dev` → GitHub builds and tests → runner in the VM deploys | ✅ done (a second VM behind nginx: not started) |
 
 ### Step 1: production Docker image
 
@@ -117,7 +124,7 @@ Lessons learned:
 - **Allow SSH before enabling the firewall**, or you lock yourself out.
 - **Reboot test:** after `sudo systemctl reboot`, nginx, pm2 and the app were back with no manual steps in about 15 seconds.
 
-**Deploying a new version** (the manual flow that step 5 will automate):
+**Deploying a new version by hand** (what step 5 automates; still handy if GitHub is down):
 ```bash
 # 1. build the image (see step 1), then take build/ out of it
 R=$(mktemp -d)
@@ -136,6 +143,50 @@ ssh -i ~/.ssh/fb-practice ubuntu@10.97.0.206 \
 curl -I http://10.97.0.206/
 ```
 
+### Step 5: automated deploys with GitHub Actions
+
+**Files:** `.github/workflows/deploy-local.yml` (and `.github/workflows/node.js.yml`, now manual-only)
+
+The plan was to run GitHub Actions locally with `act`. Instead, the real GitHub runs the pipeline and deploys to the VM on this laptop.
+
+**The problem:** GitHub's machines are on the internet, and the VM (`10.97.0.206`) is a private address inside the laptop, behind the home router. GitHub can't SSH in.
+
+**The solution: a self-hosted runner.** GitHub's runner program runs **inside the VM** and keeps an **outgoing** HTTPS connection to GitHub, asking "any jobs for me?". No port is opened and `ufw` is unchanged. This is how companies deploy to private servers; AWS's CodeDeploy agent works the same way.
+
+```
+push to dev (only changes in backend/ or the workflow)
+  │
+  ├─ job 1 "Build and test" on ubuntu-latest (GitHub's machine, uses no laptop RAM)
+  │     throwaway Mongo + Redis containers → npm ci → tsc → 132 tests
+  │     → upload the release: build/ public/ openapi/ package*.json (kept 3 days)
+  │
+  └─ job 2 "Deploy" on [self-hosted, local-vm], environment local-vm (only if job 1 passed)
+        download release → rsync into ~/app (never touches .env or node_modules)
+        → npm ci --omit=dev → pm2 restart api && pm2 save
+        → health check through nginx for up to 30 s (fails the deploy and prints pm2 logs if not up)
+```
+
+| Piece | Details |
+|---|---|
+| Runner | v2.339.0 in `/home/ubuntu/actions-runner` (checksum verified). Name `api-server`, labels `self-hosted, Linux, X64, local-vm`. About 50 MB RAM while idle. |
+| Service | systemd unit `actions.runner.NazmulHossainShovon-facebook-clone.api-server`, runs as `ubuntu`, starts on boot |
+| GitHub environment | `local-vm`, which accepts the `dev` branch only (Settings → Environments) |
+| Re-run by hand | Actions tab → "Deploy backend to local VM" → Run workflow |
+
+**Safety, because the repo is public.** A self-hosted runner runs whatever a workflow tells it to, on this machine. On a public repo, a stranger could open a pull request from a fork that tries to run code on it. Guards:
+- The deploy workflow has **no `pull_request` trigger**, only `push` to `dev` (and manual runs), which need write access.
+- The runner lives **in the VM**, not on the laptop, so the worst case is contained in a throwaway VM.
+- The `local-vm` environment refuses any branch except `dev`.
+- **The old `node.js.yml` was disabled** (now `workflow_dispatch` only). It used plain `runs-on: self-hosted`, which matches **any** self-hosted runner. A push to `main` would have sent it, and the `PROD_ENV_FILE` secret, to this VM. Lesson: labels decide which machine gets which job.
+- The runner was registered with a one-time token piped straight from `gh` into `config.sh`, so it was never printed or saved.
+
+Lessons learned (the first two runs failed, which is "works on my machine" caught by CI):
+- **Run 1: `Missing AWS environment variables for SES`.** `awsSes.ts`, `s3Service.ts`, `s3Router.ts` and `lambdaService.ts` throw as soon as they're loaded if AWS variables are missing. On the laptop, `backend/.env` filled them in silently. Fix: placeholder values in the test step. To find them all at once, run the tests from a folder with no `.env`.
+- **Run 2: 98 tests timed out with `ECONNREFUSED 127.0.0.1:6379`.** The tests need a real Redis (BullMQ, rate limits). The laptop has a system Redis on 127.0.0.1:6379, which hid this. Fix: a `redis` service container.
+- **Build once, deploy the same files.** The VM never compiles; it only installs production dependencies. That matters on a 2 GB VM, since `tsc` alone needs about 2.5 GB.
+- `concurrency: deploy-local-vm` means two quick pushes can't deploy over each other.
+- If the VM or laptop is off when you push, the deploy job waits in the queue and runs once the runner is back (it gives up after about 24 hours).
+
 ---
 
 ## Starting and stopping
@@ -147,6 +198,7 @@ multipass start api-server        # check the IP with: multipass list
 docker compose -f docker-compose.local-aws.yaml up -d --no-deps localstack mongo redis
 cd deploy/terraform/local && terraform apply   # recreate the bucket (LocalStack forgets on restart)
 curl -I http://10.97.0.206/                    # the app starts itself on the VM
+# the deploy runner also starts itself; GitHub shows it as "Idle" under Settings → Actions → Runners
 ```
 
 **Stop everything** (frees about 2–3 GB of RAM):
@@ -162,6 +214,9 @@ ssh -i ~/.ssh/fb-practice ubuntu@10.97.0.206   # log in to the "EC2"
 pm2 status ; pm2 logs api                      # on the VM: app status and logs
 sudo ufw status verbose                        # on the VM: firewall rules
 sudo tail -f /var/log/nginx/facebook-clone.access.log
+gh run list --workflow deploy-local.yml        # recent deploys
+gh run watch                                   # follow a deploy live
+cd ~/actions-runner && sudo ./svc.sh status    # on the VM: runner service status
 docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 ```
 
@@ -174,6 +229,7 @@ docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 | Mongo + Redis | ~0.12 GB |
 | Docker image build | peaks ~2.5 GB (capped at 3 GB) |
 | Terraform | ~0.2 GB while running |
+| Deploy runner (inside the VM) | ~50 MB idle; build and tests run on GitHub, not here |
 
 Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
 
@@ -185,3 +241,6 @@ Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
 - The repo's `docker-compose.yaml` `api` service still mounts the source into `/app` (a dev setup) and points at a missing `./frontend` folder.
 - Bind the optional `api` service in `docker-compose.local-aws.yaml` to `127.0.0.1:4000`. It's still `"4000:4000"`, which is open on Wi-Fi whenever that container runs.
 - Rotate the LocalStack token, which was shared in a chat.
+- `backend/public/` isn't in git (locally it's an empty `static/` folder), so CI doesn't ship it and `rsync --delete` removed it from the VM. Nothing uses it today. The Dockerfile's `COPY public ./public` will fail when building from a fresh clone: add a tracked `.gitkeep` or drop that line.
+- GitHub warns that `actions/checkout@v4` and `actions/setup-node@v4` run on deprecated Node 20. Move to newer major versions.
+- Step 5 extra: a second VM behind nginx to practise load balancing.
