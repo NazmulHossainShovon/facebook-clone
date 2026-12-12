@@ -62,7 +62,9 @@ write_files:
       # -- pm2, started on boot by systemd as the ubuntu user (unit pm2-ubuntu) --------------
       npm install -g pm2@7.1.4
       env PATH="$PATH:/usr/bin" pm2 startup systemd -u ubuntu --hp /home/ubuntu
-      systemctl enable pm2-ubuntu
+      # Start it now too, not only on the next boot. Otherwise the first deploy job starts pm2
+      # itself, and the GitHub runner kills everything a job started when the job ends.
+      systemctl enable --now pm2-ubuntu
 
       # -- App folder (filled in by the deploy job; .env is added separately, chmod 600) -----
       install -d -o ubuntu -g ubuntu -m 0755 /home/ubuntu/app
