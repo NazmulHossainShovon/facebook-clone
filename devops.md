@@ -14,6 +14,7 @@ Each part below maps to an AWS service:
 | Terraform in `deploy/terraform/vm` | Terraform `aws_instance`: creates and deletes the server from code |
 | Compose port bindings + `ufw` on the VM | Security groups |
 | nginx container `la-lb` on `127.0.0.1:8080` | An Application Load Balancer (ALB) in front of the EC2 instances |
+| Ansible in `deploy/ansible` | Configuration management: sets up and fixes the servers' insides over SSH (like Ansible on EC2, or AWS Systems Manager) |
 | GitHub Actions + a self-hosted runner in the VM | A CI/CD pipeline (like CodePipeline + the CodeDeploy agent) |
 
 ```
@@ -49,6 +50,7 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 5 | Automated deploys: push to `dev` → GitHub builds and tests → runner in each VM deploys | ✅ done |
 | 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done |
 | 7 | Load balancer: one address in front of both VMs | ✅ done |
+| 8 | Ansible: secrets and server fixes from a re-runnable playbook | ✅ done |
 
 ### Step 1: production Docker image
 
@@ -118,7 +120,7 @@ Lessons learned:
 | SSH | Practice-only key `~/.ssh/fb-practice` (ed25519). Password login is refused. The host fingerprint was checked through `multipass exec` before trusting it. |
 | Node | v22 from NodeSource's apt repo, verified with its signing key (`signed-by=`) |
 | App | `/home/ubuntu/app`: `build/`, `package*.json`, `public/`, `openapi/`, production `node_modules` |
-| Settings | `/home/ubuntu/app/.env`, `chmod 600`. It points at `10.97.0.1` for Mongo, Redis and LocalStack. The laptop copy is `deploy/vm.env` (git-ignored). |
+| Settings | `/home/ubuntu/app/.env`, `chmod 600`. It points at `10.97.0.1` for Mongo, Redis and LocalStack. Source: `deploy/ansible/files/vm.env.vault` (encrypted, see step 8). |
 | Process manager | pm2 app `api` (`--max-memory-restart 600M`), started on boot by systemd unit `pm2-ubuntu` (runs as `ubuntu`, not root) |
 | Reverse proxy | nginx on port 80 → `127.0.0.1:4000`, using `deploy/nginx/facebook-clone.conf` unchanged |
 | Firewall | `ufw`: deny incoming by default; allow 22 and 80. Port 4000 is not reachable from outside. |
@@ -202,15 +204,16 @@ Step 4's server was set up by hand, so losing it meant redoing everything from m
 | File | What it does |
 |---|---|
 | `deploy/cloud-init/api-server.yaml.tftpl` | **The recipe.** Runs on the VM's first boot: Node 22 (NodeSource key fingerprint checked), pm2 started by systemd, nginx with `deploy/nginx/facebook-clone.conf`, ufw (22 and 80 only), SSH key login only, runner download with checksum. On AWS this is `user_data`. |
-| `deploy/terraform/vm/` | **The builder.** One VM per line in the `vms` list (`api-server` = `vm-1`, `api-server-2` = `vm-2`); add a line to add a server. `terraform apply` builds them with the recipe; `terraform destroy` deletes them. The `vms` output gives each VM's IP, `ssh` command and bootstrap command. |
-| `deploy/scripts/bootstrap-vm.sh <vm> <label>` | **The secrets step.** Copies `deploy/vm.env` (git-ignored, `chmod 600`) to `~/app/.env` and registers the deploy runner with a piped one-time token. |
+| `deploy/terraform/vm/` | **The builder.** One VM per line in the `vms` list (`api-server` = `vm-1`, `api-server-2` = `vm-2`); add a line to add a server. `terraform apply` builds them with the recipe; `terraform destroy` deletes them. It also trusts each new VM's SSH key (read through Multipass) and writes the server lists for the load balancer and Ansible. The `vms` output gives each VM's IP, `ssh` command and bootstrap command. |
+| `deploy/ansible/bootstrap.yml` | **The secrets step** (step 8). Puts the decrypted `.env` in place and registers the deploy runner. It replaced the first version, a shell script (`bootstrap-vm.sh`). |
 
 Rebuild one server from nothing (about 5 minutes):
 ```bash
 cd deploy/terraform/vm
 terraform destroy -target='terraform_data.vm["api-server-2"]'   # just this one; leave -target off for all
 terraform apply
-cd ../../.. && deploy/scripts/bootstrap-vm.sh api-server-2 vm-2  # the exact command is in the vms output
+cd ../../ansible && ansible-playbook bootstrap.yml --limit api-server-2   # secrets + runner
+docker exec la-lb nginx -s reload                                # the load balancer picks up the new IP
 gh workflow run deploy-local.yml --ref dev                       # puts the app on it
 ```
 
@@ -247,6 +250,46 @@ Lessons learned:
 - **The fix didn't show up.** Docker had mounted the single file, and Terraform writes a **new file** on every change, so the container kept seeing the old one. Fix: mount the **folder** (`rendered/lb/`) instead of the file.
 - **Socket.io across two servers:** sticky routing keeps each connection on one VM, but an event sent on vm-1 doesn't reach users connected to vm-2. That needs the Socket.io Redis adapter (see follow-ups).
 
+### Step 8: Ansible (fix and update servers without rebuilding them)
+
+Terraform **creates** the servers and cloud-init sets them up **once**, on first boot. Ansible **keeps** them set up: you describe how a server should look, and it checks each item over SSH and only changes what's wrong. Running it twice changes nothing the second time.
+
+**Files:** `deploy/ansible/` (run everything from that folder)
+
+| File | What it does |
+|---|---|
+| `ansible.cfg` | Settings: where the server list is, the SSH rules, the vault password file |
+| `bootstrap.yml` | The playbook: puts the app's `.env` on every VM and registers and starts its deploy runner |
+| `files/vm.env.vault` | The app's settings, **encrypted** (AES256). Safe in git. |
+| `.vault-pass` | The password that unlocks the vault. **Git-ignored, `chmod 600`. Keep a backup somewhere safe: without it the vault can't be opened.** |
+| `../terraform/vm/rendered/ansible/hosts.yml` | The server list ("inventory"), written by Terraform because the IPs change on rebuild |
+
+```bash
+cd deploy/ansible
+ansible api_servers -m ping                        # can I reach every VM?
+ansible-playbook bootstrap.yml --check --diff      # dry run: what WOULD change
+ansible-playbook bootstrap.yml                     # do it, on every VM
+ansible-playbook bootstrap.yml --limit api-server  # just one VM
+ansible-vault edit files/vm.env.vault              # change the app's settings, then run the playbook
+```
+
+- **The token is never shown.** The laptop asks GitHub for the one-time runner token (`delegate_to: localhost`), and `no_log` hides it in the output.
+- **Each step checks first.** The runner is only registered if it isn't already, and the service is only installed if it's missing.
+- **Changed settings restart the app**, through a "handler" that only runs when `.env` actually changed.
+
+Tested:
+- **Fixing a server by hand-edit:** `.env` on vm-2 was made readable by everyone (`644`). The dry run showed `-mode 0644 / +mode 0600`. The real run fixed **only vm-2** and restarted its app; vm-1 reported `changed=0`, and the site stayed up.
+- **Full rebuild with Terraform + Ansible only:**
+  1. `terraform destroy` on vm-2: the site stayed up through the load balancer.
+  2. `terraform apply`: a new VM at a new IP, its SSH key trusted automatically.
+  3. The playbook: `.env` decrypted, runner registered (no token shown).
+  4. A deploy, then the load balancer alternated between both VMs.
+  5. Running the playbook again: `changed=0` on both.
+
+Lessons learned:
+- **A rebuilt server has a new SSH identity,** and SSH rightly refuses it ("Host key verification failed"). Don't blindly accept new keys. Read the key through a trusted channel (`multipass exec`) and add that. Terraform now does this on every create, and forgets the old key on destroy.
+- **Terraform and Ansible do different jobs.** Terraform creates and deletes servers; Ansible sets up and fixes what's inside them. Many teams use both. Teams that always rebuild servers ("immutable servers") need Ansible less.
+
 ---
 
 ## Starting and stopping
@@ -281,6 +324,7 @@ gh run watch                                   # follow a deploy live
 cd ~/actions-runner && sudo ./svc.sh status    # on the VM: runner service status
 terraform -chdir=deploy/terraform/vm output vms # each VM's IP, ssh and bootstrap commands
 curl -sI http://127.0.0.1:8080/ | grep X-Served-By   # which VM answered through the load balancer
+cd deploy/ansible && ansible api_servers -m ping     # Ansible can reach every VM
 docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 ```
 
@@ -294,6 +338,7 @@ docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 | Docker image build | peaks ~2.5 GB (capped at 3 GB) |
 | Terraform | ~0.2 GB while running |
 | Load balancer (`la-lb`) | ~9 MB (cap 64 MB) |
+| Ansible (on the laptop, only while running) | ~100 MB |
 | Deploy runner (inside the VM) | ~50 MB idle; build and tests run on GitHub, not here |
 
 Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
@@ -309,4 +354,7 @@ Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
 - `backend/public/` isn't in git (locally it's an empty `static/` folder), so CI doesn't ship it and `rsync --delete` removed it from the VM. Nothing uses it today. The Dockerfile's `COPY public ./public` will fail when building from a fresh clone: add a tracked `.gitkeep` or drop that line.
 - GitHub warns that `actions/checkout@v4` and `actions/setup-node@v4` run on deprecated Node 20. Move to newer major versions.
 - Socket.io across VMs: add `@socket.io/redis-adapter` so events reach users on every VM, not just the one that sent them.
+- `deploy/vm.env` (plaintext, git-ignored) is now only a leftover copy: the vault is the source of truth. Delete it once you've backed up `.vault-pass`.
+- The cloud-init recipe's comments still say `README.md` (now `devops.md`). Fix it with the next real recipe change: any edit to that file rebuilds both VMs.
+- Rolling updates with Ansible (`serial: 1`): update one VM at a time while the load balancer serves from the other.
 - `terraform destroy` leaves the old runner listed as offline on GitHub (re-registering with `--replace` reuses the name). Remove it in the destroy step.

@@ -1,6 +1,6 @@
 name: Deploy backend to local VM
 
-# Practice CI/CD (step 5 in README.md):
+# Practice CI/CD (step 5 in devops.md):
 #   push to dev -> GitHub's machine builds and tests -> the runner inside the Multipass VM deploys.
 #
 # Safety, because the repo is public and the deploy job runs on our own machine:
@@ -108,7 +108,7 @@ jobs:
           name: backend-release
           path: ${{ runner.temp }}/release
 
-      # Same as the manual deploy in README.md: copy the files over the app,
+      # Same as the manual deploy in devops.md: copy the files over the app,
       # but never touch the server's .env or its node_modules.
       - name: Copy files into ~/app
         run: |
