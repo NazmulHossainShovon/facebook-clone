@@ -12,7 +12,8 @@
     "openapi:generate": "ts-node --transpile-only src/scripts/generateFlagpilotOpenapi.ts",
     "openapi:check": "ts-node --transpile-only src/scripts/generateFlagpilotOpenapi.ts --check",
     "flagpilot:migrate-tenancy": "ts-node --transpile-only src/scripts/migrateFlagpilotTenancy.ts",
-    "typecheck": "tsc --noEmit -p ."
+    "typecheck": "tsc --noEmit -p .",
+    "setup:dub": "bash scripts/setup-dub.sh"
   },
   "keywords": [],
   "author": "",
@@ -34,14 +35,9 @@
   },
   "dependencies": {
     "@asteasolutions/zod-to-openapi": "^7.3.4",
-    "@aws-sdk/client-lambda": "^3.888.0",
-    "@aws-sdk/client-polly": "^3.883.0",
     "@aws-sdk/client-s3": "^3.844.0",
-    "@aws-sdk/client-ses": "^3.848.0",
-    "@aws-sdk/client-translate": "^3.883.0",
     "@aws-sdk/lib-storage": "^3.883.0",
     "@aws-sdk/s3-request-presigner": "^3.844.0",
-    "@distube/ytdl-core": "^4.16.12",
     "@fal-ai/client": "^1.6.2",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/auto-instrumentations-node": "^0.56.1",
@@ -64,7 +60,6 @@
     "@types/passport": "^1.0.17",
     "@types/passport-google-oauth20": "^2.0.16",
     "@types/pg": "^8.20.0",
-    "assemblyai": "^4.16.0",
     "axios": "^1.12.2",
     "bcryptjs": "^2.4.3",
     "body-parser": "^2.2.0",
@@ -88,7 +83,6 @@
     "rate-limit-redis": "^4.3.1",
     "redis": "^5.10.0",
     "socket.io": "^4.8.0",
-    "ytdl-core": "^4.11.5",
     "zod": "3.23.8"
   }
 }

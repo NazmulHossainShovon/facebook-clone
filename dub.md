@@ -1,8 +1,28 @@
 # Dub — backend infrastructure
 
 Reference for the video dubbing feature: its endpoints and every service behind them.
+Since 2026-12-13 it runs on **free services only** (no AWS, nothing that needs a card).
 
 Router: [backend/src/routers/dubRouter.ts](backend/src/routers/dubRouter.ts), mounted at `/api/dub` in [backend/src/index.ts](backend/src/index.ts).
+
+## Run it locally (dev mode)
+
+One-time setup:
+
+```bash
+cd backend && npm install --legacy-peer-deps && npm run setup:dub
+```
+
+`setup:dub` puts Piper (text to speech) in a Python venv at `backend/.piper/venv`. It needs `python3` and `ffmpeg` (`sudo apt install ffmpeg`).
+
+Every time:
+
+1. MongoDB and Redis running, as for the rest of the app (`sudo systemctl start mongod`).
+2. Local storage: `docker compose up -d storage` (repo root; with this machine's old Compose, `export DOCKER_API_VERSION=1.44` first).
+3. Backend: `cd backend && npm run dev`. It creates the storage bucket on start.
+4. Frontend: the dub UI is the separate `dub-app` project (`npm run dev`, port 3000, `NEXT_PUBLIC_API_URL=http://localhost:4000`).
+
+`backend/.env` needs `GEMINI_API_KEY`. `GROQ_API_KEY` and `AHASEND_*` are optional (see below).
 
 ## Endpoints
 
@@ -15,7 +35,7 @@ Related endpoints outside the dub router:
 
 | Method | Path | Role in dub |
 |---|---|---|
-| `GET` | `/api/s3/signed-url` | Gives the browser a pre-signed S3 PUT URL for the video. Checks and **deducts** `secondsLeft` (max 5 min video). [s3Router.ts](backend/src/routers/s3Router.ts) |
+| `GET` | `/api/s3/signed-url` | Gives the browser a presigned PUT URL for the video. Checks and **deducts** `secondsLeft` (max 5 min video). [s3Router.ts](backend/src/routers/s3Router.ts) |
 | `POST` | `/paddle/webhook` | When `appName === "dub"`, adds 15 min (900 s) to `user.secondsLeft`. [paymentRouter.ts](backend/src/routers/paymentRouter.ts) |
 
 ### `POST /api/dub/s3`
@@ -23,88 +43,106 @@ Related endpoints outside the dub router:
 Request body:
 
 ```json
-{ "s3Url": "https://<bucket>.s3.<region>.amazonaws.com/<key>", "targetLanguage": "en", "voiceGender": "female" }
+{ "s3Url": "http://localhost:8333/fb-clone-dev/<user>/<key>", "targetLanguage": "fr", "voiceGender": "female" }
 ```
 
-`targetLanguage` defaults to `en`, `voiceGender` to `female`.
-
-Responses:
+`targetLanguage` defaults to `en`, `voiceGender` to `female`. Languages: en, es, fr, de, it, pt, ja, ko, zh, ar, hi, tr, ru, pl, nl.
 
 | Status | When |
 |---|---|
 | 200 | `{ success: true, mergedVideoS3Url }` |
-| 400 | `s3Url` missing |
+| 400 | `s3Url` missing or not in our bucket, unsupported language, bad `voiceGender` |
 | 401 | no / bad token |
 | 403 | `user.secondsLeft <= 0` |
 | 404 | user not found |
+| 422 | no speech found in the video |
 | 429 | rate limit hit |
-| 500 | anything else |
+| 500 | anything else (details in the backend log) |
 
-The request is **synchronous**: it holds the HTTP connection open for the whole pipeline (transcription polling, Lambdas, etc.).
+The request is **synchronous**: it stays open for the whole pipeline. Measured locally: a 17 s video takes about 40 s, an 80 s video about 35 s; most of it is waiting on Gemini.
 
-## Pipeline (what `processS3Url` does)
+## Pipeline
+
+Code: [backend/src/services/dub/](backend/src/services/dub/), orchestrated by `dubPipeline.ts`.
 
 ```
 Browser ──GET /api/s3/signed-url──► backend (deducts secondsLeft)
-Browser ──PUT video──────────────► S3  (<userName>/<random hex>)
-Browser ──POST /api/dub/s3───────► backend:
-  1. Lambda "audio-removal"   S3 video → silent video in S3
-  2. AssemblyAI               transcribe from S3 URL (word timings, speakers), poll every 3 s
-  3. detect pauses            build SSML with <break> tags
-  4. AWS Translate            translate text between breaks (source = auto)
-  5. AWS Polly                SSML → MP3 (voice from language + gender), streamed to S3
-  6. Lambda "video-merge"     silent video + MP3 → merged video in S3
-  7. delete local downloads/  folder, delete the original upload from S3
-  8. AhaSend email            link to merged video
+Browser ──PUT video──────────────► storage  (<userName>/<random hex>)
+Browser ──POST /api/dub/s3───────► backend, in a temp folder of its own:
+  1. download video from storage, ffmpeg → small mono MP3 of the speech
+  2. transcribe   Groq Whisper (if GROQ_API_KEY) else Gemini → timed sentences
+  3. translate    Gemini, all sentences in one JSON request (batches of 80)
+  4. voice        Piper, one WAV per sentence, voice from language + gender
+  5. mix          each line placed at its original start time; sped up (max 1.5×)
+                  if it would run into the next line
+  6. merge        ffmpeg: original video stream + new voice track → MP4
+  7. upload to storage (dubbed/<key>.mp4), delete the original upload
+  8. email the link (AhaSend)
   ◄── { mergedVideoS3Url }
 ```
 
-Code: [backend/src/services/dub/](backend/src/services/dub/)
+Dubs run **one at a time** per backend process (queued), so RAM stays bounded: Piper needs about 200 MB per run.
 
 | File | Does |
 |---|---|
-| `dubProcessingHelpers.ts` | Steps the controller calls: validate, process, transcribe, merge, cleanup, error mapping |
-| `dubService.ts` | Calls the audio-removal Lambda; runs transcription. Also has an unused YouTube download flow |
-| `transcriptionService.ts` | AssemblyAI client: create transcript, poll for result |
-| `transcriptionProcessor.ts` | Builds SSML from words + pauses, saves results, kicks off translation and audio |
-| `dubHelpers.ts` | Pause detection, SSML translation to file |
-| `translationHelpers.ts` | AWS Translate client |
-| `audioHelpers.ts` | AWS Polly synthesis → S3 upload; calls the video-merge Lambda |
-| `voiceMapping.ts` | Language + gender → Polly voice ID |
-| `youtubeService.ts` | `ytdl-core` download to S3 (not wired to any endpoint) |
+| `dubPipeline.ts` | The steps above, temp folder, one-at-a-time queue |
+| `media.ts` | ffmpeg / ffprobe helpers (replaces the two AWS Lambdas) |
+| `transcribe.ts` | Groq Whisper, or Gemini fallback (replaces AssemblyAI) |
+| `translate.ts` | Gemini translation (replaces AWS Translate) |
+| `gemini.ts` | Gemini client: lite model first, retries on 429/5xx, then falls back to the bigger model |
+| `tts.ts` | Runs Piper through [backend/scripts/dub_tts.py](backend/scripts/dub_tts.py) (replaces AWS Polly) |
+| `voices.ts` | Language + gender → Piper voice. Mirrored in `dub-app` and `nextapp` `app/lib/voice-mapping.ts` |
 
-Shared: [s3Service.ts](backend/src/services/s3Service.ts), [lambdaService.ts](backend/src/services/lambdaService.ts), [awsSes.ts](backend/src/utils/awsSes.ts), [redis.ts](backend/src/utils/redis.ts).
+Shared: [s3Service.ts](backend/src/services/s3Service.ts) (storage), [email.ts](backend/src/utils/email.ts), [redis.ts](backend/src/utils/redis.ts).
 
-## External infrastructure
+## External services
 
-| Service | Used for | Config |
+| Service | Used for | Free limit / cost | Config |
+|---|---|---|---|
+| **SeaweedFS** (local, Docker) | Uploads and dubbed videos; S3-compatible, anonymous read like a public bucket | Free, self-hosted | `storage` service in [docker-compose.yaml](docker-compose.yaml), logins in [deploy/storage/s3.json](deploy/storage/s3.json). `STORAGE_*` to point elsewhere |
+| **ffmpeg** (local binary) | Audio extraction, speed-up, merge | Free | `FFMPEG_PATH`, `FFPROBE_PATH` (default: from PATH) |
+| **Piper** (local, Python) | Text to speech, 15 languages | Free, open source | `PIPER_PYTHON`, `PIPER_VOICES_DIR` (default `backend/.piper/`). Voices download from Hugging Face on first use (~60–110 MB each) |
+| **Gemini API** (Google AI Studio) | Translation; transcription when no Groq key | Free tier, no card; daily request limits; Google may use free-tier data for training | `GEMINI_API_KEY`; `GEMINI_DUB_MODEL` (default `gemini-flash-lite-latest`) |
+| **Groq** (optional) | Whisper transcription with accurate timings | Free tier, no card | `GROQ_API_KEY`; `GROQ_WHISPER_MODEL` (default `whisper-large-v3-turbo`) |
+| **AhaSend** | Dub-ready and welcome emails | Free plan | `AHASEND_API_KEY`, `AHASEND_ACCOUNT_ID`; unset = skipped with a log line |
+| **Redis** | Rate-limit store for `/s3` | — | `REDIS_URL` (default `redis://localhost:6379`) |
+| **MongoDB** | `User.secondsLeft` (dub credit, in seconds) | — | `MONGODB_URI` |
+
+### Storage settings
+
+`STORAGE_ENDPOINT`, `STORAGE_REGION`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY`, `STORAGE_PUBLIC_URL` (where browsers fetch objects; defaults to the endpoint).
+
+- Not set, outside production: the local SeaweedFS defaults (`http://localhost:8333`, bucket `fb-clone-dev`).
+- Not set, in production: the old `AWS_*` / `AWS_ENDPOINT_URL` variables, so the LocalStack VM deploy keeps working.
+
+## Voices
+
+| Lang | Female | Male |
 |---|---|---|
-| **AWS S3** | Uploads, Polly audio, Lambda outputs, merged video | `AWS_S3_BUCKET`, `AWS_REGION` |
-| **AWS Lambda** — audio removal | Strip audio from uploaded video. Payload `{ bucket, key }`, sync invoke | `AUDIO_REMOVAL_LAMBDA_NAME` (default `audio-removal-function`) |
-| **AWS Lambda** — video merge | Merge silent video + MP3. Video and audio must be in the same bucket | `VIDEO_MERGE_LAMBDA_NAME` (default `video-merge-function`) |
-| **AWS Translate** | Translate transcript | AWS creds |
-| **AWS Polly** | Text-to-speech, SSML in, MP3 out | AWS creds |
-| **AssemblyAI** | Speech-to-text with word timings + speaker labels; reads the video straight from its S3 URL | `ASSEMBLYAI_API_KEY` |
-| **AhaSend** | "Your dubbed video is ready" email (`api.ahasend.com/v2`) | `AHASEND_API_KEY`, `AHASEND_ACCOUNT_ID` |
-| **Redis** | Rate-limit store for `/s3` | `REDIS_URL` (default `redis://localhost:6379`) |
-| **MongoDB** | `User.secondsLeft` (dub credit, in seconds) | `MONGODB_URI` |
-| **Local disk** | Temp files in `services/dub/downloads/` (transcript, SSML, pauses); deleted after merge | — |
+| en | en_US-lessac-medium | en_US-ryan-medium |
+| es | es_AR-daniela-high | es_ES-davefx-medium |
+| fr | fr_FR-siwis-medium | fr_FR-tom-medium |
+| de | de_DE-kerstin-medium | de_DE-thorsten-medium |
+| it | it_IT-paola-medium | it_IT-riccardo-x_low |
+| pt | — | pt_BR-faber-medium |
+| ja | ja_JP-hi_fi_captain-medium (speaker 0) | same model, speaker 1 |
+| ko | ko_KR-kss-medium | — |
+| zh | zh_CN-huayan-medium | — |
+| ar | — | ar_JO-kareem-medium |
+| hi | hi_IN-priyamvada-medium | hi_IN-pratham-medium |
+| tr | — | tr_TR-dfki-medium |
+| ru | ru_RU-irina-medium | ru_RU-dmitri-medium |
+| pl | pl_PL-gosia-medium | pl_PL-darkman-medium |
+| nl | nl_BE-nathalie-medium | nl_NL-pim-medium |
 
-All AWS clients use `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`.
-
-CORS allows the separate dub frontend at `https://dub-app-eight.vercel.app`.
-
-## Frontend
-
-- Hooks: [nextapp/app/hooks/dubHooks.ts](nextapp/app/hooks/dubHooks.ts) — `useProcessS3Url` → `POST /api/dub/s3`
-- UI: [nextapp/components/dub/](nextapp/components/dub/), landing page in `nextapp/components/dub-landing/`
+A missing gender falls back to the other one (the UI greys it out).
 
 ## Known quirks
 
-- Credit is deducted at **upload** (`/api/s3/signed-url`), not when dubbing succeeds — a failed dub still costs seconds.
-- If the audio-removal Lambda fails, the error is swallowed; merge is then skipped and `mergedVideoS3Url` comes back `undefined` with a 200.
-- Transcription errors are also swallowed (all fields `undefined`), same result.
+- Credit is deducted at **upload** (`/api/s3/signed-url`), not when dubbing succeeds: a failed dub still costs seconds.
+- The Gemini free tier is often overloaded (503). The client retries and falls back to the bigger model, which can add 30 s or more.
+- Without `GROQ_API_KEY`, Gemini's timestamps can be off by up to ~1 s, so voice lines may start a little early or late.
+- The production Docker image and the VMs don't have ffmpeg, Python or Piper yet, so dubbing only works in local dev for now.
 - `dubHooks.ts` still has a hook posting to `POST /api/dub`, which has no route (only `GET /` and `POST /s3` exist).
-- The YouTube flow (`processVideoDownload`, `youtubeService.ts`) is dead code.
-- `downloads/` is a single shared folder, so two dubs running at once can delete each other's temp files.
-- `VIDEO_MERGE_LAMBDA_NAME`, `AWS_S3_BUCKET`, `AHASEND_*`, `REDIS_URL` are missing from `backend/.env.example`.
+- The dub pages were removed from `nextapp` (commit 81d05e6); `nextapp/components/dub/` is unused there. The live UI is `dub-app`.
+- `geminiController.ts` (the separate `/api/gemini` route) uses `gemini-2.5-flash-lite`, which Google now refuses for this key; it needs a `-latest` model like the dub code uses.

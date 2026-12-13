@@ -8,6 +8,7 @@ import { postRouter } from "./routers/postRouter";
 import { searchRouter } from "./routers/searchRouter";
 import { commentRouter } from "./routers/commentRouter";
 import s3Router from "./routers/s3Router";
+import { ensureBucket } from "./services/s3Service";
 import chatRouter from "./routers/chatRouter";
 import { dubRouter } from "./routers/dubRouter";
 import paymentRouter from "./routers/paymentRouter";
@@ -129,4 +130,8 @@ if (process.env.NODE_ENV !== "test") {
   httpServer.listen(PORT, () => {
     console.log(`server started at http://localhost:${PORT}`);
   });
+  // Local storage starts empty: create the bucket on first run
+  ensureBucket().catch((error) =>
+    console.error("Object storage is not reachable; uploads will fail:", error.message)
+  );
 }
