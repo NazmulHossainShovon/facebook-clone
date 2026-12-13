@@ -9,6 +9,8 @@ import { searchRouter } from "./routers/searchRouter";
 import { commentRouter } from "./routers/commentRouter";
 import s3Router from "./routers/s3Router";
 import { ensureBucket } from "./services/s3Service";
+import { startDubWorker } from "./services/dub/dubWorker";
+import { startDubCleanup } from "./services/dub/dubCleanup";
 import chatRouter from "./routers/chatRouter";
 import { dubRouter } from "./routers/dubRouter";
 import paymentRouter from "./routers/paymentRouter";
@@ -130,6 +132,10 @@ if (process.env.NODE_ENV !== "test") {
   httpServer.listen(PORT, () => {
     console.log(`server started at http://localhost:${PORT}`);
   });
+  // Run saved dub jobs in the background (and recover ones a restart interrupted)
+  startDubWorker();
+  // Delete old dub uploads and dubbed videos from storage, hourly
+  startDubCleanup();
   // Local storage starts empty: create the bucket on first run
   ensureBucket().catch((error) =>
     console.error("Object storage is not reachable; uploads will fail:", error.message)

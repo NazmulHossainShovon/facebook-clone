@@ -4,14 +4,15 @@ import { promisify } from "util";
 import { isAuth } from "../utils";
 import { UserModel } from "../models/userModel";
 import { getPresignedUploadUrl, objectUrl } from "../services/s3Service";
-import { DUB_UPLOAD_PREFIX } from "../services/dub/dubPipeline";
+import { DUB_UPLOAD_PREFIX, MAX_DUB_UPLOAD_BYTES } from "../services/dub/dubPipeline";
 
 const randomBytes = promisify(crypto.randomBytes);
 
 const s3Router = express.Router();
 
 s3Router.get("/signed-url", isAuth, async (req, res) => {
-  const { contentType, userName, videoDuration } = req.query;
+  const { contentType, userName, videoDuration, fileSize } = req.query;
+  const fileSizeNum = fileSize ? parseInt(fileSize as string) : undefined;
   const userNameStr = userName as string;
   const videoDurationNum = videoDuration
     ? parseInt(videoDuration as string)
@@ -27,14 +28,18 @@ s3Router.get("/signed-url", isAuth, async (req, res) => {
   // If it's a video, check early that the user has enough seconds left.
   // This uses the duration the browser reports; the dub re-measures it on the server.
   if (contentType.toString().startsWith("video/")) {
-    if (videoDurationNum === undefined) {
-      return res
-        .status(400)
-        .send({ message: "Video duration is required for video uploads" });
+    if (!fileSizeNum || fileSizeNum <= 0) {
+      return res.status(400).send({ message: "File size is required for video uploads" });
+    }
+    if (fileSizeNum > MAX_DUB_UPLOAD_BYTES) {
+      return res.status(400).send({
+        message: `Video file cannot be larger than ${MAX_DUB_UPLOAD_BYTES / 1024 / 1024} MB`,
+      });
     }
 
-    // Check if video duration is more than 5 minutes (300 seconds)
-    if (videoDurationNum > 300) {
+    // Some formats (MKV, AVI...) can't be read by the browser, so the duration may be missing.
+    // That's fine: the dub measures the real duration on the server before charging.
+    if (videoDurationNum !== undefined && videoDurationNum > 300) {
       return res.status(400).send({
         message: "Video duration cannot be more than 5 minutes",
       });
@@ -49,11 +54,14 @@ s3Router.get("/signed-url", isAuth, async (req, res) => {
     }
 
     // Check if user has enough seconds left
-    if (!user.secondsLeft || user.secondsLeft < videoDurationNum) {
+    if (!user.secondsLeft || user.secondsLeft < (videoDurationNum ?? 1)) {
       return res.status(400).send({
-        message: `Not enough video seconds remaining. Required: ${videoDurationNum}s, Available: ${
-          user.secondsLeft || 0
-        }s. Go to Pricing to purchase more.`,
+        message:
+          videoDurationNum === undefined
+            ? "No video seconds remaining. Go to Pricing to purchase more."
+            : `Not enough video seconds remaining. Required: ${videoDurationNum}s, Available: ${
+                user.secondsLeft || 0
+              }s. Go to Pricing to purchase more.`,
       });
     }
     secondsLeft = user.secondsLeft;
@@ -67,7 +75,11 @@ s3Router.get("/signed-url", isAuth, async (req, res) => {
     ? `${DUB_UPLOAD_PREFIX}/${(req as any).user._id}/${rawBytes.toString("hex")}`
     : userNameStr + "/" + rawBytes.toString("hex");
 
-  const uploadUrl = await getPresignedUploadUrl(imageName, contentType as string);
+  const uploadUrl = await getPresignedUploadUrl(
+    imageName,
+    contentType as string,
+    isVideo ? fileSizeNum : undefined
+  );
   const imageUrl = objectUrl(imageName);
   res.send({ uploadUrl, imageUrl, secondsLeft });
 });

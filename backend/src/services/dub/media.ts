@@ -40,6 +40,39 @@ export const getDuration = async (file: string): Promise<number> => {
   return duration;
 };
 
+/** True if the file has at least one audio stream */
+export const hasAudioStream = async (file: string): Promise<boolean> => {
+  const out = await run(FFPROBE, [
+    "-v", "error",
+    "-select_streams", "a",
+    "-show_entries", "stream=index",
+    "-of", "csv=p=0",
+    file,
+  ]);
+  return out.toString().trim().length > 0;
+};
+
+/**
+ * Loudest moment of the audio, in dB (0 is the maximum, lower is quieter).
+ * ffmpeg's volumedetect filter prints its result to stderr, hence the custom spawn.
+ */
+export const getMaxVolume = (file: string): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const child = spawn(FFMPEG, ["-hide_banner", "-i", file, "-af", "volumedetect", "-f", "null", "-"], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let err = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      err = (err + chunk.toString()).slice(-4000);
+    });
+    child.on("error", (error) => reject(new Error(`Could not start ${FFMPEG}: ${error.message}`)));
+    child.on("close", (code) => {
+      const match = err.match(/max_volume:\s*(-?[\d.]+|-inf) dB/);
+      if (code !== 0 || !match) return reject(new Error(`Could not measure volume: ${err.trim().slice(-300)}`));
+      resolve(match[1] === "-inf" ? -Infinity : parseFloat(match[1]));
+    });
+  });
+
 /** Small mono MP3 of the video's speech, for transcription */
 export const extractSpeechAudio = async (video: string, out: string): Promise<void> => {
   await run(FFMPEG, ["-v", "error", "-y", "-i", video, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", out]);

@@ -3,6 +3,7 @@ import {
   PutObjectCommand,
   GetObjectCommand,
   DeleteObjectCommand,
+  ListObjectsV2Command,
   HeadBucketCommand,
   CreateBucketCommand,
   PutBucketCorsCommand,
@@ -191,12 +192,15 @@ export const uploadFileToS3 = async (
  */
 export const getPresignedUploadUrl = async (
   key: string,
-  contentType: string
+  contentType: string,
+  // When given, the size is part of the signature: the link only accepts a file of exactly this size
+  contentLength?: number
 ): Promise<string> => {
   const params = {
     Bucket: bucketName,
     Key: key,
     ContentType: contentType,
+    ...(contentLength !== undefined && { ContentLength: contentLength }),
   };
 
   const command = new PutObjectCommand(params);
@@ -251,3 +255,18 @@ export const deleteFromS3 = async (key: string): Promise<void> => {
 };
 
 export default s3;
+/** Every object under a prefix (e.g. "dubbed/"), with its last-modified time */
+export const listObjects = async (prefix: string): Promise<{ key: string; lastModified: Date }[]> => {
+  const objects: { key: string; lastModified: Date }[] = [];
+  let ContinuationToken: string | undefined;
+  do {
+    const page = await s3.send(
+      new ListObjectsV2Command({ Bucket: bucketName, Prefix: prefix, ContinuationToken })
+    );
+    for (const item of page.Contents ?? []) {
+      if (item.Key && item.LastModified) objects.push({ key: item.Key, lastModified: item.LastModified });
+    }
+    ContinuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (ContinuationToken);
+  return objects;
+};

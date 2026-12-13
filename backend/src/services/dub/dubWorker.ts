@@ -1,0 +1,146 @@
+// Runs saved dub jobs in the background, one at a time per backend process.
+// Jobs live in MongoDB, so a restart doesn't lose them: a job whose worker stopped
+// sending heartbeats is refunded and put back in the queue.
+import { DubJob, DubJobModel } from "../../models/dubJobModel";
+import { UserModel } from "../../models/userModel";
+import { deleteFromS3 } from "../s3Service";
+import { sendMergedVideoEmail } from "../../utils/email";
+import { dubVideo, DubError } from "./dubPipeline";
+import { VoiceGender } from "./voices";
+
+// A job is tried at most this many times (a restart mid-dub counts as a try)
+const MAX_ATTEMPTS = 2;
+const HEARTBEAT_MS = 20_000;
+// No heartbeat for this long means the worker running the job is gone
+const STALE_MS = 90_000;
+// How often to look for new jobs (in case one was missed) and for stale ones
+const TICK_MS = 15_000;
+
+let busy = false;
+
+const refund = async (userId: string, seconds: number) => {
+  if (seconds <= 0) return;
+  await UserModel.updateOne({ _id: userId }, { $inc: { secondsLeft: seconds } }).catch((error) =>
+    console.error(`[dub] could not refund ${seconds}s to user ${userId}:`, error)
+  );
+};
+
+const runJob = async (job: DubJob) => {
+  const jobId = job._id!;
+  const heartbeat = setInterval(() => {
+    DubJobModel.updateOne({ _id: jobId }, { $set: { heartbeatAt: new Date() } }).catch(() => undefined);
+  }, HEARTBEAT_MS);
+
+  // Charge once the real duration is known; one atomic update so the balance can't go negative
+  const charge = async (duration: number) => {
+    const seconds = Math.max(1, Math.round(duration));
+    const updated = await UserModel.findOneAndUpdate(
+      { _id: job.user, secondsLeft: { $gte: seconds } },
+      { $inc: { secondsLeft: -seconds } },
+      { new: true }
+    );
+    if (!updated) {
+      const user = await UserModel.findById(job.user);
+      throw new DubError(
+        `Not enough video seconds remaining. Required: ${seconds}s, Available: ${user?.secondsLeft ?? 0}s. Go to Pricing to purchase more.`,
+        403
+      );
+    }
+    await DubJobModel.updateOne({ _id: jobId }, { $set: { chargedSeconds: seconds } });
+  };
+
+  try {
+    const resultUrl = await dubVideo(job.sourceKey, job.targetLanguage, job.voiceGender as VoiceGender, charge);
+    await DubJobModel.updateOne(
+      { _id: jobId },
+      { $set: { status: "done", resultUrl, finishedAt: new Date() } }
+    );
+    // The original upload is no longer needed
+    await deleteFromS3(job.sourceKey).catch((error) =>
+      console.error("[dub] could not delete the original video:", error)
+    );
+    const user = await UserModel.findById(job.user);
+    if (user?.email) {
+      await sendMergedVideoEmail(user.email, user.name, resultUrl).catch((error) =>
+        console.error("[dub] could not send the dubbed video email:", error)
+      );
+    }
+  } catch (error: any) {
+    console.error(`[dub] job ${jobId} failed:`, error);
+    const message =
+      error instanceof DubError ? error.message : "Something went wrong while dubbing. You were not charged.";
+    // Read the charge back from the job and clear it in the same step, so it's refunded only once
+    const before = await DubJobModel.findOneAndUpdate(
+      { _id: jobId },
+      { $set: { status: "failed", error: message, chargedSeconds: 0, finishedAt: new Date() } }
+    );
+    await refund(job.user, before?.chargedSeconds ?? 0);
+  } finally {
+    clearInterval(heartbeat);
+  }
+};
+
+/** Runs queued jobs until none are left */
+const drainQueue = async () => {
+  if (busy) return;
+  busy = true;
+  try {
+    for (;;) {
+      // Claim the oldest queued job in one step, so two backends never take the same job
+      const job = await DubJobModel.findOneAndUpdate(
+        { status: "queued" },
+        { $set: { status: "running", startedAt: new Date(), heartbeatAt: new Date() }, $inc: { attempts: 1 } },
+        { sort: { createdAt: 1 }, new: true }
+      ).lean<DubJob>();
+      if (!job) break;
+      await runJob(job);
+    }
+  } catch (error) {
+    console.error("[dub] worker error:", error);
+  } finally {
+    busy = false;
+  }
+};
+
+/** Finds running jobs whose worker stopped (e.g. a restart), refunds them and retries or fails them */
+const recoverStaleJobs = async () => {
+  const staleBefore = new Date(Date.now() - STALE_MS);
+  for (;;) {
+    const job = await DubJobModel.findOne({ status: "running", heartbeatAt: { $lt: staleBefore } }).lean<DubJob>();
+    if (!job) break;
+    const retry = job.attempts < MAX_ATTEMPTS;
+    // Only one backend wins this update, so the refund happens once
+    const claimed = await DubJobModel.findOneAndUpdate(
+      { _id: job._id, status: "running", heartbeatAt: job.heartbeatAt },
+      {
+        $set: retry
+          ? { status: "queued", chargedSeconds: 0 }
+          : {
+              status: "failed",
+              chargedSeconds: 0,
+              error: "The server restarted while dubbing. You were not charged; please try again.",
+              finishedAt: new Date(),
+            },
+      }
+    );
+    if (!claimed) continue;
+    console.warn(`[dub] job ${job._id} was interrupted; ${retry ? "queued again" : "marked failed"}`);
+    await refund(job.user, claimed.chargedSeconds);
+  }
+};
+
+const tick = () =>
+  recoverStaleJobs()
+    .catch((error) => console.error("[dub] stale job check failed:", error))
+    .then(drainQueue);
+
+/** Wakes the worker after a new job is saved */
+export const kickDubWorker = () => {
+  void drainQueue();
+};
+
+/** Starts the background worker: call once when the backend starts */
+export const startDubWorker = () => {
+  void tick();
+  setInterval(tick, TICK_MS).unref();
+};

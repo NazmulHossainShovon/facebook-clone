@@ -54,6 +54,9 @@ export const sendWelcomeEmail = (email: string, name: string): Promise<boolean> 
     `<html><body><h3>Hi ${escapeHtml(name)},</h3><p>Welcome to Facebook Clone! We're excited to have you.</p></body></html>`
   );
 
+// How long dubbed videos are kept (see services/dub/dubCleanup.ts)
+export const DUBBED_VIDEO_DAYS = 7;
+
 export const sendMergedVideoEmail = (
   email: string,
   name: string,
@@ -62,6 +65,6 @@ export const sendMergedVideoEmail = (
   sendEmail(
     { email, name },
     "Your Dubbed Video is Ready!",
-    `Hi ${name},\n\nYour dubbed video is ready! You can download or stream it using the following link:\n\n${videoUrl}\n\nThank you for using our service.`,
-    `<html><body><h3>Hi ${escapeHtml(name)},</h3><p>Your dubbed video is ready! You can download or stream it using the following link:</p><p><a href="${escapeHtml(videoUrl)}">Download Your Dubbed Video</a></p><p>Thank you for using our service.</p></body></html>`
+    `Hi ${name},\n\nYour dubbed video is ready! You can download or stream it using the following link:\n\n${videoUrl}\n\nThe link works for ${DUBBED_VIDEO_DAYS} days.\n\nThank you for using our service.`,
+    `<html><body><h3>Hi ${escapeHtml(name)},</h3><p>Your dubbed video is ready! You can download or stream it using the following link:</p><p><a href="${escapeHtml(videoUrl)}">Download Your Dubbed Video</a></p><p>The link works for ${DUBBED_VIDEO_DAYS} days.</p><p>Thank you for using our service.</p></body></html>`
   );

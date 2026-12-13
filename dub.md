@@ -29,13 +29,15 @@ Every time:
 | Method | Path | Auth | Rate limit | Handler |
 |---|---|---|---|---|
 | `GET` | `/api/dub` | none | none | inline health check → `{ "message": "Dub API is running" }` |
-| `POST` | `/api/dub/s3` | `isAuth` (JWT Bearer) | 1 req / 60 s per user (Redis) | `processS3Url` in [dubController.ts](backend/src/controllers/dubController.ts) |
+| `POST` | `/api/dub/s3` | `isAuth` (JWT Bearer) | 3 req / 60 s per user (Redis) | `processS3Url` in [dubController.ts](backend/src/controllers/dubController.ts): saves a dub job |
+| `GET` | `/api/dub/jobs/:id` | `isAuth` | none | `getDubJob`: one of the caller's jobs + their `secondsLeft` (the page polls this) |
+| `GET` | `/api/dub/jobs` | `isAuth` | none | `listDubJobs`: the caller's 10 most recent jobs ("Recent dubs") |
 
 Related endpoints outside the dub router:
 
 | Method | Path | Role in dub |
 |---|---|---|
-| `GET` | `/api/s3/signed-url` | Gives the browser a presigned PUT URL for the video, stored under `dub-uploads/<user id>/`. Checks the browser-reported duration (max 5 min, enough `secondsLeft`) but **charges nothing**. [s3Router.ts](backend/src/routers/s3Router.ts) |
+| `GET` | `/api/s3/signed-url` | Gives the browser a presigned PUT URL for the video, stored under `dub-uploads/<user id>/`. Videos must send `fileSize` (max 500 MB); it is signed into the URL, so storage rejects a file of any other size. `videoDuration` is optional (browsers can't read MKV/AVI lengths); when given it must be ≤ 5 min and ≤ `secondsLeft`. **Charges nothing.** [s3Router.ts](backend/src/routers/s3Router.ts) |
 | `POST` | `/paddle/webhook` | When `appName === "dub"`, adds 15 min (900 s) to `user.secondsLeft`. [paymentRouter.ts](backend/src/routers/paymentRouter.ts) |
 
 ### `POST /api/dub/s3`
@@ -50,20 +52,20 @@ Request body:
 
 | Status | When |
 |---|---|
-| 200 | `{ success: true, mergedVideoS3Url, secondsLeft }` |
-| 400 | `s3Url` missing or not the caller's own upload under `dub-uploads/<user id>/`, video over 5 min, unsupported language, bad `voiceGender` |
+| 202 | job saved (or the same video's queued/running/done job returned): `{ success: true, job }` |
+| 400 | `s3Url` missing or not the caller's own upload under `dub-uploads/<user id>/`, unsupported language, bad `voiceGender` |
 | 401 | no / bad token |
-| 403 | not enough `secondsLeft` for the video's real (server-measured) duration |
+| 403 | `secondsLeft` is 0 |
 | 404 | user not found |
-| 422 | no speech found in the video |
 | 429 | rate limit hit |
-| 500 | anything else (details in the backend log) |
 
-Errors return `{ success: false, message, secondsLeft }`.
+The request returns at once; the dub runs in the background. A `job` is `{ id, status: queued | running | done | failed, targetLanguage, voiceGender, resultUrl?, error?, createdAt, finishedAt?, expiresAt? }`. Problems found while dubbing (video over 5 min, not enough seconds, no sound track, no speech, anything else) end the job as `failed` with a readable `error`.
 
-**Credit:** charged after the server measures the real duration (ffprobe, rounded to whole seconds) with one atomic `$inc`, so two dubs at once can't overspend. Any failure after that refunds it.
+**Credit:** charged when the job runs, after the server measures the real duration (ffprobe, rounded to whole seconds), with one atomic `$inc`, so two dubs at once can't overspend. A failed job is refunded.
 
-The request is **synchronous**: it stays open for the whole pipeline. Measured locally: a 17 s video takes about 40 s, an 80 s video about 35 s; most of it is waiting on Gemini.
+**Jobs** (`DubJob` in [dubJobModel.ts](backend/src/models/dubJobModel.ts)) live in MongoDB. [dubWorker.ts](backend/src/services/dub/dubWorker.ts) runs them one at a time per backend process, claiming each with one atomic update so two backends never take the same job. While a job runs it writes a heartbeat every 20 s; every 15 s each backend looks for running jobs with no heartbeat for 90 s (their backend died or restarted), refunds them and queues them again (at most 2 tries, then `failed`).
+
+Measured locally: a 9 s video dubs in about 5 s, a 2-minute one in about 20 s, plus any Gemini retries.
 
 ## Pipeline
 
@@ -72,25 +74,32 @@ Code: [backend/src/services/dub/](backend/src/services/dub/), orchestrated by `d
 ```
 Browser ──GET /api/s3/signed-url──► backend (checks, charges nothing)
 Browser ──PUT video──────────────► storage  (dub-uploads/<user id>/<random hex>)
-Browser ──POST /api/dub/s3───────► backend, in a temp folder of its own:
-  1. download video from storage, measure it (max 5 min), charge secondsLeft,
-     ffmpeg → small mono MP3 of the speech
-  2. transcribe   Groq Whisper (if GROQ_API_KEY) else Gemini → timed sentences
+Browser ──POST /api/dub/s3───────► backend saves a DubJob ◄── 202 { job }
+Browser ──GET /api/dub/jobs/:id──► every 4 s until done / failed
+Worker (background), in a temp folder of its own:
+  1. download video from storage, measure it (max 5 min), check it has a sound
+     track, charge secondsLeft, ffmpeg → small mono MP3 of the speech;
+     loudest moment under -50 dB counts as silent → "No speech"
+  2. transcribe   Groq Whisper (if GROQ_API_KEY) else Gemini → timed sentences;
+                  music / noise is dropped (Whisper no_speech_prob > 0.6, Gemini told to skip it)
   3. translate    Gemini, all sentences in one JSON request (batches of 80)
   4. voice        Piper, one WAV per sentence, voice from language + gender
   5. mix          each line placed at its original start time; sped up (max 1.5×)
                   if it would run into the next line
   6. merge        ffmpeg: original video stream + new voice track → MP4
   7. upload to storage (dubbed/<key>.mp4), delete the original upload
-  8. email the link (AhaSend)
-  ◄── { mergedVideoS3Url }
+  8. mark the job done, email the link (AhaSend)
 ```
 
-Dubs run **one at a time** per backend process (queued), so RAM stays bounded: Piper needs about 200 MB per run.
+Dubs run **one at a time** per backend process, so RAM stays bounded: Piper needs about 200 MB per run.
+
+**Storage cleanup** ([dubCleanup.ts](backend/src/services/dub/dubCleanup.ts)), at startup and hourly: deletes `dub-uploads/` files older than 24 h (unless a queued/running job needs them) and `dubbed/` videos older than 7 days. The email and the page say the link works for 7 days.
 
 | File | Does |
 |---|---|
-| `dubPipeline.ts` | The steps above, temp folder, one-at-a-time queue |
+| `dubPipeline.ts` | The steps above, in a temp folder |
+| `dubWorker.ts` | Runs saved jobs one at a time, charges/refunds, heartbeats, recovers interrupted jobs |
+| `dubCleanup.ts` | Hourly deletion of old uploads and dubbed videos |
 | `media.ts` | ffmpeg / ffprobe helpers (replaces the two AWS Lambdas) |
 | `transcribe.ts` | Groq Whisper, or Gemini fallback (replaces AssemblyAI) |
 | `translate.ts` | Gemini translation (replaces AWS Translate) |
@@ -144,10 +153,9 @@ A missing gender falls back to the other one (the UI greys it out).
 
 ## Known quirks
 
-- Silent or music-only videos can still "succeed": Gemini may invent speech for them.
+- Music with singing may still be transcribed and dubbed; only silence, instrumental music and noise are caught.
 - The Gemini free tier is often overloaded (503). The client retries and falls back to the bigger model, which can add 30 s or more.
 - Without `GROQ_API_KEY`, Gemini's timestamps can be off by up to ~1 s, so voice lines may start a little early or late.
 - The production Docker image and the VMs don't have ffmpeg, Python or Piper yet, so dubbing only works in local dev for now.
-- `dubHooks.ts` still has a hook posting to `POST /api/dub`, which has no route (only `GET /` and `POST /s3` exist).
 - The dub pages were removed from `nextapp` (commit 81d05e6); `nextapp/components/dub/` is unused there. The live UI is `dub-app`.
 - `geminiController.ts` (the separate `/api/gemini` route) uses `gemini-2.5-flash-lite`, which Google now refuses for this key; it needs a `-latest` model like the dub code uses.

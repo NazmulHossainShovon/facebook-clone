@@ -5,7 +5,15 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { downloadFromS3, generateS3Key, uploadFileToS3 } from "../s3Service";
-import { decodeToPcm, extractSpeechAudio, getDuration, PCM_SAMPLE_RATE, replaceAudio } from "./media";
+import {
+  decodeToPcm,
+  extractSpeechAudio,
+  getDuration,
+  getMaxVolume,
+  hasAudioStream,
+  PCM_SAMPLE_RATE,
+  replaceAudio,
+} from "./media";
 import { transcribe } from "./transcribe";
 import { translateAll } from "./translate";
 import { synthesize } from "./tts";
@@ -15,6 +23,11 @@ import { getDubVoice, VoiceGender } from "./voices";
 export const DUB_UPLOAD_PREFIX = "dub-uploads";
 // Longest video we dub, in seconds
 export const MAX_DUB_SECONDS = 300;
+// Largest video file we accept for dubbing
+export const MAX_DUB_UPLOAD_BYTES = 500 * 1024 * 1024;
+
+// Audio whose loudest moment is quieter than this (dB) counts as silent
+const SILENCE_DB = -50;
 
 // A voice line may be sped up at most this much to fit before the next line starts
 const MAX_TEMPO = 1.5;
@@ -25,18 +38,11 @@ export class DubError extends Error {
   }
 }
 
-// One dub at a time: each run holds a voice model and decoded audio in RAM
-let queue: Promise<unknown> = Promise.resolve();
-const oneAtATime = <T>(task: () => Promise<T>): Promise<T> => {
-  const run = queue.then(task, task);
-  queue = run.catch(() => undefined);
-  return run;
-};
-
 /**
  * Dubs the video stored under `sourceKey` and returns the URL of the dubbed video.
  * `onDuration` runs once the real duration is measured, before the slow steps:
  * the caller charges for the video there, and can stop the dub by throwing.
+ * Callers run one dub at a time (see dubWorker.ts): each holds a voice model and audio in RAM.
  */
 export const dubVideo = (
   sourceKey: string,
@@ -44,7 +50,7 @@ export const dubVideo = (
   voiceGender: VoiceGender,
   onDuration: (seconds: number) => Promise<void>
 ): Promise<string> =>
-  oneAtATime(async () => {
+  (async () => {
     const voice = getDubVoice(targetLanguage, voiceGender);
     const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "dub-"));
     const started = Date.now();
@@ -58,9 +64,11 @@ export const dubVideo = (
       if (duration > MAX_DUB_SECONDS + 1) {
         throw new DubError(`Videos can be at most ${MAX_DUB_SECONDS / 60} minutes long`, 400);
       }
+      if (!(await hasAudioStream(videoFile))) throw new DubError("This video has no sound track");
       await onDuration(duration);
       const speechFile = path.join(workDir, "speech.mp3");
       await extractSpeechAudio(videoFile, speechFile);
+      if ((await getMaxVolume(speechFile)) < SILENCE_DB) throw new DubError("No speech was found in this video");
       step(`downloaded ${duration.toFixed(1)}s video`);
 
       // 2. Speech → timed text
@@ -108,4 +116,4 @@ export const dubVideo = (
     } finally {
       await fs.promises.rm(workDir, { recursive: true, force: true });
     }
-  });
+  })();

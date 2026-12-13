@@ -10,6 +10,9 @@ export interface Segment {
   text: string;
 }
 
+// Groq segments more likely than this to be non-speech are dropped
+const NO_SPEECH_LIMIT = 0.6;
+
 const GROQ_MODEL = process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo";
 
 const transcribeWithGroq = async (audioFile: string, apiKey: string): Promise<Segment[]> => {
@@ -29,11 +32,14 @@ const transcribeWithGroq = async (audioFile: string, apiKey: string): Promise<Se
   if (!response.ok) {
     throw new Error(`Groq transcription failed (${response.status}): ${data?.error?.message ?? "unknown error"}`);
   }
-  return (data.segments ?? []).map((s: any) => ({
-    start: Number(s.start),
-    end: Number(s.end),
-    text: String(s.text ?? "").trim(),
-  }));
+  return (data.segments ?? [])
+    // Whisper scores each segment for "probably not speech" (music, noise); drop the likely ones
+    .filter((s: any) => !(Number(s.no_speech_prob) > NO_SPEECH_LIMIT))
+    .map((s: any) => ({
+      start: Number(s.start),
+      end: Number(s.end),
+      text: String(s.text ?? "").trim(),
+    }));
 };
 
 const transcribeWithGemini = async (audioFile: string): Promise<Segment[]> => {
@@ -44,7 +50,8 @@ const transcribeWithGemini = async (audioFile: string): Promise<Segment[]> => {
         "Transcribe the speech in this audio, in its original language. Split it into sentences. " +
         "For each sentence give its start and end time in seconds (with decimals) from the beginning of the audio. " +
         'Reply with JSON only: [{"start": number, "end": number, "text": string}]. ' +
-        "If there is no speech, reply with [].",
+        "Only transcribe words that are spoken. Do not guess or invent words. " +
+        "If the audio is only music, singing, background noise or silence, reply with [].",
     },
   ]);
   if (!Array.isArray(segments)) throw new Error("Gemini transcription was not a list");
