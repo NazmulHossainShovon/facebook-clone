@@ -13,6 +13,7 @@ Each part below maps to an AWS service:
 | `deploy/cloud-init/api-server.yaml.tftpl` | EC2 `user_data`: the setup recipe a new server runs on first boot |
 | Terraform in `deploy/terraform/vm` | Terraform `aws_instance`: creates and deletes the server from code |
 | Compose port bindings + `ufw` on the VM | Security groups |
+| nginx container `la-lb` on `127.0.0.1:8080` | An Application Load Balancer (ALB) in front of the EC2 instances |
 | GitHub Actions + a self-hosted runner in the VM | A CI/CD pipeline (like CodePipeline + the CodeDeploy agent) |
 
 ```
@@ -22,8 +23,8 @@ git push origin dev ──► GitHub: build + test on GitHub's machine
                         a runner inside EACH VM picks up its own deploy job
                         (they connect out to GitHub; nothing is opened inbound)
 
-Your laptop / browser
-        │  only 22 (SSH) and 80 (HTTP) are open: ufw
+Your laptop / browser ──► load balancer http://127.0.0.1:8080 (la-lb, takes turns, skips a broken VM)
+        │  only 22 (SSH) and 80 (HTTP) are open on the VMs: ufw
         ▼
 ┌─ VM "api-server" 10.97.0.67 ──┐   ┌─ VM "api-server-2" 10.97.0.108 ──────────┐
 │  nginx :80 → Node :4000 (pm2) │   │  same: both built by Terraform + recipe   │
@@ -46,7 +47,8 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 3 | Terraform for the AWS resources | ✅ done |
 | 4 | Fake EC2: VM with SSH keys, pm2, systemd, nginx, firewall | ✅ done |
 | 5 | Automated deploys: push to `dev` → GitHub builds and tests → runner in each VM deploys | ✅ done |
-| 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done (load balancing across the two VMs: not started) |
+| 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done |
+| 7 | Load balancer: one address in front of both VMs | ✅ done |
 
 ### Step 1: production Docker image
 
@@ -225,6 +227,26 @@ Lessons learned:
 - **Going from one VM to a list without rebuilding.** The code used `for_each` over a list. Terraform would then have seen the old single VM as "deleted" and the list entry as "new". Two `moved` blocks tell it they're the same VM under a new address, so `plan` showed "has moved" instead of a rebuild.
 - **Replacing the hand-made server.** Terraform can't build a VM with a name that's already taken, so the old `api-server` was deleted first. Nothing was lost: its settings were already in `deploy/vm.env`, and a deploy put the app back. Its IP changed from `10.97.0.206` to `10.97.0.67`.
 
+### Step 7: load balancer (one address for both VMs)
+
+Before this, a request only reached the VM whose IP you used. If that VM went down, its users got errors even though the other VM was fine.
+
+**Files:** `deploy/lb/nginx-lb.conf`, the `lb` service in `docker-compose.local-aws.yaml`, and `local_file.lb_upstreams` in `deploy/terraform/vm/main.tf`
+
+- **One address:** `http://127.0.0.1:8080` (laptop only, like the other services). It runs nginx 1.30 (stable) in the `la-lb` container, using about 9 MB.
+- **Normal requests take turns** (round robin) between the VMs.
+- **A broken VM is skipped.** A failed request (connection error, timeout, 502/503/504) is retried on the other VM, and a VM that fails twice is left out for 10 seconds (a passive health check).
+- **Every reply says which VM answered:** `curl -sI http://127.0.0.1:8080/ | grep X-Served-By`
+- **Terraform writes the server list** (`deploy/terraform/vm/rendered/lb/upstreams.conf`) from the VMs it built, because their IPs change on every rebuild. After rebuilding a VM: `terraform apply`, then `docker exec la-lb nginx -s reload`.
+- **Socket.io is sticky:** `/socket.io/` goes by client IP (`ip_hash`), because one connection is several requests that must reach the same server.
+
+Tested: 6 requests alternated vm-1, vm-2, vm-1… With vm-2's app stopped (502 directly), every request through the load balancer still got 200. Those that hit vm-2 were retried on vm-1 (`X-Served-By: 10.97.0.108:80, 10.97.0.67:80`). Once vm-2 was back, the turns resumed within seconds.
+
+Lessons learned:
+- **Every request went to vm-1 at first.** nginx runs one worker process per CPU (8 here), and **each worker kept its own turn counter**. Each new connection landed on a fresh worker whose first turn was vm-1. Fix: `zone` (shared memory) in each upstream, so all workers share the counter and the list of failed servers.
+- **The fix didn't show up.** Docker had mounted the single file, and Terraform writes a **new file** on every change, so the container kept seeing the old one. Fix: mount the **folder** (`rendered/lb/`) instead of the file.
+- **Socket.io across two servers:** sticky routing keeps each connection on one VM, but an event sent on vm-1 doesn't reach users connected to vm-2. That needs the Socket.io Redis adapter (see follow-ups).
+
 ---
 
 ## Starting and stopping
@@ -234,16 +256,17 @@ Lessons learned:
 export DOCKER_API_VERSION=1.44   # this machine's Docker Compose (v2.3.3) is older than Docker 29 accepts
 multipass start api-server api-server-2   # check the IPs with: multipass list
 docker compose -f docker-compose.local-aws.yaml up -d --no-deps localstack mongo redis
-cd deploy/terraform/local && terraform apply   # recreate the bucket (LocalStack forgets on restart)
-terraform -chdir=deploy/terraform/vm output vms   # current IPs (they can change)
-curl -I http://10.97.0.67/                     # the app starts itself on each VM
+terraform -chdir=deploy/terraform/local apply   # recreate the bucket (LocalStack forgets on restart)
+terraform -chdir=deploy/terraform/vm output vms # current IPs (they can change)
+docker compose -f docker-compose.local-aws.yaml up -d --no-deps lb   # the load balancer
+curl -I http://127.0.0.1:8080/                  # the app (each VM starts it by itself)
 # the deploy runner also starts itself; GitHub shows it as "Idle" under Settings → Actions → Runners
 ```
 
 **Stop everything** (frees about 2–3 GB of RAM):
 ```bash
 multipass stop api-server api-server-2   # or delete them for good: terraform destroy in deploy/terraform/vm
-docker stop la-localstack la-mongo la-redis la-api
+docker stop la-lb la-localstack la-mongo la-redis la-api
 sudo snap stop multipass   # optional: Multipass's own service uses ~335 MB
 ```
 
@@ -257,6 +280,7 @@ gh run list --workflow deploy-local.yml        # recent deploys
 gh run watch                                   # follow a deploy live
 cd ~/actions-runner && sudo ./svc.sh status    # on the VM: runner service status
 terraform -chdir=deploy/terraform/vm output vms # each VM's IP, ssh and bootstrap commands
+curl -sI http://127.0.0.1:8080/ | grep X-Served-By   # which VM answered through the load balancer
 docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 ```
 
@@ -269,6 +293,7 @@ docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 | Mongo + Redis | ~0.12 GB |
 | Docker image build | peaks ~2.5 GB (capped at 3 GB) |
 | Terraform | ~0.2 GB while running |
+| Load balancer (`la-lb`) | ~9 MB (cap 64 MB) |
 | Deploy runner (inside the VM) | ~50 MB idle; build and tests run on GitHub, not here |
 
 Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
@@ -283,5 +308,5 @@ Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
 - Rotate the LocalStack token, which was shared in a chat.
 - `backend/public/` isn't in git (locally it's an empty `static/` folder), so CI doesn't ship it and `rsync --delete` removed it from the VM. Nothing uses it today. The Dockerfile's `COPY public ./public` will fail when building from a fresh clone: add a tracked `.gitkeep` or drop that line.
 - GitHub warns that `actions/checkout@v4` and `actions/setup-node@v4` run on deprecated Node 20. Move to newer major versions.
-- Load balancing: put nginx in front of both VMs.
+- Socket.io across VMs: add `@socket.io/redis-adapter` so events reach users on every VM, not just the one that sent them.
 - `terraform destroy` leaves the old runner listed as offline on GitHub (re-registering with `--replace` reuses the name). Remove it in the destroy step.
