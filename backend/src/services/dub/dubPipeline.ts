@@ -11,6 +11,11 @@ import { translateAll } from "./translate";
 import { synthesize } from "./tts";
 import { getDubVoice, VoiceGender } from "./voices";
 
+// Storage folder for videos uploaded to be dubbed: dub-uploads/<user id>/<random>
+export const DUB_UPLOAD_PREFIX = "dub-uploads";
+// Longest video we dub, in seconds
+export const MAX_DUB_SECONDS = 300;
+
 // A voice line may be sped up at most this much to fit before the next line starts
 const MAX_TEMPO = 1.5;
 
@@ -29,12 +34,15 @@ const oneAtATime = <T>(task: () => Promise<T>): Promise<T> => {
 };
 
 /**
- * Dubs the video stored under `sourceKey` and returns the URL of the dubbed video
+ * Dubs the video stored under `sourceKey` and returns the URL of the dubbed video.
+ * `onDuration` runs once the real duration is measured, before the slow steps:
+ * the caller charges for the video there, and can stop the dub by throwing.
  */
 export const dubVideo = (
   sourceKey: string,
   targetLanguage: string,
-  voiceGender: VoiceGender
+  voiceGender: VoiceGender,
+  onDuration: (seconds: number) => Promise<void>
 ): Promise<string> =>
   oneAtATime(async () => {
     const voice = getDubVoice(targetLanguage, voiceGender);
@@ -47,6 +55,10 @@ export const dubVideo = (
       const videoFile = path.join(workDir, "source");
       await downloadFromS3(sourceKey, videoFile);
       const duration = await getDuration(videoFile);
+      if (duration > MAX_DUB_SECONDS + 1) {
+        throw new DubError(`Videos can be at most ${MAX_DUB_SECONDS / 60} minutes long`, 400);
+      }
+      await onDuration(duration);
       const speechFile = path.join(workDir, "speech.mp3");
       await extractSpeechAudio(videoFile, speechFile);
       step(`downloaded ${duration.toFixed(1)}s video`);

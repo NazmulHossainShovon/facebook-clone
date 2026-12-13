@@ -4,6 +4,7 @@ import { promisify } from "util";
 import { isAuth } from "../utils";
 import { UserModel } from "../models/userModel";
 import { getPresignedUploadUrl, objectUrl } from "../services/s3Service";
+import { DUB_UPLOAD_PREFIX } from "../services/dub/dubPipeline";
 
 const randomBytes = promisify(crypto.randomBytes);
 
@@ -22,7 +23,9 @@ s3Router.get("/signed-url", isAuth, async (req, res) => {
       .send({ message: "Missing userName or contentType query parameter" });
   }
 
-  // If it's a video, check that user has enough seconds left
+  let secondsLeft: number | undefined;
+  // If it's a video, check early that the user has enough seconds left.
+  // This uses the duration the browser reports; the dub re-measures it on the server.
   if (contentType.toString().startsWith("video/")) {
     if (videoDurationNum === undefined) {
       return res
@@ -53,33 +56,20 @@ s3Router.get("/signed-url", isAuth, async (req, res) => {
         }s. Go to Pricing to purchase more.`,
       });
     }
+    secondsLeft = user.secondsLeft;
   }
 
   const rawBytes = await randomBytes(16);
-  const imageName = userNameStr + "/" + rawBytes.toString("hex");
+  const isVideo = contentType.toString().startsWith("video/");
+  // Dub videos go under the uploader's id, so a user can only dub their own uploads.
+  // Seconds are charged later, when the dub succeeds, using the real duration.
+  const imageName = isVideo
+    ? `${DUB_UPLOAD_PREFIX}/${(req as any).user._id}/${rawBytes.toString("hex")}`
+    : userNameStr + "/" + rawBytes.toString("hex");
 
   const uploadUrl = await getPresignedUploadUrl(imageName, contentType as string);
   const imageUrl = objectUrl(imageName);
-  let updatedSecondsLeft = undefined;
-
-  // If it's a video, deduct the duration from user's secondsLeft
-  if (contentType.toString().startsWith("video/")) {
-    if (videoDurationNum !== undefined) {
-      // Get the current user
-      // Cast request to any to access user property from auth middleware
-      const reqWithUser = req as any;
-      const user = await UserModel.findById(reqWithUser.user._id);
-      if (!user) {
-        return res.status(404).send({ message: "User not found" });
-      }
-
-      user.secondsLeft = (user.secondsLeft || 0) - videoDurationNum;
-      await user.save();
-      updatedSecondsLeft = user.secondsLeft;
-    }
-  }
-
-  res.send({ uploadUrl, imageUrl, secondsLeft: updatedSecondsLeft });
+  res.send({ uploadUrl, imageUrl, secondsLeft });
 });
 
 export default s3Router;

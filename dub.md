@@ -35,7 +35,7 @@ Related endpoints outside the dub router:
 
 | Method | Path | Role in dub |
 |---|---|---|
-| `GET` | `/api/s3/signed-url` | Gives the browser a presigned PUT URL for the video. Checks and **deducts** `secondsLeft` (max 5 min video). [s3Router.ts](backend/src/routers/s3Router.ts) |
+| `GET` | `/api/s3/signed-url` | Gives the browser a presigned PUT URL for the video, stored under `dub-uploads/<user id>/`. Checks the browser-reported duration (max 5 min, enough `secondsLeft`) but **charges nothing**. [s3Router.ts](backend/src/routers/s3Router.ts) |
 | `POST` | `/paddle/webhook` | When `appName === "dub"`, adds 15 min (900 s) to `user.secondsLeft`. [paymentRouter.ts](backend/src/routers/paymentRouter.ts) |
 
 ### `POST /api/dub/s3`
@@ -43,21 +43,25 @@ Related endpoints outside the dub router:
 Request body:
 
 ```json
-{ "s3Url": "http://localhost:8333/fb-clone-dev/<user>/<key>", "targetLanguage": "fr", "voiceGender": "female" }
+{ "s3Url": "http://localhost:8333/fb-clone-dev/dub-uploads/<user id>/<key>", "targetLanguage": "fr", "voiceGender": "female" }
 ```
 
 `targetLanguage` defaults to `en`, `voiceGender` to `female`. Languages: en, es, fr, de, it, pt, ja, ko, zh, ar, hi, tr, ru, pl, nl.
 
 | Status | When |
 |---|---|
-| 200 | `{ success: true, mergedVideoS3Url }` |
-| 400 | `s3Url` missing or not in our bucket, unsupported language, bad `voiceGender` |
+| 200 | `{ success: true, mergedVideoS3Url, secondsLeft }` |
+| 400 | `s3Url` missing or not the caller's own upload under `dub-uploads/<user id>/`, video over 5 min, unsupported language, bad `voiceGender` |
 | 401 | no / bad token |
-| 403 | `user.secondsLeft <= 0` |
+| 403 | not enough `secondsLeft` for the video's real (server-measured) duration |
 | 404 | user not found |
 | 422 | no speech found in the video |
 | 429 | rate limit hit |
 | 500 | anything else (details in the backend log) |
+
+Errors return `{ success: false, message, secondsLeft }`.
+
+**Credit:** charged after the server measures the real duration (ffprobe, rounded to whole seconds) with one atomic `$inc`, so two dubs at once can't overspend. Any failure after that refunds it.
 
 The request is **synchronous**: it stays open for the whole pipeline. Measured locally: a 17 s video takes about 40 s, an 80 s video about 35 s; most of it is waiting on Gemini.
 
@@ -66,10 +70,11 @@ The request is **synchronous**: it stays open for the whole pipeline. Measured l
 Code: [backend/src/services/dub/](backend/src/services/dub/), orchestrated by `dubPipeline.ts`.
 
 ```
-Browser ──GET /api/s3/signed-url──► backend (deducts secondsLeft)
-Browser ──PUT video──────────────► storage  (<userName>/<random hex>)
+Browser ──GET /api/s3/signed-url──► backend (checks, charges nothing)
+Browser ──PUT video──────────────► storage  (dub-uploads/<user id>/<random hex>)
 Browser ──POST /api/dub/s3───────► backend, in a temp folder of its own:
-  1. download video from storage, ffmpeg → small mono MP3 of the speech
+  1. download video from storage, measure it (max 5 min), charge secondsLeft,
+     ffmpeg → small mono MP3 of the speech
   2. transcribe   Groq Whisper (if GROQ_API_KEY) else Gemini → timed sentences
   3. translate    Gemini, all sentences in one JSON request (batches of 80)
   4. voice        Piper, one WAV per sentence, voice from language + gender
@@ -139,7 +144,7 @@ A missing gender falls back to the other one (the UI greys it out).
 
 ## Known quirks
 
-- Credit is deducted at **upload** (`/api/s3/signed-url`), not when dubbing succeeds: a failed dub still costs seconds.
+- Silent or music-only videos can still "succeed": Gemini may invent speech for them.
 - The Gemini free tier is often overloaded (503). The client retries and falls back to the bigger model, which can add 30 s or more.
 - Without `GROQ_API_KEY`, Gemini's timestamps can be off by up to ~1 s, so voice lines may start a little early or late.
 - The production Docker image and the VMs don't have ffmpeg, Python or Piper yet, so dubbing only works in local dev for now.
