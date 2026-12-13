@@ -44,6 +44,21 @@ services:
     ports:
       - "10.97.0.1:6379:6379"
 
+  # Load balancer (like an AWS ALB) in front of the API VMs: http://127.0.0.1:8080
+  # Start it after `terraform apply` in deploy/terraform/vm, which writes the server list.
+  lb:
+    image: nginx:1.30.9-alpine # 1.30 = nginx's stable branch
+    container_name: la-lb
+    mem_limit: 64m
+    # Laptop only, like the other services. Not "8080:80" (that's 0.0.0.0: open on Wi-Fi).
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./deploy/lb/nginx-lb.conf:/etc/nginx/conf.d/default.conf:ro
+      # The folder, not the file: Terraform replaces the file on every change, and a single-file
+      # mount would keep showing the old one.
+      - ./deploy/terraform/vm/rendered/lb:/etc/nginx/lb:ro
+
   api:
     image: fb-backend:prod
     container_name: la-api
