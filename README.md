@@ -25,8 +25,8 @@ git push origin dev ──► GitHub: build + test on GitHub's machine
 Your laptop / browser
         │  only 22 (SSH) and 80 (HTTP) are open: ufw
         ▼
-┌─ VM "api-server" 10.97.0.206 ─┐   ┌─ VM "api-server-2" (built by Terraform) ─┐
-│  nginx :80 → Node :4000 (pm2) │   │  same setup, from the cloud-init recipe   │
+┌─ VM "api-server" 10.97.0.67 ──┐   ┌─ VM "api-server-2" 10.97.0.108 ──────────┐
+│  nginx :80 → Node :4000 (pm2) │   │  same: both built by Terraform + recipe   │
 └───────────────────────────────┘   └───────────────────────────────────────────┘
         │  outgoing only, to 10.97.0.1 (the laptop as seen from the VM)
         ▼
@@ -108,15 +108,15 @@ Lessons learned:
 
 ### Step 4: the fake EC2 server
 
-**What's on the VM** (set up over SSH; nothing on the VM is in this repo except the nginx config):
+**What's on the VM.** This server was first set up by hand over SSH. Since step 6 the same setup comes from the cloud-init recipe, and the hand-made VM was deleted and rebuilt by Terraform.
 
 | Piece | Details |
 |---|---|
-| VM | Multipass `api-server`, Ubuntu 24.04, 2 CPU / 2 GB RAM / 10 GB disk, IP `10.97.0.206` |
+| VM | Multipass `api-server`, Ubuntu 24.04, 2 CPU / 2 GB RAM / 10 GB disk. The IP changes when it's rebuilt: `terraform -chdir=deploy/terraform/vm output vms` |
 | SSH | Practice-only key `~/.ssh/fb-practice` (ed25519). Password login is refused. The host fingerprint was checked through `multipass exec` before trusting it. |
 | Node | v22 from NodeSource's apt repo, verified with its signing key (`signed-by=`) |
 | App | `/home/ubuntu/app`: `build/`, `package*.json`, `public/`, `openapi/`, production `node_modules` |
-| Settings | `/home/ubuntu/app/.env`, `chmod 600`, created **on the server**. It points at `10.97.0.1` for Mongo, Redis and LocalStack. |
+| Settings | `/home/ubuntu/app/.env`, `chmod 600`. It points at `10.97.0.1` for Mongo, Redis and LocalStack. The laptop copy is `deploy/vm.env` (git-ignored). |
 | Process manager | pm2 app `api` (`--max-memory-restart 600M`), started on boot by systemd unit `pm2-ubuntu` (runs as `ubuntu`, not root) |
 | Reverse proxy | nginx on port 80 → `127.0.0.1:4000`, using `deploy/nginx/facebook-clone.conf` unchanged |
 | Firewall | `ufw`: deny incoming by default; allow 22 and 80. Port 4000 is not reachable from outside. |
@@ -129,6 +129,8 @@ Lessons learned:
 
 **Deploying a new version by hand** (what step 5 automates; still handy if GitHub is down):
 ```bash
+IP=10.97.0.67   # the VM to deploy to; current IPs: terraform -chdir=deploy/terraform/vm output vms
+
 # 1. build the image (see step 1), then take build/ out of it
 R=$(mktemp -d)
 cid=$(docker create fb-backend:prod); docker cp $cid:/app/build $R/build; docker rm $cid
@@ -136,14 +138,14 @@ cp backend/package.json backend/package-lock.json $R/; cp -r backend/public back
 
 # 2. copy to the server (never overwrites the server's .env)
 rsync -az --delete --exclude node_modules --exclude .env \
-  -e "ssh -i ~/.ssh/fb-practice" $R/ ubuntu@10.97.0.206:app/
+  -e "ssh -i ~/.ssh/fb-practice" $R/ ubuntu@$IP:app/
 
 # 3. install production dependencies and restart
-ssh -i ~/.ssh/fb-practice ubuntu@10.97.0.206 \
+ssh -i ~/.ssh/fb-practice ubuntu@$IP \
   'cd ~/app && npm ci --omit=dev --legacy-peer-deps && pm2 restart api && pm2 save'
 
 # 4. check
-curl -I http://10.97.0.206/
+curl -I http://$IP/
 ```
 
 ### Step 5: automated deploys with GitHub Actions
@@ -152,7 +154,7 @@ curl -I http://10.97.0.206/
 
 The plan was to run GitHub Actions locally with `act`. Instead, the real GitHub runs the pipeline and deploys to the VM on this laptop.
 
-**The problem:** GitHub's machines are on the internet, and the VM (`10.97.0.206`) is a private address inside the laptop, behind the home router. GitHub can't SSH in.
+**The problem:** GitHub's machines are on the internet, and the VMs (`10.97.0.x`) are private addresses inside the laptop, behind the home router. GitHub can't SSH in.
 
 **The solution: a self-hosted runner.** GitHub's runner program runs **inside the VM** and keeps an **outgoing** HTTPS connection to GitHub, asking "any jobs for me?". No port is opened and `ufw` is unchanged. This is how companies deploy to private servers; AWS's CodeDeploy agent works the same way.
 
@@ -193,19 +195,21 @@ Lessons learned (the first two runs failed, which is "works on my machine" caugh
 
 ### Step 6: the server as code (rebuild it with one command)
 
-Step 4's server was set up by hand, so losing it meant redoing everything from memory. Now a new server is built from files in the repo:
+Step 4's server was set up by hand, so losing it meant redoing everything from memory. Now **both** servers are built from files in the repo, and nothing is hand-made:
 
 | File | What it does |
 |---|---|
 | `deploy/cloud-init/api-server.yaml.tftpl` | **The recipe.** Runs on the VM's first boot: Node 22 (NodeSource key fingerprint checked), pm2 started by systemd, nginx with `deploy/nginx/facebook-clone.conf`, ufw (22 and 80 only), SSH key login only, runner download with checksum. On AWS this is `user_data`. |
-| `deploy/terraform/vm/` | **The builder.** `terraform apply` creates the VM with the recipe; `terraform destroy` deletes it. Outputs the IP and an `ssh` command. |
+| `deploy/terraform/vm/` | **The builder.** One VM per line in the `vms` list (`api-server` = `vm-1`, `api-server-2` = `vm-2`); add a line to add a server. `terraform apply` builds them with the recipe; `terraform destroy` deletes them. The `vms` output gives each VM's IP, `ssh` command and bootstrap command. |
 | `deploy/scripts/bootstrap-vm.sh <vm> <label>` | **The secrets step.** Copies `deploy/vm.env` (git-ignored, `chmod 600`) to `~/app/.env` and registers the deploy runner with a piped one-time token. |
 
-Rebuild `api-server-2` from nothing (about 5 minutes):
+Rebuild one server from nothing (about 5 minutes):
 ```bash
-cd deploy/terraform/vm && terraform destroy && terraform apply
-cd ../../.. && deploy/scripts/bootstrap-vm.sh api-server-2 vm-2
-gh workflow run deploy-local.yml --ref dev     # puts the app on it
+cd deploy/terraform/vm
+terraform destroy -target='terraform_data.vm["api-server-2"]'   # just this one; leave -target off for all
+terraform apply
+cd ../../.. && deploy/scripts/bootstrap-vm.sh api-server-2 vm-2  # the exact command is in the vms output
+gh workflow run deploy-local.yml --ref dev                       # puts the app on it
 ```
 
 - **Secrets aren't in the recipe or in Terraform.** The recipe is committed and Terraform state is a plain file, so `.env` and the runner token go in through the separate script.
@@ -218,6 +222,8 @@ Lessons learned:
 - **Multipass is a snap and can't read `/tmp`,** so the rendered recipe is written to `deploy/terraform/vm/rendered/` (git-ignored).
 - **Testing the rebuild found a real bug.** pm2's boot service was enabled but not started. The first deploy job then started pm2 itself, and the GitHub runner **kills every process a job started when the job ends**. The health check passed, then the site went to 502. Fix: `systemctl enable --now pm2-ubuntu`. Lesson: check again after the deploy has finished, not only during it.
 - **Deploys must work on old and new servers** (idempotent): restart the app if it's running, start it if it isn't.
+- **Going from one VM to a list without rebuilding.** The code used `for_each` over a list. Terraform would then have seen the old single VM as "deleted" and the list entry as "new". Two `moved` blocks tell it they're the same VM under a new address, so `plan` showed "has moved" instead of a rebuild.
+- **Replacing the hand-made server.** Terraform can't build a VM with a name that's already taken, so the old `api-server` was deleted first. Nothing was lost: its settings were already in `deploy/vm.env`, and a deploy put the app back. Its IP changed from `10.97.0.206` to `10.97.0.67`.
 
 ---
 
@@ -229,27 +235,28 @@ export DOCKER_API_VERSION=1.44   # this machine's Docker Compose (v2.3.3) is old
 multipass start api-server api-server-2   # check the IPs with: multipass list
 docker compose -f docker-compose.local-aws.yaml up -d --no-deps localstack mongo redis
 cd deploy/terraform/local && terraform apply   # recreate the bucket (LocalStack forgets on restart)
-curl -I http://10.97.0.206/                    # the app starts itself on the VM
+terraform -chdir=deploy/terraform/vm output vms   # current IPs (they can change)
+curl -I http://10.97.0.67/                     # the app starts itself on each VM
 # the deploy runner also starts itself; GitHub shows it as "Idle" under Settings → Actions → Runners
 ```
 
 **Stop everything** (frees about 2–3 GB of RAM):
 ```bash
-multipass stop api-server api-server-2   # or delete api-server-2 for good: terraform destroy in deploy/terraform/vm
+multipass stop api-server api-server-2   # or delete them for good: terraform destroy in deploy/terraform/vm
 docker stop la-localstack la-mongo la-redis la-api
 sudo snap stop multipass   # optional: Multipass's own service uses ~335 MB
 ```
 
 **Useful commands:**
 ```bash
-ssh -i ~/.ssh/fb-practice ubuntu@10.97.0.206   # log in to the "EC2"
+ssh -i ~/.ssh/fb-practice ubuntu@10.97.0.67    # log in to the "EC2" (vm-1)
 pm2 status ; pm2 logs api                      # on the VM: app status and logs
 sudo ufw status verbose                        # on the VM: firewall rules
 sudo tail -f /var/log/nginx/facebook-clone.access.log
 gh run list --workflow deploy-local.yml        # recent deploys
 gh run watch                                   # follow a deploy live
 cd ~/actions-runner && sudo ./svc.sh status    # on the VM: runner service status
-terraform -chdir=deploy/terraform/vm output     # api-server-2's IP and ssh command
+terraform -chdir=deploy/terraform/vm output vms # each VM's IP, ssh and bootstrap commands
 docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 ```
 
@@ -278,4 +285,3 @@ Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
 - GitHub warns that `actions/checkout@v4` and `actions/setup-node@v4` run on deprecated Node 20. Move to newer major versions.
 - Load balancing: put nginx in front of both VMs.
 - `terraform destroy` leaves the old runner listed as offline on GitHub (re-registering with `--replace` reuses the name). Remove it in the destroy step.
-- `api-server` (vm-1) is still the hand-built server. Rebuild it from the recipe too, then nothing is hand-made.
