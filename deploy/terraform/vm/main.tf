@@ -6,7 +6,7 @@
 #   terraform destroy -target='terraform_data.vm["api-server-2"]'  # delete just one
 #
 # Secrets (the app's .env, the runner token) are NOT handled here: run the bootstrap
-# command from the `vms` output after a VM is created. See README.md.
+# command from the `vms` output after a VM is created. See devops.md.
 
 variable "vms" {
   description = "VM name => its GitHub runner label. Add a line to add a server."
@@ -97,13 +97,28 @@ resource "terraform_data" "vm" {
         --memory '${var.memory}' --disk '${var.disk}' \
         --cloud-init '${local_file.cloud_init[each.key].filename}' --timeout 900
       multipass info '${each.key}' --format json > '${self.input.info_file}'
+
+      # Trust the new VM's SSH host key, read through Multipass (a trusted channel, not the
+      # network). A rebuilt VM has a new key, so first forget whatever this IP had before.
+      IP=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["info"][sys.argv[2]]["ipv4"][0])' '${self.input.info_file}' '${each.key}')
+      ssh-keygen -R "$IP" > /dev/null 2>&1 || true
+      KEY=$(multipass exec '${each.key}' -- cat /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $1" "$2}')
+      echo "$IP $KEY" >> ~/.ssh/known_hosts
     EOT
     interpreter = ["/bin/bash", "-c"]
   }
 
   provisioner "local-exec" {
     when        = destroy
-    command     = "multipass delete --purge '${self.input.name}' && rm -f '${self.input.info_file}'"
+    command     = <<-EOT
+      set -eu
+      if [ -f '${self.input.info_file}' ]; then
+        IP=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["info"][sys.argv[2]]["ipv4"][0])' '${self.input.info_file}' '${self.input.name}')
+        ssh-keygen -R "$IP" > /dev/null 2>&1 || true   # forget the old server's SSH key
+      fi
+      multipass delete --purge '${self.input.name}'
+      rm -f '${self.input.info_file}'
+    EOT
     interpreter = ["/bin/bash", "-c"]
   }
 }
@@ -155,19 +170,46 @@ resource "local_file" "lb_upstreams" {
 }
 
 locals {
+  # name => current IP, as Multipass reported it when the VM was created
+  vm_ips = {
+    for name in keys(var.vms) :
+    name => jsondecode(data.local_file.vm_info[name].content).info[name].ipv4[0]
+  }
+
   lb_server_lines = join("\n", [
     for name in sort(keys(var.vms)) :
-    "  server ${jsondecode(data.local_file.vm_info[name].content).info[name].ipv4[0]}:80 max_fails=2 fail_timeout=10s; # ${name}"
+    "  server ${local.vm_ips[name]}:80 max_fails=2 fail_timeout=10s; # ${name}"
   ])
+}
+
+# Ansible's server list ("inventory"), used by deploy/ansible. Like the load balancer's list, it's
+# generated here because the IPs change whenever a VM is rebuilt.
+resource "local_file" "ansible_inventory" {
+  filename        = "${local.rendered_dir}/ansible/hosts.yml"
+  file_permission = "0644"
+  content = yamlencode({
+    api_servers = {
+      vars = {
+        ansible_user                 = "ubuntu"
+        ansible_ssh_private_key_file = "~/.ssh/fb-practice"
+      }
+      hosts = {
+        for name, label in var.vms : name => {
+          ansible_host = local.vm_ips[name]
+          runner_label = label
+        }
+      }
+    }
+  })
 }
 
 output "vms" {
   description = "Per VM: IP (as recorded when it was created; changes when it's rebuilt), SSH and bootstrap commands."
   value = {
     for name, label in var.vms : name => {
-      ipv4      = jsondecode(data.local_file.vm_info[name].content).info[name].ipv4[0]
-      ssh       = "ssh -i ~/.ssh/fb-practice ubuntu@${jsondecode(data.local_file.vm_info[name].content).info[name].ipv4[0]}"
-      bootstrap = "deploy/scripts/bootstrap-vm.sh ${name} ${label}"
+      ipv4      = local.vm_ips[name]
+      ssh       = "ssh -i ~/.ssh/fb-practice ubuntu@${local.vm_ips[name]}"
+      bootstrap = "cd deploy/ansible && ansible-playbook bootstrap.yml --limit ${name}"
     }
   }
 }
