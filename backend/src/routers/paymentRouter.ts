@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
 import { UserModel } from "../models/userModel";
+import { PaddlePaymentModel } from "../models/paddlePaymentModel";
 import { Paddle } from "@paddle/paddle-node-sdk";
 
 interface PaddleRequest extends Request {
@@ -71,13 +72,15 @@ export const handlePaddleWebhook = async (
       `Received Paddle event: ${eventData.eventType} at ${eventData.occurredAt}`
     );
 
-    // Process the event asynchronously (without blocking the response)
-    // We'll process the event in the background after responding with 200
-    processPaddleEvent(eventData).catch((err) => {
-      console.error("Error processing Paddle event:", err);
-    });
+    // Process before answering: if it fails, a 500 makes Paddle send the event again.
+    // That's safe because crediting is idempotent (see handlePaymentSuccess).
+    try {
+      await processPaddleEvent(eventData);
+    } catch (err) {
+      console.error(`Error processing Paddle ${eventData.eventType} event:`, err);
+      return res.status(500).send("Processing failed, please retry");
+    }
 
-    // Respond quickly with 200 OK to acknowledge receipt
     res.status(200).send("OK");
   } catch (err) {
     console.error("Webhook verification failed", err);
@@ -89,44 +92,39 @@ export const handlePaddleWebhook = async (
 // This route is maintained in case it's needed, but the actual webhook endpoint is handled separately
 router.post("/paddle/webhook", handlePaddleWebhook);
 
-// Function to process Paddle events asynchronously
+// Processes one verified Paddle event; throws if it should be retried
 async function processPaddleEvent(eventData: any) {
-  try {
-    const eventType = eventData.eventType;
+  const eventType = eventData.eventType;
 
-    switch (eventType) {
-      case "subscription.activated":
-      case "subscription.updated":
-        // Handle subscription activation or update
-        await handleSubscriptionUpdate(eventData);
-        break;
+  switch (eventType) {
+    case "subscription.activated":
+    case "subscription.updated":
+      // Handle subscription activation or update
+      await handleSubscriptionUpdate(eventData);
+      break;
 
-      case "subscription.cancelled":
-        // Handle subscription cancellation
-        await handleSubscriptionCancellation(eventData);
-        break;
+    case "subscription.cancelled":
+      // Handle subscription cancellation
+      await handleSubscriptionCancellation(eventData);
+      break;
 
-      case "payment.succeeded":
-        // Handle successful payment
-        await handlePaymentSuccess(eventData);
-        break;
+    case "payment.succeeded":
+      // Handle successful payment
+      await handlePaymentSuccess(eventData);
+      break;
 
-      case "payment.failed":
-        // Handle failed payment
-        await handlePaymentFailure(eventData);
-        break;
-      case "transaction.completed":
-        // Handle transaction completion
-        await handlePaymentSuccess(eventData);
-        break;
+    case "payment.failed":
+      // Handle failed payment
+      await handlePaymentFailure(eventData);
+      break;
+    case "transaction.completed":
+      // Handle transaction completion
+      await handlePaymentSuccess(eventData);
+      break;
 
-      default:
-        console.log(`Unhandled event type: ${eventType}`);
-        break;
-    }
-  } catch (error) {
-    console.error(`Error processing ${eventData.eventType} event:`, error);
-    // Consider implementing retry logic or dead letter queue here
+    default:
+      console.log(`Unhandled event type: ${eventType}`);
+      break;
   }
 }
 
@@ -177,42 +175,63 @@ async function handleSubscriptionCancellation(eventData: any) {
   }
 }
 
-// Handler for successful payments
+// Handler for successful payments.
+// Idempotent: each Paddle transaction is credited once, even if Paddle resends the event
+// or sends both payment.succeeded and transaction.completed for the same purchase.
 async function handlePaymentSuccess(eventData: any) {
-  const customData = eventData.data.customData;
+  const customData = eventData.data?.customData;
   const appName = customData?.appName;
   const userId = customData?.userId;
+  const transactionId = eventData.data?.transactionId ?? eventData.data?.id;
 
-  // Find user by _id and add appropriate benefits based on app name
-  const user = await UserModel.findById(userId);
+  if (!transactionId) {
+    console.warn(`Paddle ${eventData.eventType} event has no transaction id; not credited`);
+    return;
+  }
+  const user = await UserModel.findById(userId).catch(() => null);
+  if (!user) {
+    console.warn(`User not found for ID: ${userId}`);
+    return;
+  }
 
-  if (user) {
+  // File the "receipt" first: a duplicate key error means this transaction was already credited
+  try {
+    await PaddlePaymentModel.create({ transactionId, user: userId, appName });
+  } catch (error: any) {
+    if (error?.code === 11000) {
+      console.log(`Paddle transaction ${transactionId} was already credited; skipping`);
+      return;
+    }
+    throw error;
+  }
+
+  try {
+    // Single atomic updates: a dub charging or refunding at the same moment can't be overwritten
     if (appName === "chart") {
       // For chart app, set remainingChartsLimit to infinity
-      user.remainingChartsLimit = -1;
-      await user.save();
-      console.log(
-        `Set remaining charts limit to infinity for user ${user._id} (appName: ${appName})`
-      );
+      await UserModel.updateOne({ _id: userId }, { $set: { remainingChartsLimit: -1 } });
+      console.log(`Set remaining charts limit to infinity for user ${userId} (appName: ${appName})`);
     } else if (appName === "dps-comparator") {
       // For dps-comparator app, set remainingDpsCalcLimit to infinity
-      user.remainingDpsCalcLimit = -1;
-      await user.save();
-      console.log(
-        `Set remaining DPS calculation limit to infinity for user ${user._id} (appName: ${appName})`
-      );
+      await UserModel.updateOne({ _id: userId }, { $set: { remainingDpsCalcLimit: -1 } });
+      console.log(`Set remaining DPS calculation limit to infinity for user ${userId} (appName: ${appName})`);
     } else if (appName === "dub") {
       // For dub app, add 15 minutes to their secondsLeft field
-      user.secondsLeft = (user.secondsLeft || 0) + 15 * 60;
-      await user.save();
+      const updated = await UserModel.findOneAndUpdate(
+        { _id: userId },
+        { $inc: { secondsLeft: 15 * 60 } },
+        { new: true }
+      );
       console.log(
-        `Added 15 minutes to user ${user._id}, new total: ${user.secondsLeft} seconds (appName: ${appName})`
+        `Added 15 minutes to user ${userId}, new total: ${updated?.secondsLeft} seconds (transaction ${transactionId})`
       );
     } else {
       console.warn(`Unknown app name: ${appName} for user ${userId}`);
     }
-  } else {
-    console.warn(`User not found for ID: ${userId}`);
+  } catch (error) {
+    // Not credited after all: remove the receipt so Paddle's retry can credit it
+    await PaddlePaymentModel.deleteOne({ transactionId }).catch(() => undefined);
+    throw error;
   }
 }
 
