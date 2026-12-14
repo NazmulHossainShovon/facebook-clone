@@ -1,3 +1,5 @@
+import { requestSignal, throwIfDubAborted } from "./dubAbort";
+
 // Small client for the Gemini API (Google AI Studio free tier, no card needed).
 // Used for translation, and for transcription when no Groq key is set.
 
@@ -34,7 +36,7 @@ const callModel = async (model: string, apiKey: string, parts: GeminiPart[]) => 
           thinkingConfig: { thinkingLevel: "low" },
         },
       }),
-      signal: AbortSignal.timeout(180_000),
+      signal: requestSignal(180_000),
     }
   );
   const data: any = await response.json().catch(() => ({}));
@@ -64,6 +66,7 @@ export const geminiJson = async <T>(parts: GeminiPart[]): Promise<T> => {
       if (!RETRYABLE.has(status)) throw new Error(`Gemini request failed: ${lastError}`);
       console.warn(`Gemini busy, retrying: ${lastError}`);
       await sleep(1000 * 2 ** (attempt - 1));
+      throwIfDubAborted();
     }
   }
   throw new Error(`Gemini request failed: ${lastError}`);

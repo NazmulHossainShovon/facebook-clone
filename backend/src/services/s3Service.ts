@@ -213,14 +213,18 @@ export const getPresignedUploadUrl = async (
  * @param localPath The local file path to save the downloaded file
  * @returns Promise that resolves when the download is complete
  */
-export const downloadFromS3 = async (key: string, localPath: string): Promise<void> => {
+export const downloadFromS3 = async (
+  key: string,
+  localPath: string,
+  abortSignal?: AbortSignal
+): Promise<void> => {
   const params = {
     Bucket: bucketName,
     Key: key,
   };
 
   const command = new GetObjectCommand(params);
-  const response = await s3.send(command);
+  const response = await s3.send(command, { abortSignal });
   
   // Create a write stream to save the file locally
   const writeStream = fs.createWriteStream(localPath);

@@ -18,6 +18,7 @@ import { transcribe } from "./transcribe";
 import { translateAll } from "./translate";
 import { synthesize } from "./tts";
 import { getDubVoice, VoiceGender } from "./voices";
+import { currentAbortSignal, throwIfDubAborted } from "./dubAbort";
 
 // Storage folder for videos uploaded to be dubbed: dub-uploads/<user id>/<random>
 export const DUB_UPLOAD_PREFIX = "dub-uploads";
@@ -54,12 +55,16 @@ export const dubVideo = (
     const voice = getDubVoice(targetLanguage, voiceGender);
     const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "dub-"));
     const started = Date.now();
-    const step = (name: string) => console.log(`[dub] ${name} (+${((Date.now() - started) / 1000).toFixed(1)}s)`);
+    const step = (name: string) => {
+      // Stop between steps if the dub ran past its time limit
+      throwIfDubAborted();
+      console.log(`[dub] ${name} (+${((Date.now() - started) / 1000).toFixed(1)}s)`);
+    };
 
     try {
       // 1. Get the video and its speech audio
       const videoFile = path.join(workDir, "source");
-      await downloadFromS3(sourceKey, videoFile);
+      await downloadFromS3(sourceKey, videoFile, currentAbortSignal());
       const duration = await getDuration(videoFile);
       if (duration > MAX_DUB_SECONDS + 1) {
         throw new DubError(`Videos can be at most ${MAX_DUB_SECONDS / 60} minutes long`, 400);
@@ -95,6 +100,7 @@ export const dubVideo = (
         const slot = Math.max(0.1, slotEnd - start);
         const length = await getDuration(lines[i].out);
         const tempo = Math.min(MAX_TEMPO, Math.max(1, length / slot));
+        throwIfDubAborted();
         const pcm = await decodeToPcm(lines[i].out, tempo);
         const offset = Math.floor(start * PCM_SAMPLE_RATE);
         for (let j = 0; j < pcm.length && offset + j < track.length; j++) {

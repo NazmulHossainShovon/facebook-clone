@@ -38,7 +38,7 @@ Related endpoints outside the dub router:
 | Method | Path | Role in dub |
 |---|---|---|
 | `GET` | `/api/s3/signed-url` | Gives the browser a presigned PUT URL for the video, stored under `dub-uploads/<user id>/`. Videos must send `fileSize` (max 500 MB); it is signed into the URL, so storage rejects a file of any other size. `videoDuration` is optional (browsers can't read MKV/AVI lengths); when given it must be ≤ 5 min and ≤ `secondsLeft`. **Charges nothing.** [s3Router.ts](backend/src/routers/s3Router.ts) |
-| `POST` | `/paddle/webhook` | When `appName === "dub"`, adds 15 min (900 s) to `user.secondsLeft`. [paymentRouter.ts](backend/src/routers/paymentRouter.ts) |
+| `POST` | `/paddle/webhook` | On `transaction.completed` / `payment.succeeded` with `appName === "dub"`, adds 15 min (900 s) to `user.secondsLeft` with one atomic `$inc`. Each Paddle transaction is credited once (`PaddlePayment` receipts with a unique `transactionId`), so resent or duplicate events add nothing. The event is processed before answering; a failure answers 500 so Paddle retries. [paymentRouter.ts](backend/src/routers/paymentRouter.ts) |
 
 ### `POST /api/dub/s3`
 
@@ -64,6 +64,8 @@ The request returns at once; the dub runs in the background. A `job` is `{ id, s
 **Credit:** charged when the job runs, after the server measures the real duration (ffprobe, rounded to whole seconds), with one atomic `$inc`, so two dubs at once can't overspend. A failed job is refunded.
 
 **Jobs** (`DubJob` in [dubJobModel.ts](backend/src/models/dubJobModel.ts)) live in MongoDB. [dubWorker.ts](backend/src/services/dub/dubWorker.ts) runs them one at a time per backend process, claiming each with one atomic update so two backends never take the same job. While a job runs it writes a heartbeat every 20 s; every 15 s each backend looks for running jobs with no heartbeat for 90 s (their backend died or restarted), refunds them and queues them again (at most 2 tries, then `failed`).
+
+**Time limit:** a dub running longer than 15 min (`DUB_TIMEOUT_MINUTES`) is stopped, failed and refunded, so a hung ffmpeg/Piper or endless Gemini retries can't block the queue. [dubAbort.ts](backend/src/services/dub/dubAbort.ts) gives every step of a dub its stop signal (AsyncLocalStorage): ffmpeg and Piper are killed, Gemini/Groq/storage requests cancelled.
 
 Measured locally: a 9 s video dubs in about 5 s, a 2-minute one in about 20 s, plus any Gemini retries.
 
@@ -100,6 +102,7 @@ Dubs run **one at a time** per backend process, so RAM stays bounded: Piper need
 | `dubPipeline.ts` | The steps above, in a temp folder |
 | `dubWorker.ts` | Runs saved jobs one at a time, charges/refunds, heartbeats, recovers interrupted jobs |
 | `dubCleanup.ts` | Hourly deletion of old uploads and dubbed videos |
+| `dubAbort.ts` | The current dub's stop signal, used by the time limit |
 | `media.ts` | ffmpeg / ffprobe helpers (replaces the two AWS Lambdas) |
 | `transcribe.ts` | Groq Whisper, or Gemini fallback (replaces AssemblyAI) |
 | `translate.ts` | Gemini translation (replaces AWS Translate) |

@@ -7,12 +7,18 @@ import { deleteFromS3 } from "../s3Service";
 import { sendMergedVideoEmail } from "../../utils/email";
 import { dubVideo, DubError } from "./dubPipeline";
 import { VoiceGender } from "./voices";
+import { runWithAbortSignal } from "./dubAbort";
 
 // A job is tried at most this many times (a restart mid-dub counts as a try)
 const MAX_ATTEMPTS = 2;
 const HEARTBEAT_MS = 20_000;
 // No heartbeat for this long means the worker running the job is gone
 const STALE_MS = 90_000;
+// Longest a single dub may run before it's stopped and refunded, so one stuck dub
+// (a hung ffmpeg or Piper, endless retries) can't block the queue forever
+const DUB_TIMEOUT_MS = Number(process.env.DUB_TIMEOUT_MINUTES || 15) * 60_000;
+const timeLimitText =
+  DUB_TIMEOUT_MS >= 60_000 ? `${Math.round(DUB_TIMEOUT_MS / 60_000)} minutes` : `${Math.round(DUB_TIMEOUT_MS / 1000)} seconds`;
 // How often to look for new jobs (in case one was missed) and for stale ones
 const TICK_MS = 15_000;
 
@@ -49,8 +55,30 @@ const runJob = async (job: DubJob) => {
     await DubJobModel.updateOne({ _id: jobId }, { $set: { chargedSeconds: seconds } });
   };
 
+  // Raised when the time limit is reached: kills ffmpeg/Piper and cancels requests of this dub
+  const stop = new AbortController();
+  const timeLimit = setTimeout(
+    () =>
+      stop.abort(
+        new DubError(
+          `Dubbing took longer than ${timeLimitText} and was stopped. You were not charged; please try again.`,
+          504
+        )
+      ),
+    DUB_TIMEOUT_MS
+  );
+  // Stop waiting at the time limit even if some step ignores the signal
+  const timedOut = new Promise<never>((_, reject) =>
+    stop.signal.addEventListener("abort", () => reject(stop.signal.reason), { once: true })
+  );
+
   try {
-    const resultUrl = await dubVideo(job.sourceKey, job.targetLanguage, job.voiceGender as VoiceGender, charge);
+    const resultUrl = await Promise.race([
+      runWithAbortSignal(stop.signal, () =>
+        dubVideo(job.sourceKey, job.targetLanguage, job.voiceGender as VoiceGender, charge)
+      ),
+      timedOut,
+    ]);
     await DubJobModel.updateOne(
       { _id: jobId },
       { $set: { status: "done", resultUrl, finishedAt: new Date() } }
@@ -65,7 +93,9 @@ const runJob = async (job: DubJob) => {
         console.error("[dub] could not send the dubbed video email:", error)
       );
     }
-  } catch (error: any) {
+  } catch (caught: any) {
+    // After a timeout, steps fail with "aborted" errors: report the time limit instead
+    const error = stop.signal.aborted ? stop.signal.reason : caught;
     console.error(`[dub] job ${jobId} failed:`, error);
     const message =
       error instanceof DubError ? error.message : "Something went wrong while dubbing. You were not charged.";
@@ -77,6 +107,7 @@ const runJob = async (job: DubJob) => {
     await refund(job.user, before?.chargedSeconds ?? 0);
   } finally {
     clearInterval(heartbeat);
+    clearTimeout(timeLimit);
   }
 };
 

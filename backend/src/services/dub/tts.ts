@@ -2,6 +2,7 @@
 // Runs backend/scripts/dub_tts.py in the Python venv made by `npm run setup:dub`.
 // Voices download from Hugging Face on first use into backend/.piper/voices.
 import { spawn } from "child_process";
+import { currentAbortSignal } from "./dubAbort";
 import path from "path";
 
 // src/services/dub (dev) and build/services/dub (prod) are both three levels below backend/
@@ -19,7 +20,11 @@ export const synthesize = (
 ): Promise<void> =>
   new Promise((resolve, reject) => {
     // -I: ignore the current folder and user site-packages
-    const child = spawn(PIPER_PYTHON, ["-I", TTS_SCRIPT], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(PIPER_PYTHON, ["-I", TTS_SCRIPT], {
+      stdio: ["pipe", "pipe", "pipe"],
+      // Killed if the dub is stopped (time limit)
+      signal: currentAbortSignal(),
+    });
     let err = "";
     child.stderr.on("data", (chunk: Buffer) => {
       err = (err + chunk.toString()).slice(-2000);

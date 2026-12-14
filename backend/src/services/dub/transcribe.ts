@@ -3,6 +3,7 @@
 // - Otherwise Gemini: works with the key we already have, but timings can be off by ~1 s.
 import fs from "fs";
 import { geminiJson } from "./gemini";
+import { requestSignal } from "./dubAbort";
 
 export interface Segment {
   start: number; // seconds
@@ -26,7 +27,7 @@ const transcribeWithGroq = async (audioFile: string, apiKey: string): Promise<Se
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}` },
     body: form,
-    signal: AbortSignal.timeout(180_000),
+    signal: requestSignal(180_000),
   });
   const data: any = await response.json().catch(() => ({}));
   if (!response.ok) {

@@ -1,6 +1,7 @@
 // ffmpeg helpers for the dub pipeline. These replace the two AWS Lambdas
 // (audio removal and video merge): everything runs locally with the ffmpeg binary.
 import { spawn } from "child_process";
+import { currentAbortSignal } from "./dubAbort";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 const FFPROBE = process.env.FFPROBE_PATH || "ffprobe";
@@ -10,7 +11,8 @@ export const PCM_SAMPLE_RATE = 24000;
 
 const run = (bin: string, args: string[]): Promise<Buffer> =>
   new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    // Killed if the dub is stopped (time limit)
+    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], signal: currentAbortSignal() });
     const out: Buffer[] = [];
     let err = "";
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
@@ -18,7 +20,11 @@ const run = (bin: string, args: string[]): Promise<Buffer> =>
       err = (err + chunk.toString()).slice(-2000);
     });
     child.on("error", (error) =>
-      reject(new Error(`Could not start ${bin} (is it installed?): ${error.message}`))
+      reject(
+        error.name === "AbortError"
+          ? error
+          : new Error(`Could not start ${bin} (is it installed?): ${error.message}`)
+      )
     );
     child.on("close", (code) =>
       code === 0
@@ -60,12 +66,15 @@ export const getMaxVolume = (file: string): Promise<number> =>
   new Promise((resolve, reject) => {
     const child = spawn(FFMPEG, ["-hide_banner", "-i", file, "-af", "volumedetect", "-f", "null", "-"], {
       stdio: ["ignore", "ignore", "pipe"],
+      signal: currentAbortSignal(),
     });
     let err = "";
     child.stderr.on("data", (chunk: Buffer) => {
       err = (err + chunk.toString()).slice(-4000);
     });
-    child.on("error", (error) => reject(new Error(`Could not start ${FFMPEG}: ${error.message}`)));
+    child.on("error", (error) =>
+      reject(error.name === "AbortError" ? error : new Error(`Could not start ${FFMPEG}: ${error.message}`))
+    );
     child.on("close", (code) => {
       const match = err.match(/max_volume:\s*(-?[\d.]+|-inf) dB/);
       if (code !== 0 || !match) return reject(new Error(`Could not measure volume: ${err.trim().slice(-300)}`));
