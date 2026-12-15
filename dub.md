@@ -60,11 +60,11 @@ Request body:
 | 404 | user not found |
 | 429 | rate limit hit, or the caller already has 2 dubs queued/running (`MAX_ACTIVE_DUBS`) |
 
-The request returns at once; the dub runs in the background. A `job` is `{ id, status: queued | running | done | failed | cancelled, cancelRequested?, targetLanguage, voiceGender, resultUrl?, error?, createdAt, finishedAt?, expiresAt? }`. Problems found while dubbing (balance 0 when the job starts — checked before downloading, video over 5 min, not enough seconds, no sound track, no speech, a song, Gemini's daily limit used up or Gemini/Groq busy, anything else) end the job as `failed` with a readable `error`.
+The request returns at once; the dub runs in the background. A `job` is `{ id, status: queued | running | done | failed | cancelled, cancelRequested?, targetLanguage, voiceGender, resultUrl?, error?, createdAt, finishedAt?, expiresAt?, queuePosition?, waitSeconds? }`. While `queued`, `queuePosition` is its place in line (1 = next; counts older queued jobs) and `waitSeconds` a rough wait before it starts, from the average run time of the last 20 finished dubs (120 s until there are any). Problems found while dubbing (balance 0 when the job starts — checked before downloading, video over 5 min, not enough seconds, no sound track, no speech, a song, Gemini's daily limit used up or Gemini/Groq busy, anything else) end the job as `failed` with a readable `error`.
 
 **Credit:** charged when the job runs, after the server measures the real duration (ffprobe, rounded to whole seconds), with one atomic `$inc`, so two dubs at once can't overspend. A failed job is refunded.
 
-**Jobs** (`DubJob` in [dubJobModel.ts](backend/src/models/dubJobModel.ts)) live in MongoDB. [dubWorker.ts](backend/src/services/dub/dubWorker.ts) runs them one at a time per backend process, claiming each with one atomic update so two backends never take the same job. While a job runs it writes a heartbeat every 20 s; every 15 s each backend looks for running jobs with no heartbeat for 90 s (their backend died or restarted), refunds them and queues them again (at most 2 tries, then `failed`).
+**Jobs** (`DubJob` in [dubJobModel.ts](backend/src/models/dubJobModel.ts)) live in MongoDB. [dubWorker.ts](backend/src/services/dub/dubWorker.ts) runs up to `DUB_CONCURRENCY` (default 2) at once per backend process, claiming each with one atomic update so two backends never take the same job. **Fair turns:** it takes the oldest queued job of a user with nothing running, and only falls back to the oldest job overall when everyone waiting already has one running, so one user's second dub doesn't hold up another user's first. While a job runs it writes a heartbeat every 20 s; every 15 s each backend looks for running jobs with no heartbeat for 90 s (their backend died or restarted), refunds them and queues them again (at most 2 tries, then `failed`).
 
 **Time limit:** a dub running longer than 15 min (`DUB_TIMEOUT_MINUTES`) is stopped, failed and refunded, so a hung ffmpeg/Piper or endless Gemini retries can't block the queue. [dubAbort.ts](backend/src/services/dub/dubAbort.ts) gives every step of a dub its stop signal (AsyncLocalStorage): ffmpeg and Piper are killed, Gemini/Groq/storage requests cancelled.
 
@@ -96,14 +96,14 @@ Worker (background), in a temp folder of its own:
   8. mark the job done, email the link (AhaSend)
 ```
 
-Dubs run **one at a time** per backend process, so RAM stays bounded: Piper needs about 200 MB per run.
+Dubs run **2 at a time** per backend process by default (`DUB_CONCURRENCY`), so RAM stays bounded: Piper needs about 200 MB per run. Most of a dub is waiting on Gemini, so more slots are cheap on CPU, but raise it carefully: Gemini's free tier limits requests per minute.
 
 **Storage cleanup** ([dubCleanup.ts](backend/src/services/dub/dubCleanup.ts)), at startup and hourly: deletes `dub-uploads/` files older than 24 h (unless a queued/running job needs them) and `dubbed/` videos older than 7 days. The email and the page say the link works for 7 days.
 
 | File | Does |
 |---|---|
 | `dubPipeline.ts` | The steps above, in a temp folder |
-| `dubWorker.ts` | Runs saved jobs one at a time, charges/refunds, heartbeats, recovers interrupted jobs |
+| `dubWorker.ts` | Runs saved jobs a few at a time with fair turns, charges/refunds, heartbeats, recovers interrupted jobs |
 | `dubCleanup.ts` | Hourly deletion of old uploads and dubbed videos |
 | `dubAbort.ts` | The current dub's stop signal, used by the time limit and by cancel |
 | `dubErrors.ts` | `DubError`: an error whose message is shown to the user |

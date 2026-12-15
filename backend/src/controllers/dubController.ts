@@ -4,7 +4,7 @@ import { UserModel } from "../models/userModel";
 import { DubJob, DubJobModel } from "../models/dubJobModel";
 import { keyFromObjectUrl } from "../services/s3Service";
 import { DUB_UPLOAD_PREFIX } from "../services/dub/dubPipeline";
-import { kickDubWorker } from "../services/dub/dubWorker";
+import { DUB_CONCURRENCY, kickDubWorker } from "../services/dub/dubWorker";
 import { isSupportedDubLanguage } from "../services/dub/voices";
 import { DUBBED_VIDEO_DAYS } from "../utils/email";
 
@@ -36,6 +36,46 @@ const jobView = (job: DubJob) => ({
   createdAt: job.createdAt,
   finishedAt: job.finishedAt,
 });
+
+// Guess for how long one dub takes, until there are finished dubs to measure
+const DEFAULT_DUB_SECONDS = 120;
+
+/** Average run time of the last 20 finished dubs, in seconds */
+const averageDubSeconds = async () => {
+  const recent = await DubJobModel.find({ status: "done", startedAt: { $exists: true }, finishedAt: { $exists: true } })
+    .sort({ finishedAt: -1 })
+    .limit(20)
+    .select({ startedAt: 1, finishedAt: 1 })
+    .lean<DubJob[]>();
+  if (recent.length === 0) return DEFAULT_DUB_SECONDS;
+  const total = recent.reduce((sum, j) => sum + (j.finishedAt!.getTime() - j.startedAt!.getTime()) / 1000, 0);
+  return Math.max(10, total / recent.length);
+};
+
+/**
+ * For waiting jobs: their place in line (1 = next) and a rough wait in seconds until they start.
+ * The place counts older waiting jobs; fair turns may let a job start a little sooner.
+ */
+const addQueueInfo = async (jobs: DubJob[]) => {
+  const views = jobs.map(jobView) as (ReturnType<typeof jobView> & { queuePosition?: number; waitSeconds?: number })[];
+  if (!jobs.some((j) => j.status === "queued")) return views;
+  const [running, average] = await Promise.all([
+    DubJobModel.countDocuments({ status: "running" }),
+    averageDubSeconds(),
+  ]);
+  await Promise.all(
+    jobs.map(async (job, i) => {
+      if (job.status !== "queued") return;
+      const ahead = await DubJobModel.countDocuments({ status: "queued", createdAt: { $lt: job.createdAt } });
+      // Jobs that must finish or start before this one can take a free slot
+      const before = running + ahead;
+      const rounds = before < DUB_CONCURRENCY ? 0 : Math.floor((before - DUB_CONCURRENCY) / DUB_CONCURRENCY) + 1;
+      views[i].queuePosition = ahead + 1;
+      views[i].waitSeconds = Math.round(rounds * average);
+    })
+  );
+  return views;
+};
 
 /** Saves a dub job for an uploaded video; the background worker runs it */
 export const processS3Url = asyncHandler(async (req: Request, res: Response) => {
@@ -103,7 +143,8 @@ export const processS3Url = asyncHandler(async (req: Request, res: Response) => 
 
   const job = await DubJobModel.create({ user: userId, sourceKey, targetLanguage, voiceGender });
   kickDubWorker();
-  res.status(202).json({ success: true, job: jobView(job.toObject()) });
+  const [view] = await addQueueInfo([job.toObject()]);
+  res.status(202).json({ success: true, job: view });
 });
 
 /** One of the user's dub jobs, with their current seconds balance */
@@ -117,7 +158,8 @@ export const getDubJob = asyncHandler(async (req: Request, res: Response) => {
     return;
   }
   const user = await UserModel.findById(userId);
-  res.json({ success: true, job: jobView(job), secondsLeft: user?.secondsLeft ?? 0 });
+  const [view] = await addQueueInfo([job]);
+  res.json({ success: true, job: view, secondsLeft: user?.secondsLeft ?? 0 });
 });
 
 /** The user's 10 most recent dub jobs, with their current seconds balance */
@@ -128,7 +170,7 @@ export const listDubJobs = asyncHandler(async (req: Request, res: Response) => {
     .limit(10)
     .lean<DubJob[]>();
   const user = await UserModel.findById(userId);
-  res.json({ success: true, jobs: jobs.map(jobView), secondsLeft: user?.secondsLeft ?? 0 });
+  res.json({ success: true, jobs: await addQueueInfo(jobs), secondsLeft: user?.secondsLeft ?? 0 });
 });
 
 /**

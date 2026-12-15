@@ -1,4 +1,4 @@
-// Runs saved dub jobs in the background, one at a time per backend process.
+// Runs saved dub jobs in the background, a few at a time per backend process.
 // Jobs live in MongoDB, so a restart doesn't lose them: a job whose worker stopped
 // sending heartbeats is refunded and put back in the queue.
 import { DubJob, DubJobModel } from "../../models/dubJobModel";
@@ -27,7 +27,13 @@ const TICK_MS = 15_000;
 
 const CANCELLED_MESSAGE = "You cancelled this dub. You were not charged.";
 
-let busy = false;
+// Dubs one backend runs at the same time. Most of a dub is waiting on Gemini and the voice
+// service, so a few at once is cheap; more would hit Gemini's per-minute limit and use more RAM.
+export const DUB_CONCURRENCY = Math.max(1, Math.floor(Number(process.env.DUB_CONCURRENCY) || 2));
+
+let runningCount = 0;
+let claiming = false;
+let kickedWhileClaiming = false;
 
 const refund = async (userId: string, seconds: number) => {
   if (seconds <= 0) return;
@@ -143,25 +149,49 @@ const runJob = async (job: DubJob) => {
   }
 };
 
-/** Runs queued jobs until none are left */
+/**
+ * Claims the next job in one step, so two backends never take the same job.
+ * Fair turns: the oldest job of a user with nothing running goes first, so someone's second
+ * dub doesn't hold up another user's first. If only such users are waiting, the oldest job goes.
+ */
+const claimNextJob = async () => {
+  const claim = (filter: Record<string, unknown>) =>
+    DubJobModel.findOneAndUpdate(
+      { status: "queued", ...filter },
+      { $set: { status: "running", startedAt: new Date(), heartbeatAt: new Date() }, $inc: { attempts: 1 } },
+      { sort: { createdAt: 1 }, new: true }
+    ).lean<DubJob>();
+  const busyUsers = await DubJobModel.distinct("user", { status: "running" });
+  return (await claim({ user: { $nin: busyUsers } })) ?? (await claim({}));
+};
+
+/** Starts queued jobs until all slots are busy or none are left; called again when a job ends */
 const drainQueue = async () => {
-  if (busy) return;
-  busy = true;
+  if (claiming) {
+    // Another call is claiming right now: make it look once more when it's done
+    kickedWhileClaiming = true;
+    return;
+  }
+  claiming = true;
   try {
-    for (;;) {
-      // Claim the oldest queued job in one step, so two backends never take the same job
-      const job = await DubJobModel.findOneAndUpdate(
-        { status: "queued" },
-        { $set: { status: "running", startedAt: new Date(), heartbeatAt: new Date() }, $inc: { attempts: 1 } },
-        { sort: { createdAt: 1 }, new: true }
-      ).lean<DubJob>();
-      if (!job) break;
-      await runJob(job);
-    }
+    do {
+      kickedWhileClaiming = false;
+      while (runningCount < DUB_CONCURRENCY) {
+        const job = await claimNextJob();
+        if (!job) break;
+        runningCount++;
+        void runJob(job)
+          .catch((error) => console.error("[dub] worker error:", error))
+          .finally(() => {
+            runningCount--;
+            void drainQueue();
+          });
+      }
+    } while (kickedWhileClaiming && runningCount < DUB_CONCURRENCY);
   } catch (error) {
     console.error("[dub] worker error:", error);
   } finally {
-    busy = false;
+    claiming = false;
   }
 };
 
