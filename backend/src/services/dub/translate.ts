@@ -20,7 +20,7 @@ const translateBatch = async (texts: string[], language: string): Promise<string
 
   // One retry: the model occasionally returns the wrong number of items
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const result = await geminiJson<unknown>([{ text: prompt }]);
+    const result = await geminiJson<unknown>([{ text: prompt }], { type: "ARRAY", items: { type: "STRING" } });
     if (Array.isArray(result) && result.length === texts.length) {
       return result.map((t) => String(t ?? "").trim());
     }

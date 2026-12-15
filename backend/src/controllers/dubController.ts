@@ -14,6 +14,9 @@ interface DubRequestBody {
   voiceGender?: string;
 }
 
+// Dubs one user may have waiting or running at once, so one person can't fill the queue
+export const MAX_ACTIVE_DUBS = 2;
+
 const userIdOf = (req: Request) => (req.user as { _id?: string } | undefined)?._id;
 
 // What the page sees of a job
@@ -25,6 +28,7 @@ const jobView = (job: DubJob) => ({
       ? new Date(new Date(job.finishedAt).getTime() + DUBBED_VIDEO_DAYS * 24 * 60 * 60 * 1000)
       : undefined,
   status: job.status,
+  cancelRequested: job.cancelRequested || undefined,
   targetLanguage: job.targetLanguage,
   voiceGender: job.voiceGender,
   resultUrl: job.resultUrl,
@@ -88,6 +92,15 @@ export const processS3Url = asyncHandler(async (req: Request, res: Response) => 
     return;
   }
 
+  const active = await DubJobModel.countDocuments({ user: userId, status: { $in: ["queued", "running"] } });
+  if (active >= MAX_ACTIVE_DUBS) {
+    res.status(429).json({
+      success: false,
+      message: `You already have ${active} dubs waiting or running. Wait for one to finish, or cancel one.`,
+    });
+    return;
+  }
+
   const job = await DubJobModel.create({ user: userId, sourceKey, targetLanguage, voiceGender });
   kickDubWorker();
   res.status(202).json({ success: true, job: jobView(job.toObject()) });
@@ -107,11 +120,49 @@ export const getDubJob = asyncHandler(async (req: Request, res: Response) => {
   res.json({ success: true, job: jobView(job), secondsLeft: user?.secondsLeft ?? 0 });
 });
 
-/** The user's 10 most recent dub jobs */
+/** The user's 10 most recent dub jobs, with their current seconds balance */
 export const listDubJobs = asyncHandler(async (req: Request, res: Response) => {
-  const jobs = await DubJobModel.find({ user: userIdOf(req) })
+  const userId = userIdOf(req);
+  const jobs = await DubJobModel.find({ user: userId })
     .sort({ createdAt: -1 })
     .limit(10)
     .lean<DubJob[]>();
-  res.json({ success: true, jobs: jobs.map(jobView) });
+  const user = await UserModel.findById(userId);
+  res.json({ success: true, jobs: jobs.map(jobView), secondsLeft: user?.secondsLeft ?? 0 });
+});
+
+/**
+ * Cancels one of the user's dubs. A waiting dub is cancelled at once; a running one is
+ * stopped by its worker within a few seconds (and refunded). Finished dubs can't be cancelled.
+ */
+export const cancelDubJob = asyncHandler(async (req: Request, res: Response) => {
+  const userId = userIdOf(req);
+  const filter = { _id: req.params.id, user: userId };
+  const job = await DubJobModel.findOne(filter)
+    .lean<DubJob>()
+    .catch(() => null); // an id that isn't a valid ObjectId
+  if (!job) {
+    res.status(404).json({ success: false, message: "Dub job not found" });
+    return;
+  }
+  // Only change the job if it's still in the state we saw, so a finishing job isn't overwritten
+  const updated =
+    job.status === "queued"
+      ? await DubJobModel.findOneAndUpdate(
+          { ...filter, status: "queued" },
+          { $set: { status: "cancelled", error: "You cancelled this dub.", finishedAt: new Date() } },
+          { new: true }
+        ).lean<DubJob>()
+      : job.status === "running"
+        ? await DubJobModel.findOneAndUpdate(
+            { ...filter, status: "running" },
+            { $set: { cancelRequested: true } },
+            { new: true }
+          ).lean<DubJob>()
+        : null;
+  if (!updated) {
+    res.status(409).json({ success: false, message: "This dub has already finished" });
+    return;
+  }
+  res.json({ success: true, job: jobView(updated) });
 });

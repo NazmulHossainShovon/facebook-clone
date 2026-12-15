@@ -3,15 +3,18 @@
 // sending heartbeats is refunded and put back in the queue.
 import { DubJob, DubJobModel } from "../../models/dubJobModel";
 import { UserModel } from "../../models/userModel";
-import { deleteFromS3 } from "../s3Service";
+import { deleteFromS3, keyFromObjectUrl } from "../s3Service";
 import { sendMergedVideoEmail } from "../../utils/email";
-import { dubVideo, DubError } from "./dubPipeline";
+import { dubVideo } from "./dubPipeline";
+import { DubError } from "./dubErrors";
 import { VoiceGender } from "./voices";
 import { runWithAbortSignal } from "./dubAbort";
 
 // A job is tried at most this many times (a restart mid-dub counts as a try)
 const MAX_ATTEMPTS = 2;
 const HEARTBEAT_MS = 20_000;
+// How often a running job checks whether the user asked to cancel it
+const CANCEL_CHECK_MS = 5_000;
 // No heartbeat for this long means the worker running the job is gone
 const STALE_MS = 90_000;
 // Longest a single dub may run before it's stopped and refunded, so one stuck dub
@@ -21,6 +24,8 @@ const timeLimitText =
   DUB_TIMEOUT_MS >= 60_000 ? `${Math.round(DUB_TIMEOUT_MS / 60_000)} minutes` : `${Math.round(DUB_TIMEOUT_MS / 1000)} seconds`;
 // How often to look for new jobs (in case one was missed) and for stale ones
 const TICK_MS = 15_000;
+
+const CANCELLED_MESSAGE = "You cancelled this dub. You were not charged.";
 
 let busy = false;
 
@@ -33,9 +38,18 @@ const refund = async (userId: string, seconds: number) => {
 
 const runJob = async (job: DubJob) => {
   const jobId = job._id!;
+  // Raised at the time limit or when the user cancels: kills ffmpeg/Piper and cancels requests of this dub
+  const stop = new AbortController();
   const heartbeat = setInterval(() => {
     DubJobModel.updateOne({ _id: jobId }, { $set: { heartbeatAt: new Date() } }).catch(() => undefined);
   }, HEARTBEAT_MS);
+  const cancelCheck = setInterval(() => {
+    DubJobModel.exists({ _id: jobId, cancelRequested: true })
+      .then((cancelled) => {
+        if (cancelled && !stop.signal.aborted) stop.abort(new DubError(CANCELLED_MESSAGE, 499));
+      })
+      .catch(() => undefined);
+  }, CANCEL_CHECK_MS);
 
   // Charge once the real duration is known; one atomic update so the balance can't go negative
   const charge = async (duration: number) => {
@@ -55,8 +69,6 @@ const runJob = async (job: DubJob) => {
     await DubJobModel.updateOne({ _id: jobId }, { $set: { chargedSeconds: seconds } });
   };
 
-  // Raised when the time limit is reached: kills ffmpeg/Piper and cancels requests of this dub
-  const stop = new AbortController();
   const timeLimit = setTimeout(
     () =>
       stop.abort(
@@ -73,16 +85,27 @@ const runJob = async (job: DubJob) => {
   );
 
   try {
+    // Don't download a big video for someone who can't pay for any of it
+    const owner = await UserModel.findById(job.user);
+    if ((owner?.secondsLeft ?? 0) <= 0) {
+      throw new DubError("No video seconds remaining. Go to Pricing to purchase more.", 403);
+    }
     const resultUrl = await Promise.race([
       runWithAbortSignal(stop.signal, () =>
         dubVideo(job.sourceKey, job.targetLanguage, job.voiceGender as VoiceGender, charge)
       ),
       timedOut,
     ]);
-    await DubJobModel.updateOne(
-      { _id: jobId },
+    // A cancel that came in during the last few seconds still wins: drop the result and refund
+    const finished = await DubJobModel.findOneAndUpdate(
+      { _id: jobId, cancelRequested: { $ne: true } },
       { $set: { status: "done", resultUrl, finishedAt: new Date() } }
     );
+    if (!finished) {
+      const resultKey = keyFromObjectUrl(resultUrl);
+      if (resultKey) await deleteFromS3(resultKey).catch(() => undefined);
+      throw new DubError(CANCELLED_MESSAGE, 499);
+    }
     // The original upload is no longer needed
     await deleteFromS3(job.sourceKey).catch((error) =>
       console.error("[dub] could not delete the original video:", error)
@@ -100,13 +123,22 @@ const runJob = async (job: DubJob) => {
     const message =
       error instanceof DubError ? error.message : "Something went wrong while dubbing. You were not charged.";
     // Read the charge back from the job and clear it in the same step, so it's refunded only once
+    const cancelled = error instanceof DubError && error.message === CANCELLED_MESSAGE;
     const before = await DubJobModel.findOneAndUpdate(
       { _id: jobId },
-      { $set: { status: "failed", error: message, chargedSeconds: 0, finishedAt: new Date() } }
+      {
+        $set: {
+          status: cancelled ? "cancelled" : "failed",
+          error: message,
+          chargedSeconds: 0,
+          finishedAt: new Date(),
+        },
+      }
     );
     await refund(job.user, before?.chargedSeconds ?? 0);
   } finally {
     clearInterval(heartbeat);
+    clearInterval(cancelCheck);
     clearTimeout(timeLimit);
   }
 };
@@ -139,23 +171,17 @@ const recoverStaleJobs = async () => {
   for (;;) {
     const job = await DubJobModel.findOne({ status: "running", heartbeatAt: { $lt: staleBefore } }).lean<DubJob>();
     if (!job) break;
-    const retry = job.attempts < MAX_ATTEMPTS;
+    const retry = job.attempts < MAX_ATTEMPTS && !job.cancelRequested;
+    const end = job.cancelRequested
+      ? { status: "cancelled", error: CANCELLED_MESSAGE }
+      : { status: "failed", error: "The server restarted while dubbing. You were not charged; please try again." };
     // Only one backend wins this update, so the refund happens once
     const claimed = await DubJobModel.findOneAndUpdate(
       { _id: job._id, status: "running", heartbeatAt: job.heartbeatAt },
-      {
-        $set: retry
-          ? { status: "queued", chargedSeconds: 0 }
-          : {
-              status: "failed",
-              chargedSeconds: 0,
-              error: "The server restarted while dubbing. You were not charged; please try again.",
-              finishedAt: new Date(),
-            },
-      }
+      { $set: retry ? { status: "queued", chargedSeconds: 0 } : { ...end, chargedSeconds: 0, finishedAt: new Date() } }
     );
     if (!claimed) continue;
-    console.warn(`[dub] job ${job._id} was interrupted; ${retry ? "queued again" : "marked failed"}`);
+    console.warn(`[dub] job ${job._id} was interrupted; ${retry ? "queued again" : `marked ${end.status}`}`);
     await refund(job.user, claimed.chargedSeconds);
   }
 };

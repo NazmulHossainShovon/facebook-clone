@@ -1,6 +1,6 @@
 import { modelOptions, prop, getModelForClass, index } from "@typegoose/typegoose";
 
-export type DubJobStatus = "queued" | "running" | "done" | "failed";
+export type DubJobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
 // One dub request. Saved in MongoDB so it survives a backend restart,
 // and so the page can ask for its status and list a user's recent dubs.
@@ -35,6 +35,10 @@ export class DubJob {
   // Seconds taken from the user for this job; refunded if it fails or is interrupted
   @prop({ default: 0 })
   public chargedSeconds!: number;
+
+  // The user asked to cancel while the job was running; the worker stops it at its next heartbeat
+  @prop({ default: false })
+  public cancelRequested!: boolean;
 
   @prop()
   public resultUrl?: string;

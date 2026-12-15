@@ -3,7 +3,7 @@ import rateLimit from "express-rate-limit";
 import { RedisStore } from "rate-limit-redis";
 import { redis } from "../utils/redis";
 import { isAuth } from "../utils";
-import { getDubJob, listDubJobs, processS3Url } from "../controllers/dubController";
+import { cancelDubJob, getDubJob, listDubJobs, processS3Url } from "../controllers/dubController";
 
 // Rate limiter: 3 dub requests per 60 seconds per user using local Redis
 // (enough to retry after a quick failure, not enough to flood the queue)
@@ -29,6 +29,7 @@ export const dubRouter = express.Router();
 dubRouter.post("/s3", isAuth, s3Limiter, processS3Url);
 dubRouter.get("/jobs", isAuth, listDubJobs);
 dubRouter.get("/jobs/:id", isAuth, getDubJob);
+dubRouter.post("/jobs/:id/cancel", isAuth, cancelDubJob);
 
 // Health check endpoint
 dubRouter.get("/", (req: Request, res: Response) => {

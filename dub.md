@@ -31,7 +31,8 @@ Every time:
 | `GET` | `/api/dub` | none | none | inline health check → `{ "message": "Dub API is running" }` |
 | `POST` | `/api/dub/s3` | `isAuth` (JWT Bearer) | 3 req / 60 s per user (Redis) | `processS3Url` in [dubController.ts](backend/src/controllers/dubController.ts): saves a dub job |
 | `GET` | `/api/dub/jobs/:id` | `isAuth` | none | `getDubJob`: one of the caller's jobs + their `secondsLeft` (the page polls this) |
-| `GET` | `/api/dub/jobs` | `isAuth` | none | `listDubJobs`: the caller's 10 most recent jobs ("Recent dubs") |
+| `GET` | `/api/dub/jobs` | `isAuth` | none | `listDubJobs`: the caller's 10 most recent jobs ("Recent dubs") + their `secondsLeft`; the page polls it every 5 s while any job is unfinished |
+| `POST` | `/api/dub/jobs/:id/cancel` | `isAuth` | none | `cancelDubJob`: a queued job is `cancelled` at once; a running one gets `cancelRequested` and its worker stops and refunds it within ~5 s (or drops the result if it was just finishing); 409 if already finished, 404 if not the caller's |
 
 Related endpoints outside the dub router:
 
@@ -57,9 +58,9 @@ Request body:
 | 401 | no / bad token |
 | 403 | `secondsLeft` is 0 |
 | 404 | user not found |
-| 429 | rate limit hit |
+| 429 | rate limit hit, or the caller already has 2 dubs queued/running (`MAX_ACTIVE_DUBS`) |
 
-The request returns at once; the dub runs in the background. A `job` is `{ id, status: queued | running | done | failed, targetLanguage, voiceGender, resultUrl?, error?, createdAt, finishedAt?, expiresAt? }`. Problems found while dubbing (video over 5 min, not enough seconds, no sound track, no speech, anything else) end the job as `failed` with a readable `error`.
+The request returns at once; the dub runs in the background. A `job` is `{ id, status: queued | running | done | failed | cancelled, cancelRequested?, targetLanguage, voiceGender, resultUrl?, error?, createdAt, finishedAt?, expiresAt? }`. Problems found while dubbing (balance 0 when the job starts — checked before downloading, video over 5 min, not enough seconds, no sound track, no speech, a song, Gemini's daily limit used up or Gemini/Groq busy, anything else) end the job as `failed` with a readable `error`.
 
 **Credit:** charged when the job runs, after the server measures the real duration (ffprobe, rounded to whole seconds), with one atomic `$inc`, so two dubs at once can't overspend. A failed job is refunded.
 
@@ -83,7 +84,9 @@ Worker (background), in a temp folder of its own:
      track, charge secondsLeft, ffmpeg → small mono MP3 of the speech;
      loudest moment under -50 dB counts as silent → "No speech"
   2. transcribe   Groq Whisper (if GROQ_API_KEY) else Gemini → timed sentences;
-                  music / noise is dropped (Whisper no_speech_prob > 0.6, Gemini told to skip it)
+                  music / noise is dropped (Whisper no_speech_prob > 0.6, Gemini told to skip it);
+                  Gemini also labels the voice speech / singing / none, and songs are refused
+                  (with Groq, one extra Gemini call does the labelling)
   3. translate    Gemini, all sentences in one JSON request (batches of 80)
   4. voice        Piper, one WAV per sentence, voice from language + gender
   5. mix          each line placed at its original start time; sped up (max 1.5×)
@@ -102,11 +105,12 @@ Dubs run **one at a time** per backend process, so RAM stays bounded: Piper need
 | `dubPipeline.ts` | The steps above, in a temp folder |
 | `dubWorker.ts` | Runs saved jobs one at a time, charges/refunds, heartbeats, recovers interrupted jobs |
 | `dubCleanup.ts` | Hourly deletion of old uploads and dubbed videos |
-| `dubAbort.ts` | The current dub's stop signal, used by the time limit |
+| `dubAbort.ts` | The current dub's stop signal, used by the time limit and by cancel |
+| `dubErrors.ts` | `DubError`: an error whose message is shown to the user |
 | `media.ts` | ffmpeg / ffprobe helpers (replaces the two AWS Lambdas) |
 | `transcribe.ts` | Groq Whisper, or Gemini fallback (replaces AssemblyAI) |
 | `translate.ts` | Gemini translation (replaces AWS Translate) |
-| `gemini.ts` | Gemini client: lite model first, retries on 429/5xx, then falls back to the bigger model |
+| `gemini.ts` | Gemini client: lite model first, retries on 429/5xx (waiting as long as Google asks, up to 60 s), then falls back to the bigger model. Sends a response schema so replies always have the expected fields. A used-up daily limit on every model, or still busy after all retries, becomes a clear user message |
 | `tts.ts` | Runs Piper through [backend/scripts/dub_tts.py](backend/scripts/dub_tts.py) (replaces AWS Polly) |
 | `voices.ts` | Language + gender → Piper voice. Mirrored in `dub-app` and `nextapp` `app/lib/voice-mapping.ts` |
 
@@ -156,9 +160,8 @@ A missing gender falls back to the other one (the UI greys it out).
 
 ## Known quirks
 
-- Music with singing may still be transcribed and dubbed; only silence, instrumental music and noise are caught.
+- Song detection depends on Gemini's judgement and was only tested with a computer-made singing voice (which Gemini called "no voice"). Talking over background music counts as speech and is dubbed.
 - The Gemini free tier is often overloaded (503). The client retries and falls back to the bigger model, which can add 30 s or more.
 - Without `GROQ_API_KEY`, Gemini's timestamps can be off by up to ~1 s, so voice lines may start a little early or late.
 - The production Docker image and the VMs don't have ffmpeg, Python or Piper yet, so dubbing only works in local dev for now.
 - The dub pages were removed from `nextapp` (commit 81d05e6); `nextapp/components/dub/` is unused there. The live UI is `dub-app`.
-- `geminiController.ts` (the separate `/api/gemini` route) uses `gemini-2.5-flash-lite`, which Google now refuses for this key; it needs a `-latest` model like the dub code uses.

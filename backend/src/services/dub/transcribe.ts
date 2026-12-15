@@ -2,8 +2,17 @@
 // - Groq's hosted Whisper (free tier, no card) when GROQ_API_KEY is set: accurate timings.
 // - Otherwise Gemini: works with the key we already have, but timings can be off by ~1 s.
 import fs from "fs";
-import { geminiJson } from "./gemini";
+import { geminiJson, SERVICE_BUSY_MESSAGE } from "./gemini";
+import { DubError } from "./dubErrors";
 import { requestSignal } from "./dubAbort";
+
+// What the voice in the audio is: talking we can dub, singing (a song), or no voice at all
+export type VoiceContent = "speech" | "singing" | "none";
+
+export interface Transcript {
+  content: VoiceContent;
+  segments: Segment[];
+}
 
 export interface Segment {
   start: number; // seconds
@@ -30,6 +39,7 @@ const transcribeWithGroq = async (audioFile: string, apiKey: string): Promise<Se
     signal: requestSignal(180_000),
   });
   const data: any = await response.json().catch(() => ({}));
+  if (response.status === 429) throw new DubError(SERVICE_BUSY_MESSAGE, 503);
   if (!response.ok) {
     throw new Error(`Groq transcription failed (${response.status}): ${data?.error?.message ?? "unknown error"}`);
   }
@@ -43,32 +53,85 @@ const transcribeWithGroq = async (audioFile: string, apiKey: string): Promise<Se
     }));
 };
 
-const transcribeWithGemini = async (audioFile: string): Promise<Segment[]> => {
-  const segments = await geminiJson<Segment[]>([
-    { inlineData: { mimeType: "audio/mp3", data: fs.readFileSync(audioFile).toString("base64") } },
+const CONTENT_RULES =
+  '"content" is "speech" when people talk, even over background music; ' +
+  '"singing" when the voice is mostly singing, like a song or music video; ' +
+  '"none" when there is no human voice (only music, noise or silence).';
+
+const audioPart = (audioFile: string) => ({
+  inlineData: { mimeType: "audio/mp3", data: fs.readFileSync(audioFile).toString("base64") },
+});
+
+const CONTENT_SCHEMA = { type: "STRING", enum: ["speech", "singing", "none"] };
+const TRANSCRIPT_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    content: CONTENT_SCHEMA,
+    segments: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: { start: { type: "NUMBER" }, end: { type: "NUMBER" }, text: { type: "STRING" } },
+        required: ["start", "end", "text"],
+        propertyOrdering: ["start", "end", "text"],
+      },
+    },
+  },
+  required: ["content", "segments"],
+  propertyOrdering: ["content", "segments"],
+};
+const CLASSIFY_SCHEMA = { type: "OBJECT", properties: { content: CONTENT_SCHEMA }, required: ["content"] };
+
+const toContent = (value: unknown): VoiceContent =>
+  value === "singing" || value === "none" ? value : "speech";
+
+const transcribeWithGemini = async (audioFile: string): Promise<Transcript> => {
+  const reply = await geminiJson<{ content?: string; segments?: Segment[] }>([
+    audioPart(audioFile),
     {
       text:
         "Transcribe the speech in this audio, in its original language. Split it into sentences. " +
         "For each sentence give its start and end time in seconds (with decimals) from the beginning of the audio. " +
-        'Reply with JSON only: [{"start": number, "end": number, "text": string}]. ' +
-        "Only transcribe words that are spoken. Do not guess or invent words. " +
-        "If the audio is only music, singing, background noise or silence, reply with [].",
+        'Reply with JSON only: {"content": "speech" | "singing" | "none", "segments": [{"start": number, "end": number, "text": string}]}. ' +
+        CONTENT_RULES +
+        " Only transcribe words that are spoken. Do not guess or invent words. " +
+        'If content is "singing" or "none", segments is [].',
     },
-  ]);
-  if (!Array.isArray(segments)) throw new Error("Gemini transcription was not a list");
-  return segments.map((s) => ({ start: Number(s.start), end: Number(s.end), text: String(s.text ?? "").trim() }));
+  ], TRANSCRIPT_SCHEMA);
+  if (!reply || !Array.isArray(reply.segments)) throw new Error("Gemini transcription was not in the expected form");
+  return {
+    content: toContent(reply.content),
+    segments: reply.segments.map((s) => ({ start: Number(s.start), end: Number(s.end), text: String(s.text ?? "").trim() })),
+  };
+};
+
+// Whisper writes down sung lyrics like speech, so ask Gemini whether the voice is singing
+const classifyWithGemini = async (audioFile: string): Promise<VoiceContent> => {
+  const reply = await geminiJson<{ content?: string }>([
+    audioPart(audioFile),
+    { text: 'What kind of human voice is in this audio? Reply with JSON only: {"content": "speech" | "singing" | "none"}. ' + CONTENT_RULES },
+  ], CLASSIFY_SCHEMA);
+  return toContent(reply?.content);
 };
 
 /**
- * Transcribes an audio file into timed segments, sorted, with empty ones dropped
+ * Transcribes an audio file into timed segments (sorted, empty ones dropped),
+ * and says whether the voice is talking, singing or absent
  */
-export const transcribe = async (audioFile: string): Promise<Segment[]> => {
+export const transcribe = async (audioFile: string): Promise<Transcript> => {
   const groqKey = process.env.GROQ_API_KEY;
-  const segments = groqKey
-    ? await transcribeWithGroq(audioFile, groqKey)
-    : await transcribeWithGemini(audioFile);
+  let transcript: Transcript;
+  if (groqKey) {
+    const segments = await transcribeWithGroq(audioFile, groqKey);
+    transcript = { content: segments.length ? await classifyWithGemini(audioFile) : "none", segments };
+  } else {
+    transcript = await transcribeWithGemini(audioFile);
+  }
 
-  return segments
-    .filter((s) => s.text && Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start)
-    .sort((a, b) => a.start - b.start);
+  return {
+    content: transcript.content,
+    segments: transcript.segments
+      .filter((s) => s.text && Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start)
+      .sort((a, b) => a.start - b.start),
+  };
 };

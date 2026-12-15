@@ -19,6 +19,7 @@ import { translateAll } from "./translate";
 import { synthesize } from "./tts";
 import { getDubVoice, VoiceGender } from "./voices";
 import { currentAbortSignal, throwIfDubAborted } from "./dubAbort";
+import { DubError } from "./dubErrors";
 
 // Storage folder for videos uploaded to be dubbed: dub-uploads/<user id>/<random>
 export const DUB_UPLOAD_PREFIX = "dub-uploads";
@@ -33,11 +34,7 @@ const SILENCE_DB = -50;
 // A voice line may be sped up at most this much to fit before the next line starts
 const MAX_TEMPO = 1.5;
 
-export class DubError extends Error {
-  constructor(message: string, public status = 422) {
-    super(message);
-  }
-}
+export { DubError };
 
 /**
  * Dubs the video stored under `sourceKey` and returns the URL of the dubbed video.
@@ -77,8 +74,11 @@ export const dubVideo = (
       step(`downloaded ${duration.toFixed(1)}s video`);
 
       // 2. Speech → timed text
-      const segments = await transcribe(speechFile);
-      if (segments.length === 0) throw new DubError("No speech was found in this video");
+      const { content, segments } = await transcribe(speechFile);
+      if (content === "singing") {
+        throw new DubError("This video looks like a song. Dubbing works for talking, not singing.");
+      }
+      if (content === "none" || segments.length === 0) throw new DubError("No speech was found in this video");
       step(`transcribed ${segments.length} segments`);
 
       // 3. Translate
