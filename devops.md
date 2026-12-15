@@ -51,6 +51,7 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done |
 | 7 | Load balancer: one address in front of both VMs | ✅ done |
 | 8 | Ansible: secrets and server fixes from a re-runnable playbook | ✅ done |
+| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | 🚧 chunk 1 of 5 done |
 
 ### Step 1: production Docker image
 
@@ -291,6 +292,29 @@ Lessons learned:
 - **Terraform and Ansible do different jobs.** Terraform creates and deletes servers; Ansible sets up and fixes what's inside them. Many teams use both. Teams that always rebuild servers ("immutable servers") need Ansible less.
 
 ---
+
+### Step 9: dub workers on their own VM (in progress)
+
+Dubs are slow and heavy (ffmpeg, Piper, waiting on Gemini); web requests are small and fast. Real setups keep them apart, so a busy dub never slows the website. Jobs already wait in MongoDB and are claimed atomically, so adding capacity means adding worker VMs. They don't need to talk to each other.
+
+```
+Browser → la-lb → api-server, api-server-2   (DUB_WORKER=off: web only)
+                                   │ save jobs
+                                   ▼
+                    MongoDB on the laptop ◄── dub-worker-1 (not in the load balancer; claims jobs, 2 at a time)
+```
+
+Plan: **3 VMs** (about 77–80% of laptop RAM). A 4th worker only as a short test that adding one adds capacity. The real ceiling is Gemini's free tier, not the servers.
+
+| Chunk | What | Status |
+|---|---|---|
+| 1 | `DUB_WORKER=off` switch for web-only servers; `DUB_TOTAL_SLOTS` for the wait estimate | ✅ done |
+| 2 | Worker VM recipe: ffmpeg, Python, Piper | ⏳ |
+| 3 | Terraform: add `dub-worker-1`, kept out of the load balancer's list | ⏳ |
+| 4 | Wiring: VMs reach the file storage (SeaweedFS), Gemini/Groq keys in the vault | ⏳ |
+| 5 | Test: many dubs, stop a worker mid-dub, measure dubs/hour and RAM | ⏳ |
+
+Chunk 1 test: a web-only backend (port 4000, `DUB_WORKER=off`) saved a dub; a second backend (port 4001, worker on) picked it up 1.4 s later and finished it. The web server never ran any dub work.
 
 ## Starting and stopping
 

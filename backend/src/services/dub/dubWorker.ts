@@ -22,14 +22,20 @@ const STALE_MS = 90_000;
 const DUB_TIMEOUT_MS = Number(process.env.DUB_TIMEOUT_MINUTES || 15) * 60_000;
 const timeLimitText =
   DUB_TIMEOUT_MS >= 60_000 ? `${Math.round(DUB_TIMEOUT_MS / 60_000)} minutes` : `${Math.round(DUB_TIMEOUT_MS / 1000)} seconds`;
-// How often to look for new jobs (in case one was missed) and for stale ones
-const TICK_MS = 15_000;
+// How often to look for new jobs and for stale ones. A job saved on a web-only server
+// (DUB_WORKER=off) is only found this way, so this is also its longest wait for a free worker.
+const TICK_MS = 5_000;
 
 const CANCELLED_MESSAGE = "You cancelled this dub. You were not charged.";
 
 // Dubs one backend runs at the same time. Most of a dub is waiting on Gemini and the voice
 // service, so a few at once is cheap; more would hit Gemini's per-minute limit and use more RAM.
 export const DUB_CONCURRENCY = Math.max(1, Math.floor(Number(process.env.DUB_CONCURRENCY) || 2));
+// DUB_WORKER=off makes this a web-only server: it saves jobs but never runs them,
+// so slow dubs can't slow its web requests. Servers with the worker on pick the jobs up.
+export const DUB_WORKER_ON = process.env.DUB_WORKER !== "off";
+// Dub slots across all workers, for the wait estimate (default: this server's own)
+export const DUB_TOTAL_SLOTS = Math.max(1, Math.floor(Number(process.env.DUB_TOTAL_SLOTS) || DUB_CONCURRENCY));
 
 let runningCount = 0;
 let claiming = false;
@@ -223,11 +229,16 @@ const tick = () =>
 
 /** Wakes the worker after a new job is saved */
 export const kickDubWorker = () => {
-  void drainQueue();
+  if (DUB_WORKER_ON) void drainQueue();
 };
 
 /** Starts the background worker: call once when the backend starts */
 export const startDubWorker = () => {
+  if (!DUB_WORKER_ON) {
+    console.log("[dub] worker is off on this server (DUB_WORKER=off): dubs run on another server");
+    return;
+  }
+  console.log(`[dub] worker on: up to ${DUB_CONCURRENCY} dubs at once`);
   void tick();
   setInterval(tick, TICK_MS).unref();
 };

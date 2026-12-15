@@ -4,7 +4,7 @@ import { UserModel } from "../models/userModel";
 import { DubJob, DubJobModel } from "../models/dubJobModel";
 import { keyFromObjectUrl } from "../services/s3Service";
 import { DUB_UPLOAD_PREFIX } from "../services/dub/dubPipeline";
-import { DUB_CONCURRENCY, kickDubWorker } from "../services/dub/dubWorker";
+import { DUB_TOTAL_SLOTS, kickDubWorker } from "../services/dub/dubWorker";
 import { isSupportedDubLanguage } from "../services/dub/voices";
 import { DUBBED_VIDEO_DAYS } from "../utils/email";
 
@@ -69,7 +69,7 @@ const addQueueInfo = async (jobs: DubJob[]) => {
       const ahead = await DubJobModel.countDocuments({ status: "queued", createdAt: { $lt: job.createdAt } });
       // Jobs that must finish or start before this one can take a free slot
       const before = running + ahead;
-      const rounds = before < DUB_CONCURRENCY ? 0 : Math.floor((before - DUB_CONCURRENCY) / DUB_CONCURRENCY) + 1;
+      const rounds = before < DUB_TOTAL_SLOTS ? 0 : Math.floor((before - DUB_TOTAL_SLOTS) / DUB_TOTAL_SLOTS) + 1;
       views[i].queuePosition = ahead + 1;
       views[i].waitSeconds = Math.round(rounds * average);
     })

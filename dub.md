@@ -64,7 +64,7 @@ The request returns at once; the dub runs in the background. A `job` is `{ id, s
 
 **Credit:** charged when the job runs, after the server measures the real duration (ffprobe, rounded to whole seconds), with one atomic `$inc`, so two dubs at once can't overspend. A failed job is refunded.
 
-**Jobs** (`DubJob` in [dubJobModel.ts](backend/src/models/dubJobModel.ts)) live in MongoDB. [dubWorker.ts](backend/src/services/dub/dubWorker.ts) runs up to `DUB_CONCURRENCY` (default 2) at once per backend process, claiming each with one atomic update so two backends never take the same job. **Fair turns:** it takes the oldest queued job of a user with nothing running, and only falls back to the oldest job overall when everyone waiting already has one running, so one user's second dub doesn't hold up another user's first. While a job runs it writes a heartbeat every 20 s; every 15 s each backend looks for running jobs with no heartbeat for 90 s (their backend died or restarted), refunds them and queues them again (at most 2 tries, then `failed`).
+**Jobs** (`DubJob` in [dubJobModel.ts](backend/src/models/dubJobModel.ts)) live in MongoDB. [dubWorker.ts](backend/src/services/dub/dubWorker.ts) runs up to `DUB_CONCURRENCY` (default 2) at once per backend process, claiming each with one atomic update so two backends never take the same job. **Fair turns:** it takes the oldest queued job of a user with nothing running, and only falls back to the oldest job overall when everyone waiting already has one running, so one user's second dub doesn't hold up another user's first. While a job runs it writes a heartbeat every 20 s; every 5 s each worker looks for new jobs and for running jobs with no heartbeat for 90 s (their backend died or restarted), refunds them and queues them again (at most 2 tries, then `failed`).
 
 **Time limit:** a dub running longer than 15 min (`DUB_TIMEOUT_MINUTES`) is stopped, failed and refunded, so a hung ffmpeg/Piper or endless Gemini retries can't block the queue. [dubAbort.ts](backend/src/services/dub/dubAbort.ts) gives every step of a dub its stop signal (AsyncLocalStorage): ffmpeg and Piper are killed, Gemini/Groq/storage requests cancelled.
 
@@ -97,6 +97,8 @@ Worker (background), in a temp folder of its own:
 ```
 
 Dubs run **2 at a time** per backend process by default (`DUB_CONCURRENCY`), so RAM stays bounded: Piper needs about 200 MB per run. Most of a dub is waiting on Gemini, so more slots are cheap on CPU, but raise it carefully: Gemini's free tier limits requests per minute.
+
+**Web-only servers:** `DUB_WORKER=off` stops a backend from running dubs. It still saves jobs and answers the page, and any backend with the worker on (the default) picks the job up within one 5 s check, so slow dubs can't slow its web requests. The wait estimate uses `DUB_TOTAL_SLOTS`, the dub slots across all workers (default: this server's `DUB_CONCURRENCY`). Set it on the web servers when the workers run elsewhere.
 
 **Storage cleanup** ([dubCleanup.ts](backend/src/services/dub/dubCleanup.ts)), at startup and hourly: deletes `dub-uploads/` files older than 24 h (unless a queued/running job needs them) and `dubbed/` videos older than 7 days. The email and the page say the link works for 7 days.
 
