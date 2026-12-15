@@ -51,7 +51,7 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done |
 | 7 | Load balancer: one address in front of both VMs | ✅ done |
 | 8 | Ansible: secrets and server fixes from a re-runnable playbook | ✅ done |
-| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | 🚧 chunks 1–2 of 5 done |
+| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | 🚧 chunks 1–3 of 5 done |
 
 ### Step 1: production Docker image
 
@@ -310,7 +310,7 @@ Plan: **3 VMs** (about 77–80% of laptop RAM). A 4th worker only as a short tes
 |---|---|---|
 | 1 | `DUB_WORKER=off` switch for web-only servers; `DUB_TOTAL_SLOTS` for the wait estimate | ✅ done |
 | 2 | Worker VM recipe: `deploy/ansible/dub-worker.yml` installs ffmpeg, Python and Piper | ✅ done |
-| 3 | Terraform: add `dub-worker-1`, kept out of the load balancer's list | ⏳ |
+| 3 | Terraform: `dub-worker-1` (15G disk), kept out of the load balancer's list | ✅ done |
 | 4 | Wiring: VMs reach the file storage (SeaweedFS), Gemini/Groq keys in the vault | ⏳ |
 | 5 | Test: many dubs, stop a worker mid-dub, measure dubs/hour and RAM | ⏳ |
 
@@ -323,6 +323,14 @@ Chunk 1 test: a web-only backend (port 4000, `DUB_WORKER=off`) saved a dub; a se
 - Tested on a throwaway VM (`multipass launch` + our SSH key): the first run took about 11 minutes (mostly ffmpeg's packages), and a second run changed nothing in 6 s. Piper takes 560 MB, and voices download on first use (~60 MB each, ~1.5 GB for all): the worker VM should get a 15G disk instead of 10G.
 - Lesson: Multipass (a snap) can't read files in `/tmp`; pass cloud-init on stdin with `--cloud-init -`.
 - For chunk 4: the worker's `.env` needs `PIPER_PYTHON=/opt/piper/venv/bin/python` and `PIPER_VOICES_DIR=/opt/piper/voices`, and the deploy must also ship `backend/scripts/dub_tts.py` (today it only ships `build/`).
+
+**Chunk 3: the worker VM in Terraform** (`deploy/terraform/vm`)
+- New variable `dub_workers` (name → runner label), default `dub-worker-1 = worker-1`, with its own disk size `dub_worker_disk = 15G`. Add a line to add a worker.
+- Workers use the same cloud-init recipe as the API servers, so the existing VMs' setup didn't change and they weren't rebuilt (the plan only added the worker; the "2 to destroy" were the two generated files, rewritten).
+- The load balancer's list (`rendered/lb/upstreams.conf`) still has only the API servers.
+- Ansible's inventory now has two groups: `api_servers` and `dub_workers`. `bootstrap.yml` (secrets + runner) covers both; `dub-worker.yml` only workers. The `vms` output shows each VM's `role` and its bootstrap command.
+- Built and tested: `terraform apply` created `dub-worker-1` (10.97.0.149 at the time) in about 5 minutes; `ansible-playbook dub-worker.yml` then installed the tools and Piper spoke its test sentence. Disk after: 4.1 GB used of 14 GB; the idle VM uses ~0.4 GB of its 2 GB. Not done yet (chunk 4): its `.env`, its deploy runner, and the app itself.
+- Start and stop it like the others: `multipass start dub-worker-1` / `multipass stop dub-worker-1`.
 
 ## Starting and stopping
 

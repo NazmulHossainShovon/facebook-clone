@@ -10,8 +10,8 @@
 # Safe to run any number of times: each task checks first and only changes what's wrong.
 # (Replaced the old deploy/scripts/bootstrap-vm.sh shell script.)
 
-- name: Give the API servers their secrets
-  hosts: api_servers
+- name: Give the API servers and dub workers their secrets
+  hosts: api_servers:dub_workers
   vars:
     github_repo: NazmulHossainShovon/facebook-clone
     runner_dir: /home/ubuntu/actions-runner

@@ -1,5 +1,6 @@
-# The "EC2 instances": one Multipass VM per entry in var.vms, all built from the same recipe,
-# deploy/cloud-init/api-server.yaml.tftpl.
+# The "EC2 instances": one Multipass VM per entry in var.vms (web API servers, behind the load
+# balancer) and var.dub_workers (run dubs only, not in the load balancer). All are built from the
+# same recipe, deploy/cloud-init/api-server.yaml.tftpl; Ansible's dub-worker.yml adds the dub tools.
 #
 #   terraform plan -out=vm.tfplan && terraform apply vm.tfplan   # create (about 4-5 minutes per VM)
 #   terraform destroy                                            # delete them all for good
@@ -15,6 +16,20 @@ variable "vms" {
     "api-server"   = "vm-1"
     "api-server-2" = "vm-2"
   }
+}
+
+variable "dub_workers" {
+  description = "Dub worker VM name => its GitHub runner label. They get no web traffic."
+  type        = map(string)
+  default = {
+    "dub-worker-1" = "worker-1"
+  }
+}
+
+variable "dub_worker_disk" {
+  description = "Workers need more room: Piper (~0.6 GB) and its voices (~1.5 GB once all are used)."
+  type        = string
+  default     = "15G"
 }
 
 variable "cpus" {
@@ -46,6 +61,14 @@ variable "ssh_public_key_path" {
 }
 
 locals {
+  # Every VM, with what differs between them
+  all_vms = merge(
+    { for name, label in var.vms : name => { label = label, role = "api", disk = var.disk } },
+    { for name, label in var.dub_workers : name => { label = label, role = "dub-worker", disk = var.dub_worker_disk } },
+  )
+  api_names    = sort(keys(var.vms))
+  worker_names = sort(keys(var.dub_workers))
+
   repo_root    = abspath("${path.module}/../../..")
   rendered_dir = "${abspath(path.module)}/rendered"
 
@@ -59,7 +82,7 @@ locals {
 # Multipass only accepts a file path for cloud-init. It's a snap and can't read /tmp,
 # so the file goes inside the project (git-ignored: it's generated).
 resource "local_file" "cloud_init" {
-  for_each = var.vms
+  for_each = local.all_vms
 
   filename        = "${local.rendered_dir}/${each.key}.cloud-init.yaml"
   content         = local.cloud_init
@@ -69,7 +92,7 @@ resource "local_file" "cloud_init" {
 # The VMs. terraform_data is Terraform's built-in "a thing with a lifecycle" resource:
 # the create provisioner runs `multipass launch`, the destroy provisioner `multipass delete`.
 resource "terraform_data" "vm" {
-  for_each = var.vms
+  for_each = local.all_vms
 
   # Everything that defines a VM. If any of it changes, including the cloud-init content,
   # Terraform replaces that VM (destroy, then create). cloud-init only runs on the first boot,
@@ -79,7 +102,7 @@ resource "terraform_data" "vm" {
     image          = var.image
     cpus           = var.cpus
     memory         = var.memory
-    disk           = var.disk
+    disk           = each.value.disk
     cloud_init_sha = local_file.cloud_init[each.key].content_sha256
   }
 
@@ -94,7 +117,7 @@ resource "terraform_data" "vm" {
     command     = <<-EOT
       set -eu
       multipass launch '${var.image}' --name '${each.key}' --cpus ${var.cpus} \
-        --memory '${var.memory}' --disk '${var.disk}' \
+        --memory '${var.memory}' --disk '${each.value.disk}' \
         --cloud-init '${local_file.cloud_init[each.key].filename}' --timeout 900
       multipass info '${each.key}' --format json > '${self.input.info_file}'
 
@@ -139,7 +162,7 @@ moved {
 # Read back what Multipass reports about each VM (written by the create step above).
 # depends_on makes Terraform wait until the VM exists before reading.
 data "local_file" "vm_info" {
-  for_each = var.vms
+  for_each = local.all_vms
 
   filename   = terraform_data.vm[each.key].output.info_file
   depends_on = [terraform_data.vm]
@@ -172,12 +195,13 @@ resource "local_file" "lb_upstreams" {
 locals {
   # name => current IP, as Multipass reported it when the VM was created
   vm_ips = {
-    for name in keys(var.vms) :
+    for name in keys(local.all_vms) :
     name => jsondecode(data.local_file.vm_info[name].content).info[name].ipv4[0]
   }
 
+  # Only the web API servers: dub workers get no web traffic
   lb_server_lines = join("\n", [
-    for name in sort(keys(var.vms)) :
+    for name in local.api_names :
     "  server ${local.vm_ips[name]}:80 max_fails=2 fail_timeout=10s; # ${name}"
   ])
 }
@@ -187,18 +211,19 @@ locals {
 resource "local_file" "ansible_inventory" {
   filename        = "${local.rendered_dir}/ansible/hosts.yml"
   file_permission = "0644"
+  # Two groups: api_servers (web) and dub_workers. bootstrap.yml covers both, dub-worker.yml only workers.
   content = yamlencode({
-    api_servers = {
+    all = {
       vars = {
         ansible_user                 = "ubuntu"
         ansible_ssh_private_key_file = "~/.ssh/fb-practice"
       }
-      hosts = {
-        for name, label in var.vms : name => {
-          ansible_host = local.vm_ips[name]
-          runner_label = label
-        }
-      }
+    }
+    api_servers = {
+      hosts = { for name in local.api_names : name => { ansible_host = local.vm_ips[name], runner_label = var.vms[name] } }
+    }
+    dub_workers = {
+      hosts = { for name in local.worker_names : name => { ansible_host = local.vm_ips[name], runner_label = var.dub_workers[name] } }
     }
   })
 }
@@ -206,10 +231,11 @@ resource "local_file" "ansible_inventory" {
 output "vms" {
   description = "Per VM: IP (as recorded when it was created; changes when it's rebuilt), SSH and bootstrap commands."
   value = {
-    for name, label in var.vms : name => {
+    for name, vm in local.all_vms : name => {
+      role      = vm.role
       ipv4      = local.vm_ips[name]
       ssh       = "ssh -i ~/.ssh/fb-practice ubuntu@${local.vm_ips[name]}"
-      bootstrap = "cd deploy/ansible && ansible-playbook bootstrap.yml --limit ${name}"
+      bootstrap = vm.role == "dub-worker" ? "cd deploy/ansible && ansible-playbook bootstrap.yml dub-worker.yml --limit ${name}" : "cd deploy/ansible && ansible-playbook bootstrap.yml --limit ${name}"
     }
   }
 }
