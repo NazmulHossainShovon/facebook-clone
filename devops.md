@@ -51,7 +51,7 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done |
 | 7 | Load balancer: one address in front of both VMs | ✅ done |
 | 8 | Ansible: secrets and server fixes from a re-runnable playbook | ✅ done |
-| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | 🚧 chunk 1 of 5 done |
+| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | 🚧 chunks 1–2 of 5 done |
 
 ### Step 1: production Docker image
 
@@ -309,12 +309,20 @@ Plan: **3 VMs** (about 77–80% of laptop RAM). A 4th worker only as a short tes
 | Chunk | What | Status |
 |---|---|---|
 | 1 | `DUB_WORKER=off` switch for web-only servers; `DUB_TOTAL_SLOTS` for the wait estimate | ✅ done |
-| 2 | Worker VM recipe: ffmpeg, Python, Piper | ⏳ |
+| 2 | Worker VM recipe: `deploy/ansible/dub-worker.yml` installs ffmpeg, Python and Piper | ✅ done |
 | 3 | Terraform: add `dub-worker-1`, kept out of the load balancer's list | ⏳ |
 | 4 | Wiring: VMs reach the file storage (SeaweedFS), Gemini/Groq keys in the vault | ⏳ |
 | 5 | Test: many dubs, stop a worker mid-dub, measure dubs/hour and RAM | ⏳ |
 
 Chunk 1 test: a web-only backend (port 4000, `DUB_WORKER=off`) saved a dub; a second backend (port 4001, worker on) picked it up 1.4 s later and finished it. The web server never ran any dub work.
+
+**Chunk 2: the worker's tools** (`deploy/ansible/dub-worker.yml`, for the `dub_workers` group)
+- Installs ffmpeg and Python's venv tool, then Piper 1.9.1 in **`/opt/piper`**. Not in `~/app`: every deploy runs `rsync --delete` there and would wipe it.
+- Ends by **speaking a test sentence** and checking the WAV file, so a broken install fails in Ansible, not in a user's dub.
+- It's an Ansible playbook, not part of the cloud-init recipe: changing the recipe would rebuild both API VMs, and the playbook can be re-run to fix a worker.
+- Tested on a throwaway VM (`multipass launch` + our SSH key): the first run took about 11 minutes (mostly ffmpeg's packages), and a second run changed nothing in 6 s. Piper takes 560 MB, and voices download on first use (~60 MB each, ~1.5 GB for all): the worker VM should get a 15G disk instead of 10G.
+- Lesson: Multipass (a snap) can't read files in `/tmp`; pass cloud-init on stdin with `--cloud-init -`.
+- For chunk 4: the worker's `.env` needs `PIPER_PYTHON=/opt/piper/venv/bin/python` and `PIPER_VOICES_DIR=/opt/piper/voices`, and the deploy must also ship `backend/scripts/dub_tts.py` (today it only ships `build/`).
 
 ## Starting and stopping
 

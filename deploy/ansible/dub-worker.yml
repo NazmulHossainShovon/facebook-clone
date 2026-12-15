@@ -1,0 +1,89 @@
+# Turns a VM into a dub worker: installs what dubbing needs besides Node.
+#   - ffmpeg (reads videos, mixes the new voice track)
+#   - Python + Piper text to speech, in /opt/piper (outside ~/app, because every deploy
+#     runs rsync --delete on ~/app and would wipe it)
+# Then it speaks one test sentence, so a broken install fails here and not in a user's dub.
+#
+#   cd deploy/ansible
+#   ansible-playbook dub-worker.yml --check   # dry run
+#   ansible-playbook dub-worker.yml           # every VM in the dub_workers group
+#
+# Safe to run any number of times. The app finds Piper through PIPER_PYTHON and
+# PIPER_VOICES_DIR in its .env (see piper_python / piper_voices_dir below).
+
+- name: Install the dub tools
+  hosts: dub_workers
+  vars:
+    piper_version: "1.9.1" # same as backend/scripts/setup-dub.sh
+    piper_dir: /opt/piper
+    piper_python: "{{ piper_dir }}/venv/bin/python"
+    # Voices download from Hugging Face the first time a language is used (~60 MB each,
+    # ~1.5 GB for all of them), so this folder grows over time.
+    piper_voices_dir: "{{ piper_dir }}/voices"
+    test_voice: en_US-lessac-medium
+
+  tasks:
+    - name: ffmpeg and Python's venv tool are installed
+      ansible.builtin.apt:
+        name:
+          - ffmpeg
+          - python3-venv
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      become: true
+
+    - name: The Piper folders exist and belong to the app's user
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0755"
+      loop:
+        - "{{ piper_dir }}"
+        - "{{ piper_voices_dir }}"
+      become: true
+
+    - name: Piper is installed in its own Python environment
+      # pip only installs when the pinned version isn't there yet
+      ansible.builtin.pip:
+        name: "piper-tts[ja]=={{ piper_version }}"
+        virtualenv: "{{ piper_dir }}/venv"
+        virtualenv_command: python3 -m venv
+
+    - name: The text to speech script is there for the self-test
+      # The app uses its own copy (~/app/scripts/dub_tts.py, shipped by the deploy);
+      # this one only lets the next task check Piper before the app is deployed.
+      ansible.builtin.copy:
+        src: ../../backend/scripts/dub_tts.py
+        dest: "{{ piper_dir }}/dub_tts.py"
+        mode: "0644"
+
+    - name: Piper can speak (also downloads the English test voice once)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        out=$(mktemp -d)
+        echo '{"voice": "{{ test_voice }}", "speaker": null, "voicesDir": "{{ piper_voices_dir }}",
+               "items": [{"text": "The dub worker is ready.", "out": "'"$out"'/test.wav"}]}' \
+          | {{ piper_python }} -I {{ piper_dir }}/dub_tts.py
+        # A real WAV file of more than a few KB means speech was made
+        size=$(stat -c %s "$out/test.wav"); rm -rf "$out"
+        test "$size" -gt 20000
+        echo "spoke $size bytes"
+      args:
+        executable: /bin/bash
+      register: speech
+      changed_when: false
+
+    - name: ffmpeg runs
+      ansible.builtin.command: ffmpeg -hide_banner -version
+      register: ffmpeg_version
+      changed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "{{ speech.stdout_lines | last }}"
+          - "{{ ffmpeg_version.stdout_lines | first }}"
+          - "Put in the worker's .env: PIPER_PYTHON={{ piper_python }} PIPER_VOICES_DIR={{ piper_voices_dir }}"
