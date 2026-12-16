@@ -51,7 +51,7 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done |
 | 7 | Load balancer: one address in front of both VMs | ✅ done |
 | 8 | Ansible: secrets and server fixes from a re-runnable playbook | ✅ done |
-| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | 🚧 chunks 1–3 of 5 done |
+| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | 🚧 chunks 1–4 of 5 done |
 
 ### Step 1: production Docker image
 
@@ -311,7 +311,7 @@ Plan: **3 VMs** (about 77–80% of laptop RAM). A 4th worker only as a short tes
 | 1 | `DUB_WORKER=off` switch for web-only servers; `DUB_TOTAL_SLOTS` for the wait estimate | ✅ done |
 | 2 | Worker VM recipe: `deploy/ansible/dub-worker.yml` installs ffmpeg, Python and Piper | ✅ done |
 | 3 | Terraform: `dub-worker-1` (15G disk), kept out of the load balancer's list | ✅ done |
-| 4 | Wiring: VMs reach the file storage (SeaweedFS), Gemini/Groq keys in the vault | ⏳ |
+| 4 | Wiring: per-role `.env`, worker deploys, storage bucket, Gemini key | ✅ done |
 | 5 | Test: many dubs, stop a worker mid-dub, measure dubs/hour and RAM | ⏳ |
 
 Chunk 1 test: a web-only backend (port 4000, `DUB_WORKER=off`) saved a dub; a second backend (port 4001, worker on) picked it up 1.4 s later and finished it. The web server never ran any dub work.
@@ -332,12 +332,25 @@ Chunk 1 test: a web-only backend (port 4000, `DUB_WORKER=off`) saved a dub; a se
 - Built and tested: `terraform apply` created `dub-worker-1` (10.97.0.149 at the time) in about 5 minutes; `ansible-playbook dub-worker.yml` then installed the tools and Piper spoke its test sentence. Disk after: 4.1 GB used of 14 GB; the idle VM uses ~0.4 GB of its 2 GB. Not done yet (chunk 4): its `.env`, its deploy runner, and the app itself.
 - Start and stop it like the others: `multipass start dub-worker-1` / `multipass stop dub-worker-1`.
 
+**Chunk 4: wiring**
+- **Storage stays LocalStack** on the VMs (it plays S3 there). The dub code works with any S3-style storage, so SeaweedFS is only for laptop dev mode. The vault was missing `STORAGE_BUCKET=fb-clone-uploads`: the backend has no bucket default in production, so any deploy since dub moved storage would have crashed on start. Added.
+- **Each group gets its own lines in `.env`.** `bootstrap.yml` writes the shared `files/vm.env.vault`, then `app_env_extra` from `deploy/ansible/group_vars/<group>.yml`:
+  - `api_servers`: `DUB_WORKER=off`, `DUB_TOTAL_SLOTS=2` (2 slots × 1 worker; raise it when you add workers)
+  - `dub_workers`: `DUB_CONCURRENCY=2`, `PIPER_PYTHON`, `PIPER_VOICES_DIR`
+- **The Gemini key is not in the vault.** This repo is public, and the vault only guards practice secrets. Workers get real outside keys from `deploy/ansible/files/dub-keys.env` (git-ignored, chmod 600), made from your dev settings:
+  ```bash
+  grep -E '^(GEMINI_API_KEY|GROQ_API_KEY)=' backend/.env > deploy/ansible/files/dub-keys.env
+  chmod 600 deploy/ansible/files/dub-keys.env
+  ```
+- **Deploys reach the worker:** the workflow's matrix is now `vm-1, vm-2, worker-1`, and the release also ships `backend/scripts/dub_tts.py` (the worker runs it with Piper). `bootstrap.yml` registered the worker's runner (label `worker-1`).
+- **Tested end to end** (3 VMs + stack ≈ 69% laptop RAM): sign-up and the dub request went through the load balancer to a web VM; the upload went straight to LocalStack; the worker VM picked the dub up 2.1 s later and finished a 9 s video in 34 s (27 s of it was downloading the French voice on first use). Status checks alternated between both web VMs, the dubbed video downloaded and played, and neither web VM ran any dub work. The worker got this first deploy by hand (same steps as the workflow), because the workflow change wasn't pushed yet.
+
 ## Starting and stopping
 
 **Start everything** (in about this order):
 ```bash
 export DOCKER_API_VERSION=1.44   # this machine's Docker Compose (v2.3.3) is older than Docker 29 accepts
-multipass start api-server api-server-2   # check the IPs with: multipass list
+multipass start api-server api-server-2 dub-worker-1   # check the IPs with: multipass list
 docker compose -f docker-compose.local-aws.yaml up -d --no-deps localstack mongo redis
 terraform -chdir=deploy/terraform/local apply   # recreate the bucket (LocalStack forgets on restart)
 terraform -chdir=deploy/terraform/vm output vms # current IPs (they can change)
@@ -348,7 +361,7 @@ curl -I http://127.0.0.1:8080/                  # the app (each VM starts it by 
 
 **Stop everything** (frees about 2–3 GB of RAM):
 ```bash
-multipass stop api-server api-server-2   # or delete them for good: terraform destroy in deploy/terraform/vm
+multipass stop api-server api-server-2 dub-worker-1   # or delete them for good: terraform destroy in deploy/terraform/vm
 docker stop la-lb la-localstack la-mongo la-redis la-api
 sudo snap stop multipass   # optional: Multipass's own service uses ~335 MB
 ```
@@ -372,7 +385,7 @@ docker exec la-localstack awslocal s3 ls s3://fb-clone-uploads --recursive
 
 | Part | Typical RAM |
 |---|---|
-| Each VM (capped at 2 GB) | ~0.5 GB used inside; two VMs take the laptop from ~57% to ~70% |
+| Each VM (capped at 2 GB) | ~0.5 GB used inside; two VMs take the laptop from ~57% to ~70%; all three plus the stack ~69% from a 46% start |
 | LocalStack | ~0.4 GB (cap 1 GB) |
 | Mongo + Redis | ~0.12 GB |
 | Docker image build | peaks ~2.5 GB (capped at 3 GB) |

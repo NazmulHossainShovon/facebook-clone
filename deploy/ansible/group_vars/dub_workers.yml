@@ -1,0 +1,7 @@
+# Settings added to the dub workers' .env by bootstrap.yml (after the shared vm.env.vault).
+# Their real outside keys (Gemini) come from files/dub-keys.env: see bootstrap.yml.
+app_env_extra:
+  DUB_CONCURRENCY: "2"
+  # Installed by dub-worker.yml, outside ~/app so deploys don't wipe it
+  PIPER_PYTHON: /opt/piper/venv/bin/python
+  PIPER_VOICES_DIR: /opt/piper/voices

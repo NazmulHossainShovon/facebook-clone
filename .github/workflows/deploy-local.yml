@@ -89,15 +89,16 @@ jobs:
             backend/openapi
             backend/package.json
             backend/package-lock.json
+            backend/scripts/dub_tts.py
 
   deploy:
-    # One deploy job per VM. Each VM's runner has its own label (vm-1, vm-2), so every server
-    # gets the release. With only "local-vm", one random free runner would take the single job.
+    # One deploy job per VM. Each VM's runner has its own label (vm-1, vm-2, worker-1), so every
+    # server gets the release. The dub worker runs the same app; its .env makes it run dubs. With only "local-vm", one random free runner would take the single job.
     name: Deploy to ${{ matrix.vm }} (runner inside the VM)
     needs: build-and-test
     strategy:
       matrix:
-        vm: [vm-1, vm-2]
+        vm: [vm-1, vm-2, worker-1]
       fail-fast: false # one broken server shouldn't stop the other from updating
     runs-on: [self-hosted, local-vm, "${{ matrix.vm }}"]
     environment: local-vm

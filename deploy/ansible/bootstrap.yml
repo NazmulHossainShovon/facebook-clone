@@ -19,13 +19,26 @@
 
   tasks:
     - name: The app's settings are in place
-      # copy decrypts vault files by itself, using the password file from ansible.cfg
+      # Three parts, in order:
+      #   1. files/vm.env.vault: shared by every server (the file lookup decrypts it)
+      #   2. app_env_extra from group_vars/<group>.yml: what differs between web servers and workers
+      #   3. dub workers only: files/dub-keys.env, real outside keys (Gemini). It's git-ignored and
+      #      NOT in the vault, because this repo is public. Make it from backend/.env (see devops.md).
       ansible.builtin.copy:
-        src: files/vm.env.vault
+        content: |
+          {{ lookup('ansible.builtin.file', 'files/vm.env.vault') }}
+          # ---- added by bootstrap.yml for the {{ group_names | join(', ') }} group ----
+          {% for name, value in (app_env_extra | default({})).items() %}
+          {{ name }}={{ value }}
+          {% endfor %}
+          {% if 'dub_workers' in group_names and (playbook_dir ~ '/files/dub-keys.env') is file %}
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/dub-keys.env') }}
+          {% endif %}
         dest: /home/ubuntu/app/.env
         owner: ubuntu
         group: ubuntu
         mode: "0600"
+      no_log: true # the content is secret
       notify: Restart the app
 
     - name: Check whether the deploy runner is already registered
