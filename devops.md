@@ -51,7 +51,7 @@ Laptop (Docker): MongoDB · Redis · LocalStack (S3)   ← not reachable from Wi
 | 6 | Server as code: rebuild a VM with one command (cloud-init + Terraform) | ✅ done |
 | 7 | Load balancer: one address in front of both VMs | ✅ done |
 | 8 | Ansible: secrets and server fixes from a re-runnable playbook | ✅ done |
-| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | 🚧 chunks 1–4 of 5 done |
+| 9 | Dub workers: web VMs behind the load balancer, dubs on their own VM | ✅ done (load-tested) |
 
 ### Step 1: production Docker image
 
@@ -293,7 +293,7 @@ Lessons learned:
 
 ---
 
-### Step 9: dub workers on their own VM (in progress)
+### Step 9: dub workers on their own VM
 
 Dubs are slow and heavy (ffmpeg, Piper, waiting on Gemini); web requests are small and fast. Real setups keep them apart, so a busy dub never slows the website. Jobs already wait in MongoDB and are claimed atomically, so adding capacity means adding worker VMs. They don't need to talk to each other.
 
@@ -312,7 +312,7 @@ Plan: **3 VMs** (about 77–80% of laptop RAM). A 4th worker only as a short tes
 | 2 | Worker VM recipe: `deploy/ansible/dub-worker.yml` installs ffmpeg, Python and Piper | ✅ done |
 | 3 | Terraform: `dub-worker-1` (15G disk), kept out of the load balancer's list | ✅ done |
 | 4 | Wiring: per-role `.env`, worker deploys, storage bucket, Gemini key | ✅ done |
-| 5 | Test: many dubs, stop a worker mid-dub, measure dubs/hour and RAM | ⏳ |
+| 5 | Test: many dubs, crash the worker mid-dub, measure dubs/hour and RAM | ✅ done |
 
 Chunk 1 test: a web-only backend (port 4000, `DUB_WORKER=off`) saved a dub; a second backend (port 4001, worker on) picked it up 1.4 s later and finished it. The web server never ran any dub work.
 
@@ -344,6 +344,21 @@ Chunk 1 test: a web-only backend (port 4000, `DUB_WORKER=off`) saved a dub; a se
   ```
 - **Deploys reach the worker:** the workflow's matrix is now `vm-1, vm-2, worker-1`, and the release also ships `backend/scripts/dub_tts.py` (the worker runs it with Piper). `bootstrap.yml` registered the worker's runner (label `worker-1`).
 - **Tested end to end** (3 VMs + stack ≈ 69% laptop RAM): sign-up and the dub request went through the load balancer to a web VM; the upload went straight to LocalStack; the worker VM picked the dub up 2.1 s later and finished a 9 s video in 34 s (27 s of it was downloading the French voice on first use). Status checks alternated between both web VMs, the dubbed video downloaded and played, and neither web VM ran any dub work. The worker got this first deploy by hand (same steps as the workflow), because the workflow change wasn't pushed yet.
+
+**Chunk 5: load test** (1 worker, 2 dubs at a time, French; the first GitHub deploy to `worker-1` went green)
+
+| Test | Dubs | Result |
+|---|---|---|
+| 9 s video, 6 users × 2, all sent at once | 12/12 done in 203 s | **~212 dubs/hour**; runs 6–10 s, one 166 s (waiting on Gemini); queue wait avg 36 s |
+| 41 s video, 3 users × 2, all sent at once | 6/6 done in 74 s | **~294 dubs/hour, ~203 video-minutes/hour**; runs 17–26 s; queue wait avg 25 s |
+| Kill the worker's app (`kill -9`) mid-dub | 1 | pm2 restarted it; after the 90 s heartbeat window the job was refunded, queued again and retried: **done after 116 s, charged once** |
+
+What the numbers say:
+- **The ceiling is Gemini's free tier, not our servers.** It allows 15 requests a minute per model (plus a daily cap), and each dub makes 2 (transcribe + translate). The worker log showed `429 ... limit: 15` and "retry in 59s". In theory that's at most ~7 dubs a minute.
+- **One worker was nowhere near full:** load at most 1.4 on 2 CPUs, RAM at most 1.4 GB of 2 GB (with 2 dubs of 41 s at once). Laptop RAM peaked at 74% with everything running.
+- **So a second worker wouldn't help yet**: it would only wait on Gemini too. It starts to pay off with a higher Gemini limit or with long videos, where Piper and ffmpeg take most of the time. Adding one is a line in `dub_workers` + raising `DUB_TOTAL_SLOTS` on the web servers.
+- **Crash recovery costs ~90 s** of waiting (the stale-heartbeat window) before the retry starts.
+- Small leftover: a crash leaves that dub's temp folder (`/tmp/dub-*`, a few MB) until the VM reboots. No processes were left behind.
 
 ## Starting and stopping
 
@@ -410,4 +425,5 @@ Heavy commands run under `~/.local/bin/memcap` or with Docker memory caps.
 - `deploy/vm.env` (plaintext, git-ignored) is now only a leftover copy: the vault is the source of truth. Delete it once you've backed up `.vault-pass`.
 - The cloud-init recipe's comments still say `README.md` (now `devops.md`). Fix it with the next real recipe change: any edit to that file rebuilds both VMs.
 - Rolling updates with Ansible (`serial: 1`): update one VM at a time while the load balancer serves from the other.
+- Dub worker: delete stale `/tmp/dub-*` folders (older than the 15 min time limit) when the worker starts, so a crash doesn't leave them until reboot.
 - `terraform destroy` leaves the old runner listed as offline on GitHub (re-registering with `--replace` reuses the name). Remove it in the destroy step.
