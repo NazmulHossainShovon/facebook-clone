@@ -166,7 +166,26 @@ export default function ReelMaker() {
     setTimeout(() => setCopied((k) => (k === key ? null : k)), 1500);
   };
   const copy = async (text: string, key: string) => {
-    await navigator.clipboard.writeText(text);
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // navigator.clipboard only exists on https or localhost. On a phone
+      // testing the dev server over Wi-Fi (plain http), fall back to the
+      // older copy command.
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      if (!ok) {
+        setError('Could not copy. Long-press the text to copy it instead.');
+        return;
+      }
+    }
     flash(key);
   };
 
