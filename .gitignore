@@ -18,3 +18,5 @@ dist
 deploy/terraform/vm/rendered/
 deploy/vm.env
 deploy/ansible/.vault-pass
+.vercel
+.env*.local
