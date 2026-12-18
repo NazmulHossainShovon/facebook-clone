@@ -36,6 +36,14 @@ interface Card {
   voiceError?: string;
 }
 
+interface VideoResult {
+  url: string;
+  downloadUrl: string;
+  fileName: string;
+  seconds: number;
+  local: boolean; // true when the video is held in phone memory, not online
+}
+
 interface VoiceSettings {
   prompt: string;
   voiceName: string;
@@ -87,7 +95,13 @@ export default function ReelMaker() {
   const [pasted, setPasted] = useState('');
   const [voicesBusy, setVoicesBusy] = useState(false);
   const [buildStatus, setBuildStatus] = useState('');
-  const [video, setVideo] = useState<{ url: string; downloadUrl: string; seconds: number } | null>(null);
+  const [video, setVideoState] = useState<VideoResult | null>(null);
+  // Free the phone memory held by a previous video when it is replaced.
+  const setVideo = (next: VideoResult | null) =>
+    setVideoState((prev) => {
+      if (prev?.local && prev.url !== next?.url) URL.revokeObjectURL(prev.url);
+      return next;
+    });
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
@@ -328,7 +342,24 @@ export default function ReelMaker() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error?.message ?? `Video build failed (${res.status})`);
-      setVideo({ url: data.videoUrl, downloadUrl: data.downloadUrl, seconds: data.totalSeconds });
+      // Pull the video onto the phone, then delete it from Blob storage so
+      // nothing is left behind. If that fails, fall back to the online link
+      // (the server deletes leftovers after a day anyway).
+      setBuildStatus('Saving video to this phone…');
+      const name = `reel-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.mp4`;
+      try {
+        const vr = await fetch(data.videoUrl);
+        if (!vr.ok) throw new Error(`Video fetch failed (${vr.status})`);
+        const local = URL.createObjectURL(await vr.blob());
+        setVideo({ url: local, downloadUrl: local, fileName: name, seconds: data.totalSeconds, local: true });
+        fetch('/api/delete-video', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: data.videoUrl }),
+        }).catch(() => {});
+      } catch {
+        setVideo({ url: data.videoUrl, downloadUrl: data.downloadUrl, fileName: name, seconds: data.totalSeconds, local: false });
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -639,10 +670,14 @@ export default function ReelMaker() {
               {video && (
                 <div className="space-y-3">
                   <video src={video.url} controls playsInline className="w-full max-w-xs mx-auto rounded-xl bg-black" />
-                  <a href={video.downloadUrl} className={`${btnPrimary} w-full bg-emerald-600 hover:bg-emerald-500`}>
+                  <a href={video.downloadUrl} download={video.fileName} className={`${btnPrimary} w-full bg-emerald-600 hover:bg-emerald-500`}>
                     Download MP4 ({Math.round(video.seconds)} s)
                   </a>
-                  <p className="text-xs text-slate-500 text-center">The video link expires after about a day.</p>
+                  <p className="text-xs text-slate-500 text-center">
+                    {video.local
+                      ? 'The video is only on this phone now. Download it before closing this page.'
+                      : 'The video link expires after about a day.'}
+                  </p>
                 </div>
               )}
             </section>
