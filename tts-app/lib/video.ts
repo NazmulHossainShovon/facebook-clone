@@ -85,11 +85,15 @@ export async function buildVideo(scenes: Scene[], workDir: string): Promise<Buil
     elapsed += durations[i];
     const frameCount = Math.max(1, Math.round(elapsed * FPS) - startFrame);
     const clipPath = path.join(workDir, `clip-${i}.mp4`);
+    // Decode the image once and repeat that frame with the loop filter.
+    // (Looping the input instead re-decodes the JPEG for every frame, which
+    // made 40+ scene videos run past Vercel's 5 minute limit.)
     await runFfmpeg([
-      '-loop', '1', '-framerate', String(FPS), '-i', frames[i],
+      '-framerate', String(FPS), '-i', frames[i],
+      '-vf', `format=yuv420p,loop=loop=${frameCount - 1}:size=1:start=0`,
       '-frames:v', String(frameCount),
-      '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'stillimage', '-crf', '23',
-      '-pix_fmt', 'yuv420p', '-r', String(FPS),
+      '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-crf', '23',
+      '-r', String(FPS),
       clipPath,
     ]);
     clipLines.push(`file '${clipPath}'`);

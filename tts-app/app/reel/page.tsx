@@ -313,8 +313,18 @@ export default function ReelMaker() {
       const total = cards.length * 2;
       let done = 0;
       setBuildStatus(`Uploading 0 / ${total}`);
+      // Retry each file a few times: with 80+ uploads on a phone connection,
+      // one dropped request should not fail the whole video.
       const send = async (path: string, body: Blob) => {
-        const r = await upload(path, body, { access: 'public', handleUploadUrl: '/api/blob-upload' });
+        let r: Awaited<ReturnType<typeof upload>> | undefined;
+        for (let attempt = 1; !r; attempt++) {
+          try {
+            r = await upload(path, body, { access: 'public', handleUploadUrl: '/api/blob-upload' });
+          } catch (e) {
+            if (attempt >= 3) throw new Error(`Upload of ${path.split('/').pop()} failed: ${e instanceof Error ? e.message : e}`);
+            await new Promise((ok) => setTimeout(ok, 1500 * attempt));
+          }
+        }
         done++;
         setBuildStatus(`Uploading ${done} / ${total}`);
         return r.url;

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { promises as fs } from 'node:fs';
+import { promises as fs, createReadStream } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { put, del } from '@vercel/blob';
@@ -65,11 +65,14 @@ export async function POST(req: Request) {
     const downloadedAt = Date.now();
 
     const result = await buildVideo(scenes, workDir);
-    const video = await fs.readFile(result.outputPath);
-    const blob = await put(`videos/reel-${Date.now()}.mp4`, video, {
+    // Stream the file in parts (multipart retries failed parts), instead of
+    // holding the whole video in memory and sending it in one request.
+    const { size: sizeBytes } = await fs.stat(result.outputPath);
+    const blob = await put(`videos/reel-${Date.now()}.mp4`, createReadStream(result.outputPath), {
       access: 'public',
       contentType: 'video/mp4',
       addRandomSuffix: true,
+      multipart: true,
     });
 
     // The inputs are no longer needed; free the storage.
@@ -81,7 +84,7 @@ export async function POST(req: Request) {
       success: true,
       videoUrl: blob.url,
       downloadUrl: blob.downloadUrl,
-      sizeBytes: video.length,
+      sizeBytes,
       durations: result.durations,
       totalSeconds: result.durations.reduce((a, b) => a + b, 0),
       timings: {
