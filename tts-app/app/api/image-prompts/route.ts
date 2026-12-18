@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
 import { buildInstruction } from '@/lib/prompts';
+import { getGoogleAccessToken } from '@/lib/auth';
 
 export const maxDuration = 60;
 
-// Uses the Gemini API free tier (a Google AI Studio key), not Vertex AI.
+// Same model on both the free Gemini API and Vertex AI.
 const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
 export async function POST(req: Request) {
@@ -15,29 +16,53 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: { message: 'Send between 1 and 100 parts' } }, { status: 400 });
   }
 
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) {
-    return NextResponse.json(
-      { error: { code: 'NO_KEY', message: 'GEMINI_API_KEY is not set on the server' } },
-      { status: 501 },
-    );
-  }
-
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: buildInstruction(parts, style) }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: { type: 'ARRAY', items: { type: 'STRING' } },
-          temperature: 0.7,
-        },
-      }),
+  const request = JSON.stringify({
+    contents: [{ role: 'user', parts: [{ text: buildInstruction(parts, style) }] }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: { type: 'ARRAY', items: { type: 'STRING' } },
+      temperature: 0.7,
     },
-  );
+  });
+
+  // 1) A Google AI Studio key uses the free tier.
+  // 2) Otherwise, Vertex AI with the same Google login the voices use
+  //    (billed to that Google Cloud project; well under 1 cent per video).
+  const key = process.env.GEMINI_API_KEY;
+  let res: Response;
+  try {
+    if (key) {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: request,
+      });
+    } else {
+      const project = process.env.GOOGLE_CLOUD_PROJECT;
+      if (!project) {
+        return NextResponse.json(
+          { error: { code: 'NO_KEY', message: 'Set GEMINI_API_KEY or GOOGLE_CLOUD_PROJECT on the server' } },
+          { status: 501 },
+        );
+      }
+      const token = await getGoogleAccessToken();
+      res = await fetch(
+        `https://aiplatform.googleapis.com/v1/projects/${project}/locations/global/publishers/google/models/${MODEL}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+            'x-goog-user-project': project,
+          },
+          body: request,
+        },
+      );
+    }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : 'Could not reach Gemini';
+    return NextResponse.json({ error: { message } }, { status: 502 });
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     return NextResponse.json(

@@ -10,6 +10,7 @@ export function buildInstruction(parts: string[], style: string) {
     'Rules:',
     '- Write each prompt in English, 1–3 sentences, describing one clear scene that matches what that part says.',
     '- Keep people, places and look consistent across all prompts so the images feel like one video.',
+    '- Each prompt is used on its own in an image generator, so never refer to other prompts (no "the same woman", "as before", "previous scene"). Instead repeat the full description of any recurring person (age, look, clothes) in every prompt where they appear.',
     '- Vertical 9:16 composition. No text, letters, captions or watermarks in the image.',
     `- Visual style for every image: ${style}`,
     '',
