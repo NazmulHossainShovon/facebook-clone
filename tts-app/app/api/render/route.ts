@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { put, del } from '@vercel/blob';
 import { buildVideo } from '@/lib/video';
+import { deleteOldBlobs } from '@/lib/cleanup';
 
 // Vercel's free plan allows up to 300 seconds.
 export const maxDuration = 300;
@@ -49,6 +50,8 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: { message: 'Every item needs a Vercel Blob imageUrl and audioUrl' } }, { status: 400 });
   }
 
+  // Runs alongside the build; awaited before responding.
+  const cleanup = deleteOldBlobs();
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'render-'));
   try {
     const scenes = await Promise.all(
@@ -92,6 +95,6 @@ export async function POST(req: Request) {
     const message = error instanceof Error ? error.message : 'Render failed';
     return NextResponse.json({ error: { message } }, { status: 500 });
   } finally {
-    await fs.rm(workDir, { recursive: true, force: true });
+    await Promise.all([cleanup, fs.rm(workDir, { recursive: true, force: true })]);
   }
 }
