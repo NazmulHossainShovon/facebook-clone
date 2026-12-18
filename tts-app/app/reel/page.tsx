@@ -23,7 +23,11 @@ import {
 import { splitScript, charCount } from '@/lib/split';
 import { buildInstruction, parseNumberedList } from '@/lib/prompts';
 
-const MAX_CHARS = 100;
+const DEFAULT_MAX_CHARS = 100;
+const MIN_MAX_CHARS = 20;
+const MAX_MAX_CHARS = 500;
+const clampMaxChars = (n: number) =>
+  Number.isFinite(n) ? Math.min(MAX_MAX_CHARS, Math.max(MIN_MAX_CHARS, Math.round(n))) : DEFAULT_MAX_CHARS;
 const STORAGE_KEY = 'reel-maker-v1';
 
 interface Card {
@@ -86,6 +90,9 @@ export default function ReelMaker() {
   const [script, setScript] = useState('');
   const [cards, setCards] = useState<Card[]>([]);
   const [style, setStyle] = useState(DEFAULT_STYLE);
+  // Kept as typed text so the box can be cleared while editing; clamped on use.
+  const [maxCharsInput, setMaxCharsInput] = useState(String(DEFAULT_MAX_CHARS));
+  const maxChars = maxCharsInput.trim() === '' ? DEFAULT_MAX_CHARS : clampMaxChars(Number(maxCharsInput));
   const [voice, setVoice] = useState<VoiceSettings>(DEFAULT_VOICE);
   const [showSettings, setShowSettings] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -123,6 +130,7 @@ export default function ReelMaker() {
         /* eslint-disable react-hooks/set-state-in-effect */
         setScript(saved.script ?? '');
         setStyle(saved.style ?? DEFAULT_STYLE);
+        setMaxCharsInput(String(clampMaxChars(Number(saved.maxChars ?? DEFAULT_MAX_CHARS))));
         setVoice({ ...DEFAULT_VOICE, ...saved.voice });
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
         /* eslint-enable react-hooks/set-state-in-effect */
@@ -137,9 +145,9 @@ export default function ReelMaker() {
     if (!loaded) return;
     localStorage.setItem(
       STORAGE_KEY,
-      JSON.stringify({ script, style, voice, cards: cards.map(({ text, prompt }) => ({ text, prompt })) }),
+      JSON.stringify({ script, style, voice, maxChars, cards: cards.map(({ text, prompt }) => ({ text, prompt })) }),
     );
-  }, [loaded, script, style, voice, cards]);
+  }, [loaded, script, style, voice, maxChars, cards]);
 
   // Warn before leaving if voices or images would be lost.
   const hasMedia = cards.some((c) => c.audio || c.image);
@@ -165,7 +173,8 @@ export default function ReelMaker() {
   // ---------- 1. Split ----------
   const split = () => {
     if (cards.length && !confirm('Replace the current voices with a fresh split?')) return;
-    setCards(splitScript(script, MAX_CHARS).map((text) => ({ id: newId(), text, prompt: '' })));
+    setMaxCharsInput(String(maxChars));
+    setCards(splitScript(script, maxChars).map((text) => ({ id: newId(), text, prompt: '' })));
     setVideo(null);
     setManualPrompts(false);
   };
@@ -467,6 +476,22 @@ export default function ReelMaker() {
                 />
               </label>
               <label className="space-y-1">
+                <span className="text-xs text-slate-400">
+                  Max characters per voice ({MIN_MAX_CHARS}–{MAX_MAX_CHARS})
+                </span>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={MIN_MAX_CHARS}
+                  max={MAX_MAX_CHARS}
+                  value={maxCharsInput}
+                  onChange={(e) => setMaxCharsInput(e.target.value)}
+                  onBlur={() => setMaxCharsInput(String(maxChars))}
+                  className={field}
+                />
+                <span className="text-xs text-slate-500">Used the next time you tap Split.</span>
+              </label>
+              <label className="space-y-1">
                 <span className="text-xs text-slate-400">Speaking rate ({voice.speakingRate})</span>
                 <input
                   type="range"
@@ -572,8 +597,8 @@ export default function ReelMaker() {
                       <div className="flex items-center justify-between">
                         <span className="text-sm font-semibold text-indigo-300">Voice {i + 1}</span>
                         <div className="flex items-center gap-0.5">
-                          <span className={`text-xs mr-2 ${n > MAX_CHARS ? 'text-red-400' : 'text-slate-500'}`}>
-                            {n}/{MAX_CHARS}
+                          <span className={`text-xs mr-2 ${n > maxChars ? 'text-red-400' : 'text-slate-500'}`}>
+                            {n}/{maxChars}
                           </span>
                           <button title="Split in two" onClick={() => splitCard(i)} className={iconBtn}>
                             <Scissors className="w-4 h-4" />
