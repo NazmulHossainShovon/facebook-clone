@@ -49,6 +49,11 @@ export async function POST(req: Request) {
   if (!items.every((it) => isBlobUrl(it?.imageUrl) && isBlobUrl(it?.audioUrl))) {
     return NextResponse.json({ error: { message: 'Every item needs a Vercel Blob imageUrl and audioUrl' } }, { status: 400 });
   }
+  // Optional logo for the top-right corner.
+  const logoUrl: string | undefined = body.logoUrl ?? undefined;
+  if (logoUrl !== undefined && !isBlobUrl(logoUrl)) {
+    return NextResponse.json({ error: { message: 'logoUrl must be a Vercel Blob URL' } }, { status: 400 });
+  }
 
   // Runs alongside the build; awaited before responding.
   const cleanup = deleteOldBlobs();
@@ -62,9 +67,14 @@ export async function POST(req: Request) {
         return { imagePath, audioPath };
       }),
     );
+    let logoPath: string | undefined;
+    if (logoUrl) {
+      logoPath = path.join(workDir, `logo${extOf(logoUrl, '.png')}`);
+      await download(logoUrl, logoPath);
+    }
     const downloadedAt = Date.now();
 
-    const result = await buildVideo(scenes, workDir);
+    const result = await buildVideo(scenes, workDir, logoPath);
     // Stream the file in parts (multipart retries failed parts), instead of
     // holding the whole video in memory and sending it in one request.
     const { size: sizeBytes } = await fs.stat(result.outputPath);
@@ -76,7 +86,7 @@ export async function POST(req: Request) {
     });
 
     // The inputs are no longer needed; free the storage.
-    await del(items.flatMap((it) => [it.imageUrl, it.audioUrl])).catch((e) =>
+    await del([...items.flatMap((it) => [it.imageUrl, it.audioUrl]), ...(logoUrl ? [logoUrl] : [])]).catch((e) =>
       console.error('Cleanup of inputs failed:', e),
     );
 

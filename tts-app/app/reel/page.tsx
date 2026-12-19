@@ -29,6 +29,28 @@ const MAX_MAX_CHARS = 500;
 const clampMaxChars = (n: number) =>
   Number.isFinite(n) ? Math.min(MAX_MAX_CHARS, Math.max(MIN_MAX_CHARS, Math.round(n))) : DEFAULT_MAX_CHARS;
 const STORAGE_KEY = 'reel-maker-v1';
+// The channel logo is kept on the phone (as a small PNG) so it is picked once.
+const LOGO_KEY = 'reel-maker-logo';
+const LOGO_MAX_SIDE = 512;
+
+// Shrinks a picked logo to at most LOGO_MAX_SIDE px and returns it as a PNG
+// data URL (PNG keeps a transparent background).
+async function logoToDataUrl(file: File): Promise<string> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, LOGO_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/png');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
 
 interface Card {
   id: string;
@@ -119,6 +141,8 @@ export default function ReelMaker() {
   const imageInput = useRef<HTMLInputElement>(null);
   const singleImageInput = useRef<HTMLInputElement>(null);
   const singleImageTarget = useRef<string | null>(null);
+  const logoInput = useRef<HTMLInputElement>(null);
+  const [logo, setLogo] = useState<string | null>(null);
 
   // Restore text work (script, voices' text, prompts) after a refresh.
   // Audio and images live only in memory.
@@ -135,6 +159,7 @@ export default function ReelMaker() {
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
         /* eslint-enable react-hooks/set-state-in-effect */
       }
+      setLogo(localStorage.getItem(LOGO_KEY));
     } catch {
       /* ignore broken saved state */
     }
@@ -333,12 +358,32 @@ export default function ReelMaker() {
   const voiceCount = cards.filter((c) => c.audio).length;
   const imageCount = cards.filter((c) => c.image).length;
 
+  const pickLogo = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const dataUrl = await logoToDataUrl(file);
+      setLogo(dataUrl);
+      try {
+        localStorage.setItem(LOGO_KEY, dataUrl);
+      } catch {
+        // Phone storage full: the logo still works until the page is closed.
+      }
+    } catch {
+      setError('Could not read that image. Try a PNG or JPG file.');
+    }
+  };
+
+  const removeLogo = () => {
+    setLogo(null);
+    localStorage.removeItem(LOGO_KEY);
+  };
+
   const buildVideo = async () => {
     setError(null);
     setVideo(null);
     try {
       const run = newId();
-      const total = cards.length * 2;
+      const total = cards.length * 2 + (logo ? 1 : 0);
       let done = 0;
       setBuildStatus(`Uploading 0 / ${total}`);
       // Retry each file a few times: with 80+ uploads on a phone connection,
@@ -371,12 +416,13 @@ export default function ReelMaker() {
         }
       };
       await Promise.all([worker(), worker(), worker()]);
+      const logoUrl = logo ? await send(`inputs/${run}/logo.png`, await (await fetch(logo)).blob()) : undefined;
 
       setBuildStatus('Building video… keep this screen open (about 1 min)');
       const res = await fetch('/api/render', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items }),
+        body: JSON.stringify({ items, logoUrl }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error?.message ?? `Video build failed (${res.status})`);
@@ -721,6 +767,40 @@ export default function ReelMaker() {
             {/* Step 5: build */}
             <section className="space-y-3">
               <h2 className="font-semibold">4. Video</h2>
+              <div className="flex items-center gap-3 p-3 rounded-xl border border-slate-800 bg-slate-900/60">
+                <div className="w-14 h-14 shrink-0 rounded-lg border border-slate-700 bg-[repeating-conic-gradient(#334155_0_25%,#1e293b_0_50%)] bg-[length:12px_12px] flex items-center justify-center overflow-hidden">
+                  {logo ? (
+                    // eslint-disable-next-line @next/next/no-img-element -- local data URL preview
+                    <img src={logo} alt="Your logo" className="max-w-full max-h-full object-contain" />
+                  ) : (
+                    <ImagePlus className="w-5 h-5 text-slate-500" />
+                  )}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm">{logo ? 'Logo added' : 'Logo (optional)'}</p>
+                  <p className="text-xs text-slate-500">
+                    {logo ? 'Shown in the top-right corner of the video. Saved on this phone.' : 'Adds your logo to the top-right corner.'}
+                  </p>
+                </div>
+                <button onClick={() => logoInput.current?.click()} disabled={!!buildStatus} className={btnGhost}>
+                  {logo ? 'Change' : 'Add logo'}
+                </button>
+                {logo && (
+                  <button onClick={removeLogo} disabled={!!buildStatus} className={btnGhost} aria-label="Remove logo">
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+                <input
+                  ref={logoInput}
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={(e) => {
+                    pickLogo(e.target.files?.[0]);
+                    e.target.value = '';
+                  }}
+                />
+              </div>
               {video && (
                 <div className="space-y-3">
                   <video src={video.url} controls playsInline className="w-full max-w-xs mx-auto rounded-xl bg-black" />

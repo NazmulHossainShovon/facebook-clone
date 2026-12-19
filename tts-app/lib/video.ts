@@ -46,13 +46,30 @@ export async function getAudioDuration(audioPath: string): Promise<number> {
 
 // Turns any image into one 1080x1920 frame: the image fitted in the middle,
 // with a blurred, zoomed copy of itself filling the empty space behind it.
-async function makeFrame(imagePath: string, outPath: string): Promise<void> {
-  const filter =
+// Optional logo in the top-right corner, sized by area so square, wide and
+// tall logos all look about as big as a 200x200 square (at most LOGO_MAX_W
+// wide and LOGO_MAX_H tall, shape kept). It sits LOGO_MARGIN in from the
+// right and LOGO_TOP down, just below where Reels / Shorts draw their buttons.
+const LOGO_AREA = 200 * 200;
+const LOGO_MAX_W = 320;
+const LOGO_MAX_H = 200;
+const LOGO_MARGIN = 40;
+const LOGO_TOP = 170;
+
+async function makeFrame(imagePath: string, outPath: string, logoPath?: string): Promise<void> {
+  let filter =
     `[0:v]split[a][b];` +
     `[a]scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=increase,crop=${WIDTH}:${HEIGHT},boxblur=30:3[bg];` +
     `[b]scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=decrease[fg];` +
     `[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1`;
-  await runFfmpeg(['-i', imagePath, '-filter_complex', filter, '-frames:v', '1', '-q:v', '2', outPath]);
+  const inputs = ['-i', imagePath];
+  if (logoPath) {
+    inputs.push('-i', logoPath);
+    filter +=
+      `[base];[1:v]format=rgba,scale=w='min(${LOGO_MAX_W},min(sqrt(${LOGO_AREA}*iw/ih),${LOGO_MAX_H}*iw/ih))':h=-1[logo];` +
+      `[base][logo]overlay=W-w-${LOGO_MARGIN}:${LOGO_TOP}`;
+  }
+  await runFfmpeg([...inputs, '-filter_complex', filter, '-frames:v', '1', '-q:v', '2', outPath]);
 }
 
 export interface BuildResult {
@@ -63,13 +80,13 @@ export interface BuildResult {
 
 // Builds one MP4 where each image stays on screen exactly as long as its audio.
 // Works one scene at a time so memory stays low (Vercel free plan: 2 GB).
-export async function buildVideo(scenes: Scene[], workDir: string): Promise<BuildResult> {
+export async function buildVideo(scenes: Scene[], workDir: string, logoPath?: string): Promise<BuildResult> {
   const t0 = Date.now();
   const durations: number[] = [];
   const frames: string[] = [];
   for (let i = 0; i < scenes.length; i++) {
     const framePath = path.join(workDir, `frame-${i}.jpg`);
-    await makeFrame(scenes[i].imagePath, framePath);
+    await makeFrame(scenes[i].imagePath, framePath, logoPath);
     frames.push(framePath);
     durations.push(await getAudioDuration(scenes[i].audioPath));
   }
