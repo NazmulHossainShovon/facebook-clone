@@ -1,0 +1,78 @@
+import mongoose, { Document, Schema } from "mongoose";
+
+/** One Messenger thread between a customer (PSID) and a shop's Page. */
+export interface IPagebotConversation extends Document {
+  _id: mongoose.Types.ObjectId;
+  shopId: mongoose.Types.ObjectId;
+  /** Page-scoped user ID Facebook gives the customer. */
+  psid: string;
+  customerName?: string;
+  /** Human takeover: the bot stays quiet in this thread until the owner turns it back on. */
+  botPaused: boolean;
+  /** The bot asked for a human. Cleared when the owner resumes the bot. */
+  needsHuman: boolean;
+  lastMessageAt: Date;
+  lastMessagePreview: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const pagebotConversationSchema = new Schema<IPagebotConversation>(
+  {
+    shopId: { type: Schema.Types.ObjectId, required: true, index: true },
+    psid: { type: String, required: true },
+    customerName: { type: String },
+    botPaused: { type: Boolean, default: false },
+    needsHuman: { type: Boolean, default: false },
+    lastMessageAt: { type: Date, default: Date.now },
+    lastMessagePreview: { type: String, default: "" },
+  },
+  { timestamps: true }
+);
+pagebotConversationSchema.index({ shopId: 1, psid: 1 }, { unique: true });
+pagebotConversationSchema.index({ shopId: 1, lastMessageAt: -1 });
+
+export const PagebotConversation = mongoose.model<IPagebotConversation>(
+  "PagebotConversation",
+  pagebotConversationSchema
+);
+
+export type PagebotRole = "customer" | "bot" | "owner";
+
+export interface IPagebotAttachment {
+  type: string; // image | video | audio | file | ...
+  url: string;
+}
+
+export interface IPagebotMessage extends Document {
+  _id: mongoose.Types.ObjectId;
+  shopId: mongoose.Types.ObjectId;
+  conversationId: mongoose.Types.ObjectId;
+  role: PagebotRole;
+  text: string;
+  attachments: IPagebotAttachment[];
+  /** Facebook message id, used to ignore webhook retries. */
+  mid?: string;
+  createdAt: Date;
+}
+
+const pagebotMessageSchema = new Schema<IPagebotMessage>(
+  {
+    shopId: { type: Schema.Types.ObjectId, required: true, index: true },
+    conversationId: { type: Schema.Types.ObjectId, required: true },
+    role: { type: String, enum: ["customer", "bot", "owner"], required: true },
+    text: { type: String, default: "" },
+    attachments: {
+      type: [{ type: { type: String }, url: { type: String }, _id: false }],
+      default: [],
+    },
+    mid: { type: String, index: { unique: true, sparse: true } },
+  },
+  { timestamps: { createdAt: true, updatedAt: false } }
+);
+pagebotMessageSchema.index({ conversationId: 1, createdAt: 1 });
+
+export const PagebotMessage = mongoose.model<IPagebotMessage>(
+  "PagebotMessage",
+  pagebotMessageSchema
+);

@@ -1,0 +1,155 @@
+"use client";
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { FormEvent, useEffect, useRef, useState } from "react";
+import apiClient from "../../../lib/api-client";
+import { errorMessage, inputClass, primaryButton, secondaryButton } from "components/pagebot/types";
+
+type Turn = { role: "customer" | "bot"; text: string; imageDataUrl?: string; orderCode?: string; handoff?: boolean };
+
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * Chat with the bot exactly as a customer would, without Facebook. Same prompt, same order logic
+ * (orders made here are real but marked "test" on the Orders page).
+ */
+export default function Playground() {
+  const { shopId } = useParams<{ shopId: string }>();
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [text, setText] = useState("");
+  const [image, setImage] = useState<string | undefined>();
+  const [thinking, setThinking] = useState(false);
+  const [error, setError] = useState("");
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: "end" });
+  }, [turns.length, thinking]);
+
+  const pickImage = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > MAX_IMAGE_BYTES) {
+      setError("Please pick an image under 8 MB.");
+      return;
+    }
+    setImage(await readAsDataUrl(file));
+  };
+
+  const send = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!text.trim() && !image) return;
+    const next: Turn[] = [...turns, { role: "customer", text: text.trim(), imageDataUrl: image }];
+    setTurns(next);
+    setText("");
+    setImage(undefined);
+    setThinking(true);
+    setError("");
+    try {
+      // Only the latest customer photo is sent again; older ones become a placeholder to keep requests small
+      const lastImageIndex = next.map((t) => Boolean(t.imageDataUrl)).lastIndexOf(true);
+      const history = next.slice(-30).map((t, i, list) => {
+        const absolute = next.length - list.length + i;
+        const keepImage = t.imageDataUrl && absolute === lastImageIndex;
+        return {
+          role: t.role,
+          text: t.imageDataUrl && !keepImage ? `${t.text} [earlier photo]`.trim() : t.text,
+          imageDataUrl: keepImage ? t.imageDataUrl : undefined,
+        };
+      });
+      const res = await apiClient.post(`/api/pagebot/shops/${shopId}/playground`, { history });
+      const messages: string[] = res.data.messages || [];
+      setTurns((cur) => [
+        ...cur,
+        ...messages.map((m, i) => ({
+          role: "bot" as const,
+          text: m,
+          orderCode: i === messages.length - 1 ? res.data.order?.code : undefined,
+          handoff: i === messages.length - 1 ? res.data.handoff : undefined,
+        })),
+      ]);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setThinking(false);
+    }
+  };
+
+  return (
+    <div className="flex h-[calc(100vh-3rem)] max-w-3xl flex-col">
+      <div className="mb-3 flex items-start justify-between gap-2">
+        <div>
+          <h1 className="text-2xl font-bold">Test Playground</h1>
+          <p className="text-sm text-gray-600">
+            Pretend to be a customer. Try Banglish, send a product screenshot, haggle, place an order.
+          </p>
+        </div>
+        <button className={secondaryButton} onClick={() => setTurns([])} disabled={!turns.length || thinking}>
+          New chat
+        </button>
+      </div>
+
+      <div className="flex flex-1 flex-col gap-2 overflow-y-auto rounded border p-3">
+        {!turns.length ? (
+          <div className="m-auto text-center text-sm text-gray-500">
+            Try: “red kurti ache? price koto?”, or attach a photo of one of your products.
+          </div>
+        ) : null}
+        {turns.map((t, i) => (
+          <div
+            key={i}
+            className={`max-w-[75%] whitespace-pre-wrap rounded-lg px-3 py-2 text-sm ${
+              t.role === "customer" ? "self-end bg-blue-600 text-white" : "self-start bg-gray-100 text-gray-900"
+            }`}
+          >
+            {t.imageDataUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={t.imageDataUrl} alt="" className="mb-1 max-h-48 rounded" />
+            ) : null}
+            {t.text}
+            {t.orderCode ? (
+              <div className="mt-1 text-xs">
+                <Link href={`/pagebot/${shopId}/orders`} className="underline">
+                  Order #{t.orderCode} created → Orders
+                </Link>
+              </div>
+            ) : null}
+            {t.handoff ? <div className="mt-1 text-xs text-red-700">⚑ Bot handed this conversation to a human</div> : null}
+          </div>
+        ))}
+        {thinking ? <div className="self-start rounded-lg bg-gray-100 px-3 py-2 text-sm text-gray-500">typing…</div> : null}
+        <div ref={bottomRef} />
+      </div>
+
+      {error ? <div className="mt-2 rounded bg-red-50 p-2 text-sm text-red-700">{error}</div> : null}
+
+      <form onSubmit={send} className="mt-3 flex items-center gap-2">
+        <label className={`${secondaryButton} cursor-pointer whitespace-nowrap`}>
+          {image ? "Photo ✓" : "Photo"}
+          <input
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              pickImage(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </label>
+        <input className={inputClass} value={text} onChange={(e) => setText(e.target.value)} placeholder="Write as a customer…" disabled={thinking} />
+        <button className={primaryButton} disabled={thinking || (!text.trim() && !image)}>
+          Send
+        </button>
+      </form>
+    </div>
+  );
+}

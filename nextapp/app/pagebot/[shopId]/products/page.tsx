@@ -1,0 +1,273 @@
+"use client";
+
+import { useParams } from "next/navigation";
+import { FormEvent, useContext, useEffect, useState } from "react";
+import apiClient from "../../../lib/api-client";
+import { Store } from "../../../lib/store";
+import { uploadToS3 } from "utils/uploadToS3";
+import {
+  Product,
+  errorMessage,
+  inputClass,
+  labelClass,
+  primaryButton,
+  secondaryButton,
+} from "components/pagebot/types";
+
+type Draft = {
+  name: string;
+  description: string;
+  price: string;
+  sizes: string;
+  colors: string;
+  stock: string;
+  imageUrls: string[];
+  active: boolean;
+};
+
+const emptyDraft: Draft = { name: "", description: "", price: "", sizes: "", colors: "", stock: "0", imageUrls: [], active: true };
+
+const toList = (value: string) =>
+  value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+export default function Products() {
+  const { shopId } = useParams<{ shopId: string }>();
+  const {
+    state: { userInfo },
+  } = useContext(Store);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [imageUrlInput, setImageUrlInput] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  const load = () =>
+    apiClient
+      .get(`/api/pagebot/shops/${shopId}/products`)
+      .then((res) => setProducts(res.data || []))
+      .catch((e) => setError(errorMessage(e)))
+      .finally(() => setLoading(false));
+
+  useEffect(() => {
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shopId]);
+
+  const startEdit = (p: Product) => {
+    setEditingId(p._id);
+    setDraft({
+      name: p.name,
+      description: p.description,
+      price: String(p.price),
+      sizes: p.sizes.join(", "),
+      colors: p.colors.join(", "),
+      stock: String(p.stock),
+      imageUrls: p.imageUrls,
+      active: p.active,
+    });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const reset = () => {
+    setEditingId(null);
+    setDraft(emptyDraft);
+    setImageUrlInput("");
+  };
+
+  const addImageUrl = () => {
+    const url = imageUrlInput.trim();
+    if (!url) return;
+    setDraft({ ...draft, imageUrls: [...draft.imageUrls, url] });
+    setImageUrlInput("");
+  };
+
+  const upload = async (file: File | undefined) => {
+    if (!file) return;
+    setUploading(true);
+    setError("");
+    try {
+      const { imageUrl } = await uploadToS3(file, userInfo?.name || "pagebot");
+      setDraft((d) => ({ ...d, imageUrls: [...d.imageUrls, imageUrl] }));
+    } catch (err) {
+      setError(errorMessage(err, "Upload failed"));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError("");
+    const body = {
+      name: draft.name.trim(),
+      description: draft.description,
+      price: Number(draft.price),
+      sizes: toList(draft.sizes),
+      colors: toList(draft.colors),
+      stock: Math.max(0, Math.floor(Number(draft.stock) || 0)),
+      imageUrls: draft.imageUrls,
+      active: draft.active,
+    };
+    try {
+      if (editingId) await apiClient.patch(`/api/pagebot/shops/${shopId}/products/${editingId}`, body);
+      else await apiClient.post(`/api/pagebot/shops/${shopId}/products`, body);
+      reset();
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async (p: Product) => {
+    if (!confirm(`Delete “${p.name}”?`)) return;
+    try {
+      await apiClient.delete(`/api/pagebot/shops/${shopId}/products/${p._id}`);
+      if (editingId === p._id) reset();
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  return (
+    <div className="max-w-4xl space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold">Products</h1>
+        <p className="text-sm text-gray-600">
+          The bot only sells what is here, at these prices. Photos help it recognise screenshots customers send.
+        </p>
+      </div>
+
+      {error ? <div className="rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
+
+      <form onSubmit={save} className="space-y-4 rounded border p-4">
+        <h2 className="text-lg font-semibold">{editingId ? "Edit product" : "Add product"}</h2>
+        <div className="grid gap-4 md:grid-cols-3">
+          <div className="md:col-span-2">
+            <label className={labelClass}>Name</label>
+            <input className={inputClass} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Red cotton kurti" />
+          </div>
+          <div>
+            <label className={labelClass}>Price (৳)</label>
+            <input className={inputClass} type="number" min={0} value={draft.price} onChange={(e) => setDraft({ ...draft, price: e.target.value })} />
+          </div>
+        </div>
+        <div>
+          <label className={labelClass}>Description</label>
+          <textarea
+            className={`${inputClass} h-20`}
+            value={draft.description}
+            onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+            placeholder="Fabric, measurements, what makes it special"
+          />
+        </div>
+        <div className="grid gap-4 md:grid-cols-3">
+          <div>
+            <label className={labelClass}>Sizes (comma separated)</label>
+            <input className={inputClass} value={draft.sizes} onChange={(e) => setDraft({ ...draft, sizes: e.target.value })} placeholder="S, M, L, XL" />
+          </div>
+          <div>
+            <label className={labelClass}>Colors (comma separated)</label>
+            <input className={inputClass} value={draft.colors} onChange={(e) => setDraft({ ...draft, colors: e.target.value })} placeholder="Red, Maroon" />
+          </div>
+          <div>
+            <label className={labelClass}>Stock</label>
+            <input className={inputClass} type="number" min={0} value={draft.stock} onChange={(e) => setDraft({ ...draft, stock: e.target.value })} />
+          </div>
+        </div>
+
+        <div>
+          <label className={labelClass}>Photos</label>
+          <div className="mb-2 flex flex-wrap gap-2">
+            {draft.imageUrls.map((url) => (
+              <div key={url} className="relative">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={url} alt="" className="h-20 w-20 rounded border object-cover" />
+                <button
+                  type="button"
+                  className="absolute -right-2 -top-2 rounded-full bg-red-600 px-1.5 text-xs text-white"
+                  onClick={() => setDraft({ ...draft, imageUrls: draft.imageUrls.filter((u) => u !== url) })}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className={`${secondaryButton} cursor-pointer`}>
+              {uploading ? "Uploading…" : "Upload photo"}
+              <input type="file" accept="image/*" className="hidden" disabled={uploading} onChange={(e) => upload(e.target.files?.[0])} />
+            </label>
+            <span className="text-xs text-gray-500">or</span>
+            <input
+              className={`${inputClass} max-w-sm`}
+              value={imageUrlInput}
+              onChange={(e) => setImageUrlInput(e.target.value)}
+              placeholder="https://… image URL"
+            />
+            <button type="button" className={secondaryButton} onClick={addImageUrl}>
+              Add URL
+            </button>
+          </div>
+        </div>
+
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={draft.active} onChange={(e) => setDraft({ ...draft, active: e.target.checked })} />
+          Active (the bot can sell it)
+        </label>
+
+        <div className="flex gap-2">
+          <button className={primaryButton} disabled={saving || !draft.name.trim() || draft.price === ""}>
+            {saving ? "Saving…" : editingId ? "Save changes" : "Add product"}
+          </button>
+          {editingId ? (
+            <button type="button" className={secondaryButton} onClick={reset}>
+              Cancel
+            </button>
+          ) : null}
+        </div>
+      </form>
+
+      {loading ? <div className="text-sm text-gray-500">Loading…</div> : null}
+      {!loading && !products.length ? <div className="rounded border p-4 text-sm text-gray-600">No products yet.</div> : null}
+
+      <ul className="grid gap-3 md:grid-cols-2">
+        {products.map((p) => (
+          <li key={p._id} className={`flex gap-3 rounded border p-3 ${p.active ? "" : "opacity-60"}`}>
+            {p.imageUrls[0] ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={p.imageUrls[0]} alt="" className="h-20 w-20 flex-none rounded object-cover" />
+            ) : (
+              <div className="flex h-20 w-20 flex-none items-center justify-center rounded bg-gray-100 text-xs text-gray-400">No photo</div>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold">{p.name}</div>
+              <div className="text-sm">
+                ৳{p.price} · <span className={p.stock > 0 ? "text-green-700" : "text-red-700"}>{p.stock > 0 ? `${p.stock} in stock` : "out of stock"}</span>
+                {!p.active ? " · inactive" : ""}
+              </div>
+              <div className="truncate text-xs text-gray-500">{[p.sizes.join("/"), p.colors.join("/")].filter(Boolean).join(" · ")}</div>
+              <div className="mt-2 flex gap-3 text-sm">
+                <button className="text-blue-700 hover:underline" onClick={() => startEdit(p)}>
+                  Edit
+                </button>
+                <button className="text-red-700 hover:underline" onClick={() => remove(p)}>
+                  Delete
+                </button>
+              </div>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
