@@ -290,8 +290,9 @@ async function callGemini(body: unknown, apiKey: string) {
     } catch (error: any) {
       lastError = error;
       const status = error?.response?.status;
-      const timedOut = error?.code === "ECONNABORTED";
-      if (!RETRYABLE.has(status) && !timedOut) throw error;
+      // Timeouts and dropped connections are worth another try too
+      const networkError = ["ECONNABORTED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "EPIPE"].includes(error?.code);
+      if (!RETRYABLE.has(status) && !networkError) throw error;
       console.warn(`[pagebot] Gemini ${model} failed (${status || error.code}), retrying`);
     }
   }

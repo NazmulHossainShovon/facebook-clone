@@ -96,6 +96,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | Method | Path | Purpose |
 |---|---|---|
 | GET / POST | `/api/pagebot/shops` | List / create shops |
+| POST | `/api/pagebot/shops/demo` | Create (or reset) the fictional demo shop for the logged-in user |
 | GET / PATCH / DELETE | `/api/pagebot/shops/:shopId` | Read / update / delete a shop (delete removes all its data) |
 | POST | `/api/pagebot/shops/:shopId/facebook` | Connect a Page: `{ pageId, pageAccessToken }`; checks the token and subscribes the Page to the app |
 | DELETE | `/api/pagebot/shops/:shopId/facebook` | Disconnect the Page |
@@ -143,6 +144,25 @@ The app starts in Development mode with Standard Access. **Only people with a ro
 * Messaging rules: replies use `messaging_type: RESPONSE`, valid only within 24 hours of the customer's last message, which a reply bot always is. No promotional messages.
 * AI: Gemini free tier for development. Free-tier data may be used by Google for training, so switch to the paid tier before real customer data (phone numbers, addresses) flows through it.
 * Competitors exist (Probaho AI, Byte Minus, SSFlows, SetuChat, Reply.BD, Storea, Bartabox, Central Desk, BengalBot, TwingBot, ...). Plain AI replies are table stakes; reliability (never a wrong price), photo matching and a sharp niche are where we can win.
+
+## Demo Shop (fictional test data)
+
+`backend/src/scripts/seedPagebotDemo.ts` creates **Nilachol Fashion (Demo)**, a small fictional women's clothing shop for trying the AI in the Test Playground without Facebook:
+
+* 8 products: 3 kurtis (one **out of stock**), 2 three-pieces (one unstitched with no sizes), 2 sarees, 1 hijab. Prices from ৳350 to ৳4500. No photos.
+* Business info: online only, open 10am–10pm, cash on delivery inside Dhaka, bKash advance of the delivery charge outside Dhaka, 3-day exchange with conditions, no refunds, size guide.
+* Delivery ৳70 inside Dhaka and ৳130 outside. 1–2 days inside Dhaka, 3–5 days outside.
+
+Easiest: on `/pagebot`, click **Create demo shop**. It creates the shop for whoever is logged in (`POST /api/pagebot/shops/demo`) and opens its playground. From the command line:
+
+```bash
+cd backend
+npm run seed:pagebot -- you@example.com   # the email you log in to the dashboard with
+```
+
+The script prints the playground link. A shop only opens for the account that owns it; any other login gets "Shop not found". Running it again deletes that user's previous demo shop (with its test orders and chats) and recreates it, which is also how you reset stock after test orders.
+
+Good things to try: prices and sizes, the out-of-stock georgette kurti, a product that doesn't exist, bargaining, the exchange policy, a question the info doesn't answer (e.g. "showroom kothay?"), a full order inside and outside Dhaka, and a wrong phone number.
 
 ## Testing
 

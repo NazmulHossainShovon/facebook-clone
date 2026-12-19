@@ -4,7 +4,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useEffect, useState } from "react";
 import apiClient from "../lib/api-client";
-import { Shop, errorMessage, inputClass, primaryButton } from "components/pagebot/types";
+import { Shop, errorMessage, inputClass, primaryButton, secondaryButton } from "components/pagebot/types";
+
+const DEMO_SHOP_NAME = "Nilachol Fashion (Demo)";
 
 export default function PagebotShops() {
   const router = useRouter();
@@ -12,6 +14,7 @@ export default function PagebotShops() {
   const [loading, setLoading] = useState(true);
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
+  const [creatingDemo, setCreatingDemo] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -36,6 +39,21 @@ export default function PagebotShops() {
     }
   };
 
+  const createDemo = async () => {
+    if (shops.some((s) => s.name === DEMO_SHOP_NAME) && !confirm("This replaces your existing demo shop, with its test orders and chats. Continue?")) {
+      return;
+    }
+    setCreatingDemo(true);
+    setError("");
+    try {
+      const res = await apiClient.post("/api/pagebot/shops/demo");
+      router.push(`/pagebot/${res.data._id}/playground`);
+    } catch (err) {
+      setError(errorMessage(err));
+      setCreatingDemo(false);
+    }
+  };
+
   return (
     <div className="max-w-3xl">
       <h1 className="mb-1 text-2xl font-bold">Your shops</h1>
@@ -55,6 +73,16 @@ export default function PagebotShops() {
           {creating ? "Creating…" : "Create shop"}
         </button>
       </form>
+
+      <div className="mb-6 rounded border border-dashed p-4 text-sm text-gray-700">
+        <div className="mb-2">
+          Just want to try the AI? Create <strong>{DEMO_SHOP_NAME}</strong>, a small fictional clothing shop with 8 products,
+          delivery charges and policies, and chat with it in the Test Playground.
+        </div>
+        <button className={secondaryButton} onClick={createDemo} disabled={creatingDemo}>
+          {creatingDemo ? "Creating…" : shops.some((s) => s.name === DEMO_SHOP_NAME) ? "Reset demo shop" : "Create demo shop"}
+        </button>
+      </div>
 
       {error ? <div className="mb-4 rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
       {loading ? <div className="text-sm text-gray-500">Loading…</div> : null}

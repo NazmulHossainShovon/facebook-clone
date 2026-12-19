@@ -17,6 +17,7 @@ import {
 import { enqueueMessagingEvent, runAiTurn, sendOwnerReply, FbMessagingEvent } from "../services/pagebot/botEngine";
 import { ChatTurn } from "../services/pagebot/aiResponder";
 import { releaseStock } from "../services/pagebot/orderService";
+import { createDemoShop } from "../services/pagebot/demoShop";
 
 /**
  * PageBot API (see nextapp/app/pagebot/README.md for the full reference).
@@ -90,7 +91,8 @@ const loadShop = asyncHandler(async (req: ShopRequest, res: Response, next: Next
   }
   const shop = await PagebotShop.findOne({ _id: shopId, ownerId: req.user!._id });
   if (!shop) {
-    res.status(404).json({ message: "Shop not found" });
+    // Also what another account sees: don't reveal that the shop exists
+    res.status(404).json({ message: "Shop not found in your account. It may belong to a different login." });
     return;
   }
   req.shop = shop;
@@ -132,6 +134,14 @@ shops.post(
     const body = parse(shopFields.partial().required({ name: true }), req.body, res);
     if (!body) return;
     res.status(201).json(await PagebotShop.create({ ...body, ownerId: req.user!._id }));
+  })
+);
+
+// Fictional demo shop for testing in the playground; replaces this user's previous demo shop
+shops.post(
+  "/demo",
+  asyncHandler(async (req, res) => {
+    res.status(201).json(await createDemoShop(req.user!._id));
   })
 );
 
