@@ -8,6 +8,9 @@ import { postRouter } from "./routers/postRouter";
 import { searchRouter } from "./routers/searchRouter";
 import { commentRouter } from "./routers/commentRouter";
 import s3Router from "./routers/s3Router";
+import { ensureBucket } from "./services/s3Service";
+import { startDubWorker } from "./services/dub/dubWorker";
+import { startDubCleanup } from "./services/dub/dubCleanup";
 import chatRouter from "./routers/chatRouter";
 import { dubRouter } from "./routers/dubRouter";
 import paymentRouter from "./routers/paymentRouter";
@@ -16,7 +19,9 @@ import timeOffRouter from "./routers/timeOffRouter";
 import { chartRouter } from "./routers/chartRouter";
 import { dpsRouter } from "./routers/dpsRouter";
 import { segmentRouter } from "./routers/segmentRouter";
-import flagpilotRouter from "./routers/flagpilotRouter";
+import flagpilotRouter from "./routers/flagpilot";
+import { startFlagpilotTrackWorker } from "./queues/flagpilotTrackQueue";
+import { installProcessErrorReporting } from "./observability/errors";
 import { createServer } from "http";
 import { Server } from "socket.io";
 import { registerChatHandlers } from "./socketHandlers/chatHandler";
@@ -39,6 +44,13 @@ if (process.env.NODE_ENV !== "test") {
 }
 
 export const app = express();
+
+// Behind a proxy / load balancer, set TRUST_PROXY (e.g. "1" for one hop) so req.ip is the real
+// client address. Per-IP rate limits (e.g. Flagpilot /v1/*) depend on it.
+if (process.env.TRUST_PROXY) {
+  const hops = Number(process.env.TRUST_PROXY);
+  app.set("trust proxy", Number.isFinite(hops) ? hops : process.env.TRUST_PROXY);
+}
 const httpServer = createServer(app);
 export const io = new Server(httpServer, {
   cors: {
@@ -109,8 +121,23 @@ io.on("connection", (socket) => {
   });
 });
 
+// Process Flagpilot conversion events in-process unless a dedicated worker process handles them
+if (process.env.NODE_ENV !== "test" && process.env.FLAGPILOT_TRACK_WORKER !== "false") {
+  startFlagpilotTrackWorker();
+}
+
 if (process.env.NODE_ENV !== "test") {
+  // Get the stack of an uncaught exception or unhandled rejection into the logs before Node exits
+  installProcessErrorReporting();
   httpServer.listen(PORT, () => {
     console.log(`server started at http://localhost:${PORT}`);
   });
+  // Run saved dub jobs in the background (and recover ones a restart interrupted)
+  startDubWorker();
+  // Delete old dub uploads and dubbed videos from storage, hourly
+  startDubCleanup();
+  // Local storage starts empty: create the bucket on first run
+  ensureBucket().catch((error) =>
+    console.error("Object storage is not reachable; uploads will fail:", error.message)
+  );
 }

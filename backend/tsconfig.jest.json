@@ -1,0 +1,8 @@
+{
+  // Tests are transpiled file by file (no type checking), which keeps jest's memory flat;
+  // `npm run typecheck` checks the types once for the whole project instead.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "isolatedModules": true
+  }
+}

@@ -9,5 +9,8 @@ declare namespace Express {
       isAdmin: boolean;
       token: string;
     };
+    // Set by the FlagPilot tenant middleware: who the request runs as, and that tenant's data plane
+    tenant?: import("../services/flagpilotTenantContext").TenantContext;
+    models?: import("../services/flagpilotDataPlane").TenantModels;
   }
 }

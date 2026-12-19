@@ -1,151 +1,27 @@
-// Voice mapping for AWS Polly voices by language and gender
-export interface VoiceOption {
-  id: string;
-  name: string;
-  language: string;
-  languageCode: string;
-  gender: 'male' | 'female';
-}
-
-// Popular languages with their AWS Polly voices
+// Piper voices by language and gender. Mirrors backend/src/services/dub/voices.ts,
+// which does the actual voicing; an empty list means that gender is not available.
 export const VOICE_MAPPING: Record<
   string,
   { male: string[]; female: string[] }
 > = {
-  en: {
-    // English
-    male: [
-      'Joey',
-      'Brian',
-      'Matthew',
-      'Justin',
-      'Kevin',
-      'Russell',
-      'Stephen',
-      'Geraint',
-    ],
-    female: [
-      'Salli',
-      'Joanna',
-      'Kendra',
-      'Kimberly',
-      'Amy',
-      'Emma',
-      'Olivia',
-      'Aria',
-      'Ivy',
-    ],
-  },
-  es: {
-    // Spanish
-    male: ['Miguel', 'Enrique', 'Andres'],
-    female: ['Penelope', 'Lucia', 'Lupe', 'Conchita'],
-  },
-  fr: {
-    // French
-    male: ['Mathieu', 'Remi'],
-    female: ['Celine', 'Chantal', 'Lea'],
-  },
-  de: {
-    // German
-    male: ['Hans', 'Daniel'],
-    female: ['Marlene', 'Vicki'],
-  },
-  it: {
-    // Italian
-    male: ['Giorgio', 'Adriano'],
-    female: ['Carla', 'Bianca'],
-  },
-  pt: {
-    // Portuguese
-    male: ['Cristiano', 'Ricardo', 'Thiago'],
-    female: ['Vitoria', 'Camila', 'Ines'],
-  },
+  en: { male: ['en_US-ryan-medium'], female: ['en_US-lessac-medium'] },
+  es: { male: ['es_ES-davefx-medium'], female: ['es_AR-daniela-high'] },
+  fr: { male: ['fr_FR-tom-medium'], female: ['fr_FR-siwis-medium'] },
+  de: { male: ['de_DE-thorsten-medium'], female: ['de_DE-kerstin-medium'] },
+  it: { male: ['it_IT-riccardo-x_low'], female: ['it_IT-paola-medium'] },
+  pt: { male: ['pt_BR-faber-medium'], female: [] },
   ja: {
-    // Japanese
-    male: ['Takumi'],
-    female: ['Mizuki', 'Tomoko', 'Kazuha'],
+    male: ['ja_JP-hi_fi_captain-medium'],
+    female: ['ja_JP-hi_fi_captain-medium'],
   },
-  ko: {
-    // Korean
-    male: [],
-    female: ['Seoyeon', 'Jihye'],
-  },
-  zh: {
-    // Chinese
-    male: [],
-    female: ['Zhiyu'],
-  },
-  ar: {
-    // Arabic
-    male: ['Zayd'],
-    female: ['Zeina', 'Hala'],
-  },
-  hi: {
-    // Hindi
-    male: [],
-    female: ['Aditi', 'Kajal'],
-  },
-  tr: {
-    // Turkish
-    male: [],
-    female: ['Filiz', 'Burcu'],
-  },
-  ru: {
-    // Russian
-    male: ['Maxim'],
-    female: ['Tatyana'],
-  },
-  pl: {
-    // Polish
-    male: ['Jacek', 'Jan'],
-    female: ['Ewa', 'Maja'],
-  },
-  nl: {
-    // Dutch
-    male: ['Ruben'],
-    female: ['Lotte'],
-  },
-  sv: {
-    // Swedish
-    male: [],
-    female: ['Astrid'],
-  },
-  no: {
-    // Norwegian
-    male: ['Mads'],
-    female: ['Liv'],
-  },
-  da: {
-    // Danish
-    male: [],
-    female: ['Naja', 'Sofie'],
-  },
-  fi: {
-    // Finnish
-    male: [],
-    female: ['Suvi'],
-  },
-  is: {
-    // Icelandic
-    male: ['Karl'],
-    female: ['Dora'],
-  },
-  cy: {
-    // Welsh
-    male: ['Geraint'],
-    female: ['Gwyneth'],
-  },
-  cs: {
-    // Czech
-    male: [],
-    female: ['Jitka'],
-  },
-  ro: {
-    // Romanian
-    male: [],
-    female: ['Carmen'],
-  },
+  ko: { male: [], female: ['ko_KR-kss-medium'] },
+  zh: { male: [], female: ['zh_CN-huayan-medium'] },
+  ar: { male: ['ar_JO-kareem-medium'], female: [] },
+  hi: { male: ['hi_IN-pratham-medium'], female: ['hi_IN-priyamvada-medium'] },
+  tr: { male: ['tr_TR-dfki-medium'], female: [] },
+  ru: { male: ['ru_RU-dmitri-medium'], female: ['ru_RU-irina-medium'] },
+  pl: { male: ['pl_PL-darkman-medium'], female: ['pl_PL-gosia-medium'] },
+  nl: { male: ['nl_NL-pim-medium'], female: ['nl_BE-nathalie-medium'] },
 };
 
 // Popular languages list for the UI
@@ -171,7 +47,7 @@ export const POPULAR_LANGUAGES = [
  * Get the best voice ID for a given language and gender
  * @param languageCode - ISO language code (e.g., 'en', 'es')
  * @param gender - 'male' or 'female'
- * @returns AWS Polly Voice ID
+ * @returns Piper voice name
  */
 export const getVoiceId = (
   languageCode: string,
@@ -181,7 +57,7 @@ export const getVoiceId = (
 
   if (!voiceOptions) {
     // Fallback to English if language not supported
-    return gender === 'male' ? 'Matthew' : 'Joanna';
+    return VOICE_MAPPING.en[gender][0];
   }
 
   const voices = voiceOptions[gender];
@@ -193,7 +69,7 @@ export const getVoiceId = (
       return fallbackVoices[0];
     }
     // Ultimate fallback to English
-    return gender === 'male' ? 'Matthew' : 'Joanna';
+    return VOICE_MAPPING.en[gender][0];
   }
 
   // Return the first (usually best) voice for the language and gender

@@ -1,0 +1,98 @@
+# Gives every API server the two things the cloud-init recipe leaves out because they're secrets:
+#   1. the app's settings: files/vm.env.vault (encrypted in git) -> ~/app/.env, chmod 600
+#   2. the GitHub deploy runner, registered with a one-time token that's never shown
+#
+#   cd deploy/ansible
+#   ansible-playbook bootstrap.yml --check --diff   # dry run: what WOULD change
+#   ansible-playbook bootstrap.yml                  # do it (every VM in the inventory)
+#   ansible-playbook bootstrap.yml --limit api-server-2   # just one VM
+#
+# Safe to run any number of times: each task checks first and only changes what's wrong.
+# (Replaced the old deploy/scripts/bootstrap-vm.sh shell script.)
+
+- name: Give the API servers and dub workers their secrets
+  hosts: api_servers:dub_workers
+  vars:
+    github_repo: NazmulHossainShovon/facebook-clone
+    runner_dir: /home/ubuntu/actions-runner
+    runner_service: "actions.runner.{{ github_repo | replace('/', '-') }}.{{ inventory_hostname }}"
+
+  tasks:
+    - name: The app's settings are in place
+      # Three parts, in order:
+      #   1. files/vm.env.vault: shared by every server (the file lookup decrypts it)
+      #   2. app_env_extra from group_vars/<group>.yml: what differs between web servers and workers
+      #   3. dub workers only: files/dub-keys.env, real outside keys (Gemini). It's git-ignored and
+      #      NOT in the vault, because this repo is public. Make it from backend/.env (see devops.md).
+      ansible.builtin.copy:
+        content: |
+          {{ lookup('ansible.builtin.file', 'files/vm.env.vault') }}
+          # ---- added by bootstrap.yml for the {{ group_names | join(', ') }} group ----
+          {% for name, value in (app_env_extra | default({})).items() %}
+          {{ name }}={{ value }}
+          {% endfor %}
+          {% if 'dub_workers' in group_names and (playbook_dir ~ '/files/dub-keys.env') is file %}
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/dub-keys.env') }}
+          {% endif %}
+        dest: /home/ubuntu/app/.env
+        owner: ubuntu
+        group: ubuntu
+        mode: "0600"
+      no_log: true # the content is secret
+      notify: Restart the app
+
+    - name: Check whether the deploy runner is already registered
+      ansible.builtin.stat:
+        path: "{{ runner_dir }}/.runner" # config.sh writes this file when it registers
+      register: runner_config
+
+    - name: Get a one-time runner registration token from GitHub (runs on the laptop)
+      ansible.builtin.command: >-
+        gh api -X POST repos/{{ github_repo }}/actions/runners/registration-token --jq .token
+      delegate_to: localhost
+      register: registration
+      changed_when: false
+      no_log: true # never print the token
+      when: not runner_config.stat.exists
+
+    - name: Register the deploy runner
+      ansible.builtin.command:
+        argv:
+          - ./config.sh
+          - --url
+          - "https://github.com/{{ github_repo }}"
+          - --token
+          - "{{ registration.stdout }}"
+          - --name
+          - "{{ inventory_hostname }}"
+          - --labels
+          - "local-vm,{{ runner_label }}"
+          - --unattended
+          - --replace
+        chdir: "{{ runner_dir }}"
+      no_log: true # the command line contains the token
+      when: not runner_config.stat.exists
+
+    - name: Install the runner as a systemd service
+      ansible.builtin.command:
+        cmd: ./svc.sh install ubuntu
+        chdir: "{{ runner_dir }}"
+        creates: "/etc/systemd/system/{{ runner_service }}.service"
+      become: true
+
+    - name: The runner service is running and starts on boot
+      ansible.builtin.systemd_service:
+        name: "{{ runner_service }}"
+        state: started
+        enabled: true
+      become: true
+
+  handlers:
+    - name: Restart the app
+      # Only if the app is already there: on a brand-new VM the first deploy starts it.
+      ansible.builtin.shell: |
+        if pm2 describe api > /dev/null 2>&1; then
+          pm2 restart api --update-env
+        else
+          echo "app not deployed yet"
+        fi

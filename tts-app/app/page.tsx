@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
+import Link from 'next/link';
 import { 
   Play, 
   Pause, 
@@ -17,6 +18,7 @@ import {
   Copy,
   Check
 } from 'lucide-react';
+import SignOutButton from './SignOutButton';
 
 export default function Home() {
   const sampleText = "Movies, oh my gosh, I just just absolutely love them. They're like time machines taking you to different worlds and landscapes, and um, and I just can't get enough of it.";
@@ -216,6 +218,10 @@ export default function Home() {
           </div>
 
           <div className="flex items-center gap-2">
+            <Link href="/reel" className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white">
+              Reel Maker →
+            </Link>
+            <SignOutButton className="text-xs" />
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
               ADC Connected

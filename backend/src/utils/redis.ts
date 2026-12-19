@@ -16,6 +16,66 @@ redis.on("error", (err) => console.error("Redis client error:", err));
   }
 })();
 
+// Dedicated subscriber client for Redis Pub/Sub
+export const redisSub = redis.duplicate();
+redisSub.on("error", (err) => console.error("Redis subscriber client error:", err));
+
+let isSubConnected = false;
+let subConnectPromise: Promise<void> | null = null;
+
+export async function ensureSubConnected(): Promise<void> {
+  if (isSubConnected && redisSub.isOpen) return;
+  if (!subConnectPromise) {
+    subConnectPromise = (async () => {
+      try {
+        if (!redisSub.isOpen) {
+          await redisSub.connect();
+        }
+        isSubConnected = true;
+      } catch (err) {
+        console.error("Failed to connect Redis subscriber client:", err);
+      } finally {
+        subConnectPromise = null;
+      }
+    })();
+  }
+  return subConnectPromise;
+}
+
+export async function publishChannel(channel: string, message: any): Promise<number> {
+  try {
+    const payload = typeof message === "string" ? message : JSON.stringify(message);
+    return await redis.publish(channel, payload);
+  } catch (err) {
+    console.error(`Redis publish error on channel ${channel}:`, err);
+    return 0;
+  }
+}
+
+export async function subscribeChannel(
+  channel: string,
+  callback: (message: string) => void
+): Promise<void> {
+  try {
+    await ensureSubConnected();
+    if (redisSub.isOpen) {
+      await redisSub.subscribe(channel, callback);
+    }
+  } catch (err) {
+    console.error(`Redis subscribe error on channel ${channel}:`, err);
+  }
+}
+
+export async function unsubscribeChannel(channel: string): Promise<void> {
+  try {
+    if (redisSub.isOpen) {
+      await redisSub.unsubscribe(channel);
+    }
+  } catch (err) {
+    console.error(`Redis unsubscribe error on channel ${channel}:`, err);
+  }
+}
+
 export async function getJson(key: string) {
   const raw = await redis.get(key);
   if (!raw) return null;

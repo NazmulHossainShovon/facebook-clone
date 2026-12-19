@@ -1,4 +1,13 @@
-import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  DeleteObjectCommand,
+  ListObjectsV2Command,
+  HeadBucketCommand,
+  CreateBucketCommand,
+  PutBucketCorsCommand,
+} from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { Upload } from "@aws-sdk/lib-storage";
 import crypto from "crypto";
@@ -8,22 +17,117 @@ import fs from "fs";
 
 const randomBytes = promisify(crypto.randomBytes);
 
-const region = process.env.AWS_REGION;
-const bucketName = process.env.AWS_S3_BUCKET;
-const accessKeyId = process.env.AWS_ACCESS_KEY_ID;
-const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
+// Object storage settings. Any S3-compatible store works: SeaweedFS in local dev
+// (docker compose up -d storage), real S3 or LocalStack elsewhere.
+//
+// STORAGE_* variables win. Without them:
+// - in production, fall back to the old AWS_* variables (the VM deploy still uses them);
+// - everywhere else (dev, tests), use the local SeaweedFS defaults from docker-compose.yaml,
+//   so dev mode needs no storage settings at all.
+const isProduction = process.env.NODE_ENV === "production";
+const devDefaults = {
+  endpoint: "http://localhost:8333",
+  region: "us-east-1",
+  bucket: "fb-clone-dev",
+  accessKeyId: "devaccesskey", // dev-only logins from deploy/storage/s3.json
+  secretAccessKey: "devsecretkey123",
+};
+const pick = (storageVar: string, awsVar: string, devValue: string) =>
+  process.env[storageVar] ||
+  (isProduction ? process.env[awsVar] : undefined) ||
+  (isProduction ? undefined : devValue);
+
+const endpoint = pick("STORAGE_ENDPOINT", "AWS_ENDPOINT_URL", devDefaults.endpoint);
+const region = pick("STORAGE_REGION", "AWS_REGION", devDefaults.region);
+const bucketName = pick("STORAGE_BUCKET", "AWS_S3_BUCKET", devDefaults.bucket);
+const accessKeyId = pick("STORAGE_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID", devDefaults.accessKeyId);
+const secretAccessKey = pick(
+  "STORAGE_SECRET_ACCESS_KEY",
+  "AWS_SECRET_ACCESS_KEY",
+  devDefaults.secretAccessKey
+);
+// Where browsers fetch objects from. Defaults to the endpoint itself.
+const publicBaseUrl = (process.env.STORAGE_PUBLIC_URL || endpoint || "").replace(/\/+$/, "");
 
 if (!region || !bucketName || !accessKeyId || !secretAccessKey) {
-  throw new Error("Missing AWS environment variables");
+  throw new Error("Missing object storage environment variables (STORAGE_*)");
 }
+
+export const storageBucket: string = bucketName;
 
 const s3 = new S3Client({
   region,
+  endpoint,
   credentials: {
     accessKeyId,
     secretAccessKey,
   },
+  // With a custom endpoint (SeaweedFS, LocalStack), put the bucket in the URL path
+  // (http://host/bucket/key) instead of the hostname (http://bucket.host/key).
+  forcePathStyle: Boolean(endpoint),
 });
+
+/**
+ * Public URL of an object, as browsers and email links use it
+ */
+export const objectUrl = (key: string): string =>
+  endpoint
+    ? `${publicBaseUrl}/${bucketName}/${key}`
+    : `https://${bucketName}.s3.${region}.amazonaws.com/${key}`;
+
+/**
+ * Turns one of our own object URLs (from objectUrl) back into its key.
+ * Returns undefined for any URL that is not in our bucket.
+ */
+export const keyFromObjectUrl = (url: string): string | undefined => {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  const prefix = objectUrl("");
+  const key = endpoint
+    ? url.startsWith(prefix)
+      ? url.slice(prefix.length)
+      : undefined
+    : parsed.hostname.startsWith(`${bucketName}.s3.`)
+      ? parsed.pathname.slice(1)
+      : undefined;
+  if (!key || key.includes("..")) return undefined;
+  return decodeURIComponent(key.split("?")[0]);
+};
+
+/**
+ * Creates the bucket if it does not exist yet (local storage starts empty).
+ * Only runs against a custom endpoint; real S3 buckets come from Terraform.
+ */
+export const ensureBucket = async (): Promise<void> => {
+  if (!endpoint) return;
+  try {
+    await s3.send(new HeadBucketCommand({ Bucket: bucketName }));
+  } catch {
+    await s3.send(new CreateBucketCommand({ Bucket: bucketName }));
+    console.log(`Created storage bucket ${bucketName}`);
+  }
+  // Browsers upload straight to storage with presigned URLs, so allow cross-origin PUTs
+  await s3.send(
+    new PutBucketCorsCommand({
+      Bucket: bucketName,
+      CORSConfiguration: {
+        CORSRules: [
+          {
+            AllowedOrigins: ["*"],
+            AllowedMethods: ["GET", "PUT", "HEAD"],
+            AllowedHeaders: ["*"],
+            ExposeHeaders: ["ETag"],
+            MaxAgeSeconds: 3600,
+          },
+        ],
+      },
+    })
+  );
+};
 
 /**
  * Generates a unique S3 key for a file
@@ -68,8 +172,17 @@ export const uploadStreamToS3 = async (
 
   await upload.done();
 
-  return `https://${bucketName}.s3.${region}.amazonaws.com/${key}`;
+  return objectUrl(key);
 };
+
+/**
+ * Uploads a local file and returns its public URL
+ */
+export const uploadFileToS3 = async (
+  localPath: string,
+  key: string,
+  contentType: string
+): Promise<string> => uploadStreamToS3(fs.createReadStream(localPath), key, contentType);
 
 /**
  * Gets a presigned URL for uploading directly to S3
@@ -79,12 +192,15 @@ export const uploadStreamToS3 = async (
  */
 export const getPresignedUploadUrl = async (
   key: string,
-  contentType: string
+  contentType: string,
+  // When given, the size is part of the signature: the link only accepts a file of exactly this size
+  contentLength?: number
 ): Promise<string> => {
   const params = {
     Bucket: bucketName,
     Key: key,
     ContentType: contentType,
+    ...(contentLength !== undefined && { ContentLength: contentLength }),
   };
 
   const command = new PutObjectCommand(params);
@@ -97,14 +213,18 @@ export const getPresignedUploadUrl = async (
  * @param localPath The local file path to save the downloaded file
  * @returns Promise that resolves when the download is complete
  */
-export const downloadFromS3 = async (key: string, localPath: string): Promise<void> => {
+export const downloadFromS3 = async (
+  key: string,
+  localPath: string,
+  abortSignal?: AbortSignal
+): Promise<void> => {
   const params = {
     Bucket: bucketName,
     Key: key,
   };
 
   const command = new GetObjectCommand(params);
-  const response = await s3.send(command);
+  const response = await s3.send(command, { abortSignal });
   
   // Create a write stream to save the file locally
   const writeStream = fs.createWriteStream(localPath);
@@ -139,3 +259,18 @@ export const deleteFromS3 = async (key: string): Promise<void> => {
 };
 
 export default s3;
+/** Every object under a prefix (e.g. "dubbed/"), with its last-modified time */
+export const listObjects = async (prefix: string): Promise<{ key: string; lastModified: Date }[]> => {
+  const objects: { key: string; lastModified: Date }[] = [];
+  let ContinuationToken: string | undefined;
+  do {
+    const page = await s3.send(
+      new ListObjectsV2Command({ Bucket: bucketName, Prefix: prefix, ContinuationToken })
+    );
+    for (const item of page.Contents ?? []) {
+      if (item.Key && item.LastModified) objects.push({ key: item.Key, lastModified: item.LastModified });
+    }
+    ContinuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (ContinuationToken);
+  return objects;
+};

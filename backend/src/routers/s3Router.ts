@@ -1,34 +1,18 @@
 import express from "express";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import crypto from "crypto";
 import { promisify } from "util";
 import { isAuth } from "../utils";
 import { UserModel } from "../models/userModel";
+import { getPresignedUploadUrl, objectUrl } from "../services/s3Service";
+import { DUB_UPLOAD_PREFIX, MAX_DUB_UPLOAD_BYTES } from "../services/dub/dubPipeline";
 
 const randomBytes = promisify(crypto.randomBytes);
-
-const region = process.env.AWS_REGION;
-const bucketName = process.env.AWS_S3_BUCKET;
-const accessKeyId = process.env.AWS_ACCESS_KEY_ID;
-const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
-
-if (!region || !bucketName || !accessKeyId || !secretAccessKey) {
-  throw new Error("Missing AWS environment variables");
-}
-
-const s3 = new S3Client({
-  region,
-  credentials: {
-    accessKeyId,
-    secretAccessKey,
-  },
-});
 
 const s3Router = express.Router();
 
 s3Router.get("/signed-url", isAuth, async (req, res) => {
-  const { contentType, userName, videoDuration } = req.query;
+  const { contentType, userName, videoDuration, fileSize } = req.query;
+  const fileSizeNum = fileSize ? parseInt(fileSize as string) : undefined;
   const userNameStr = userName as string;
   const videoDurationNum = videoDuration
     ? parseInt(videoDuration as string)
@@ -40,16 +24,22 @@ s3Router.get("/signed-url", isAuth, async (req, res) => {
       .send({ message: "Missing userName or contentType query parameter" });
   }
 
-  // If it's a video, check that user has enough seconds left
+  let secondsLeft: number | undefined;
+  // If it's a video, check early that the user has enough seconds left.
+  // This uses the duration the browser reports; the dub re-measures it on the server.
   if (contentType.toString().startsWith("video/")) {
-    if (videoDurationNum === undefined) {
-      return res
-        .status(400)
-        .send({ message: "Video duration is required for video uploads" });
+    if (!fileSizeNum || fileSizeNum <= 0) {
+      return res.status(400).send({ message: "File size is required for video uploads" });
+    }
+    if (fileSizeNum > MAX_DUB_UPLOAD_BYTES) {
+      return res.status(400).send({
+        message: `Video file cannot be larger than ${MAX_DUB_UPLOAD_BYTES / 1024 / 1024} MB`,
+      });
     }
 
-    // Check if video duration is more than 5 minutes (300 seconds)
-    if (videoDurationNum > 300) {
+    // Some formats (MKV, AVI...) can't be read by the browser, so the duration may be missing.
+    // That's fine: the dub measures the real duration on the server before charging.
+    if (videoDurationNum !== undefined && videoDurationNum > 300) {
       return res.status(400).send({
         message: "Video duration cannot be more than 5 minutes",
       });
@@ -64,48 +54,34 @@ s3Router.get("/signed-url", isAuth, async (req, res) => {
     }
 
     // Check if user has enough seconds left
-    if (!user.secondsLeft || user.secondsLeft < videoDurationNum) {
+    if (!user.secondsLeft || user.secondsLeft < (videoDurationNum ?? 1)) {
       return res.status(400).send({
-        message: `Not enough video seconds remaining. Required: ${videoDurationNum}s, Available: ${
-          user.secondsLeft || 0
-        }s. Go to Pricing to purchase more.`,
+        message:
+          videoDurationNum === undefined
+            ? "No video seconds remaining. Go to Pricing to purchase more."
+            : `Not enough video seconds remaining. Required: ${videoDurationNum}s, Available: ${
+                user.secondsLeft || 0
+              }s. Go to Pricing to purchase more.`,
       });
     }
+    secondsLeft = user.secondsLeft;
   }
 
   const rawBytes = await randomBytes(16);
-  const imageName = userNameStr + "/" + rawBytes.toString("hex");
+  const isVideo = contentType.toString().startsWith("video/");
+  // Dub videos go under the uploader's id, so a user can only dub their own uploads.
+  // Seconds are charged later, when the dub succeeds, using the real duration.
+  const imageName = isVideo
+    ? `${DUB_UPLOAD_PREFIX}/${(req as any).user._id}/${rawBytes.toString("hex")}`
+    : userNameStr + "/" + rawBytes.toString("hex");
 
-  const params = {
-    Bucket: bucketName,
-    Key: imageName,
-    ContentType: contentType as string,
-  };
-
-  const command = new PutObjectCommand(params);
-  const uploadUrl = await getSignedUrl(s3, command, { expiresIn: 60 });
-
-  const imageUrl = `https://${bucketName}.s3.${region}.amazonaws.com/${imageName}`;
-  let updatedSecondsLeft = undefined;
-
-  // If it's a video, deduct the duration from user's secondsLeft
-  if (contentType.toString().startsWith("video/")) {
-    if (videoDurationNum !== undefined) {
-      // Get the current user
-      // Cast request to any to access user property from auth middleware
-      const reqWithUser = req as any;
-      const user = await UserModel.findById(reqWithUser.user._id);
-      if (!user) {
-        return res.status(404).send({ message: "User not found" });
-      }
-
-      user.secondsLeft = (user.secondsLeft || 0) - videoDurationNum;
-      await user.save();
-      updatedSecondsLeft = user.secondsLeft;
-    }
-  }
-
-  res.send({ uploadUrl, imageUrl, secondsLeft: updatedSecondsLeft });
+  const uploadUrl = await getPresignedUploadUrl(
+    imageName,
+    contentType as string,
+    isVideo ? fileSizeNum : undefined
+  );
+  const imageUrl = objectUrl(imageName);
+  res.send({ uploadUrl, imageUrl, secondsLeft });
 });
 
 export default s3Router;

@@ -10,3 +10,13 @@ node_modules
 Thumbs.db
 package-lock.json
 dist
+# Terraform: downloaded plugins and state (state can contain secrets)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+deploy/terraform/vm/rendered/
+deploy/vm.env
+deploy/ansible/.vault-pass
+.vercel
+.env*.local

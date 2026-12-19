@@ -7,3 +7,6 @@
 .DS_Store
 Thumbs.db
 package-lock.json
+
+# Piper text-to-speech venv and downloaded voices (npm run setup:dub)
+.piper/

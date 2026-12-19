@@ -1,2 +1,15 @@
+# Files Docker should never copy into the image.
+
+# Reinstalled / rebuilt inside the image
 node_modules
 build
+
+# Secrets: environment values are passed in when the container starts, never baked in
+.env
+.env.*
+!.env.example
+
+# Not needed to run the app
+.git
+coverage
+*.log

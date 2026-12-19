@@ -1,0 +1,82 @@
+# OpenTelemetry Collector config for production (otelcol-contrib, which has tail_sampling).
+# The API sends OTLP to this collector on localhost; the collector decides what to keep and where
+# to send it, so switching observability vendors only changes the `exporters` section.
+#
+#   otelcol-contrib --config deploy/observability/otel-collector.yaml
+#
+# Set BACKEND_OTLP_ENDPOINT (and BACKEND_OTLP_AUTH if the backend needs it) in the collector's environment.
+#
+# Sampling: the API head-samples (FLAGPILOT_TRACE_SAMPLE_RATIO*, per-org traceSampleRate). For the
+# tail sampler to keep *every* error and slow request, run the API with
+# FLAGPILOT_TRACE_SAMPLE_RATIO_SDK=1 and let the policies below do the sampling instead.
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+      grpc:
+        endpoint: 127.0.0.1:4317
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+  # Defence in depth: the app already redacts these, but never let credentials leave the host
+  attributes/redact:
+    actions:
+      - key: http.request.header.x-api-key
+        action: delete
+      - key: http.request.header.authorization
+        action: delete
+      - key: http.request.header.cookie
+        action: delete
+
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: keep-slow
+        type: latency
+        latency: { threshold_ms: 500 }
+      - name: keep-rate-limited
+        type: ottl_condition
+        ottl_condition:
+          span_event: ['name == "flagpilot.rate_limited"']
+      # Customers being debugged: add their org ids here to keep 100% of their traces
+      - name: keep-debug-tenants
+        type: string_attribute
+        string_attribute: { key: tenant.id, values: [] }
+      - name: baseline
+        type: probabilistic
+        probabilistic: { sampling_percentage: 10 }
+
+  batch:
+    send_batch_size: 8192
+    timeout: 5s
+
+exporters:
+  otlphttp:
+    endpoint: ${env:BACKEND_OTLP_ENDPOINT}
+    headers:
+      authorization: ${env:BACKEND_OTLP_AUTH}
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/redact, tail_sampling, batch]
+      exporters: [otlphttp]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp]

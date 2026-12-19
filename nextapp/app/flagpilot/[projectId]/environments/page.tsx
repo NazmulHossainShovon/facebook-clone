@@ -2,7 +2,7 @@
 import React, { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import FlagModal from "../../../../components/flagpilot/FlagModal";
-import CopyKeyButton from "../../../../components/flagpilot/CopyKeyButton";
+import EnvironmentsPanel from "../../../../components/flagpilot/EnvironmentsPanel";
 import apiClient from "../../../lib/api-client";
 
 type Variant = {
@@ -16,7 +16,8 @@ type Flag = {
   _id: string;
   key: string;
   description?: string;
-  status: "active" | "paused" | "archived";
+  status: "active" | "paused" | "archived" | "completed";
+  winningVariantKey?: string;
   trackedGoals: string[];
   variants: Variant[];
 };
@@ -24,7 +25,6 @@ type Flag = {
 type Project = {
   _id: string;
   name: string;
-  apiKey: string;
 };
 
 export default function ProjectFlagsPage() {
@@ -72,15 +72,7 @@ export default function ProjectFlagsPage() {
         </button>
       </div>
 
-      {project?.apiKey && (
-        <div className="border rounded p-3 mb-4 bg-gray-50 flex items-center justify-between">
-          <div>
-            <div className="text-xs text-gray-500">Project API Key (use as x-api-key in SDK)</div>
-            <div className="font-mono text-sm">{project.apiKey}</div>
-          </div>
-          <CopyKeyButton apiKey={project.apiKey} />
-        </div>
-      )}
+      <EnvironmentsPanel projectId={projectId} />
 
       <table className="w-full table-auto">
         <thead>
@@ -101,7 +93,26 @@ export default function ProjectFlagsPage() {
                 </a>
                 {flag.description && <div className="text-sm text-gray-600">{flag.description}</div>}
               </td>
-              <td className="p-2 text-center capitalize">{flag.status}</td>
+              <td className="p-2 text-center">
+                <span
+                  className={`text-xs px-2 py-0.5 rounded-full font-semibold uppercase tracking-wider ${
+                    flag.status === "completed"
+                      ? "bg-emerald-100 text-emerald-800"
+                      : flag.status === "active"
+                      ? "bg-blue-100 text-blue-800"
+                      : flag.status === "paused"
+                      ? "bg-amber-100 text-amber-800"
+                      : "bg-gray-100 text-gray-800"
+                  }`}
+                >
+                  {flag.status}
+                </span>
+                {flag.winningVariantKey && (
+                  <div className="text-[11px] text-emerald-700 font-bold mt-0.5">
+                    🏆 {flag.winningVariantKey}
+                  </div>
+                )}
+              </td>
               <td className="p-2 text-center">
                 {flag.trackedGoals?.length ? flag.trackedGoals.join(", ") : "None yet"}
               </td>

@@ -1,0 +1,6 @@
+# Settings added to the web API servers' .env by bootstrap.yml (after the shared vm.env.vault).
+app_env_extra:
+  # Web only: save dub jobs but never run them, so slow dubs can't slow web requests
+  DUB_WORKER: "off"
+  # Dub slots across all workers, for the "about N minutes" wait: 2 per worker x 1 worker
+  DUB_TOTAL_SLOTS: "2"

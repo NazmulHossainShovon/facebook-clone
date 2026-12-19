@@ -4,7 +4,6 @@ import apiClient from "../../app/lib/api-client";
 
 export default function CreateProjectModal({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (proj: any) => void }) {
   const [name, setName] = useState("");
-  const [orgId, setOrgId] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -17,11 +16,9 @@ export default function CreateProjectModal({ open, onClose, onCreated }: { open:
     try {
       const res = await apiClient.post("/api/flagpilot/projects", {
         name: name.trim(),
-        orgId: orgId.trim() || undefined,
       });
       onCreated(res.data);
       setName("");
-      setOrgId("");
       onClose();
     } catch (err: any) {
       const errorMsg = err?.response?.data?.error || err?.message || "Failed to create project";
@@ -39,10 +36,9 @@ export default function CreateProjectModal({ open, onClose, onCreated }: { open:
           <div className="text-sm text-gray-600">Project name</div>
           <input value={name} onChange={(e) => setName(e.target.value)} className="mt-1 block w-full border rounded px-2 py-1" />
         </label>
-        <label className="block mb-2">
-          <div className="text-sm text-gray-600">Org ID (optional)</div>
-          <input value={orgId} onChange={(e) => setOrgId(e.target.value)} className="mt-1 block w-full border rounded px-2 py-1" />
-        </label>
+        <p className="text-xs text-gray-600 mb-2">
+          The project is created in the organization selected in the sidebar, with a Production environment and its SDK key.
+        </p>
         {error && <div className="text-red-600 mb-2">{error}</div>}
         <div className="flex justify-end gap-2">
           <button className="px-3 py-1 rounded" onClick={onClose} disabled={loading}>Cancel</button>

@@ -4,6 +4,7 @@ import apiClient from "../../app/lib/api-client";
 
 export default function CreateEnvironmentModal({ open, projectId, onClose, onCreated }: { open: boolean; projectId: string; onClose: () => void; onCreated: (env: any) => void }) {
   const [name, setName] = useState("");
+  const [isProduction, setIsProduction] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -17,9 +18,11 @@ export default function CreateEnvironmentModal({ open, projectId, onClose, onCre
       const res = await apiClient.post("/api/flagpilot/environments", {
         name: name.trim(),
         projectId,
+        isProduction,
       });
       onCreated(res.data);
       setName("");
+      setIsProduction(false);
       onClose();
     } catch (err: any) {
       const errorMsg = err?.response?.data?.error || err?.message || "Failed to create environment";
@@ -36,6 +39,10 @@ export default function CreateEnvironmentModal({ open, projectId, onClose, onCre
         <label className="block mb-2">
           <div className="text-sm text-gray-600">Environment name</div>
           <input value={name} onChange={(e) => setName(e.target.value)} className="mt-1 block w-full border rounded px-2 py-1" />
+        </label>
+        <label className="flex items-center gap-2 mb-2 text-sm">
+          <input type="checkbox" checked={isProduction} onChange={(e) => setIsProduction(e.target.checked)} />
+          Production environment (its traffic counts toward experiment results)
         </label>
         {error && <div className="text-red-600 mb-2">{error}</div>}
         <div className="flex justify-end gap-2">

@@ -4,7 +4,7 @@ import bcrypt from "bcryptjs";
 import { User, UserModel } from "../models/userModel";
 import { generateToken, isAuth } from "../utils";
 import { io, userSocketMap } from "..";
-import { sendWelcomeEmail } from "../utils/awsSes";
+import { sendWelcomeEmail } from "../utils/email";
 import passport from "../config/passport";
 
 export const userRouter = express.Router();

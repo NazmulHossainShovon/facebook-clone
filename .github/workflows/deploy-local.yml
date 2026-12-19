@@ -1,0 +1,151 @@
+name: Deploy backend to local VM
+
+# Practice CI/CD (step 5 in devops.md):
+#   push to dev -> GitHub's machine builds and tests -> the runner inside the Multipass VM deploys.
+#
+# Safety, because the repo is public and the deploy job runs on our own machine:
+# - The only trigger is a push to dev (no pull_request), so only people who can push can start it.
+# - The deploy job asks for the runner label "local-vm" and the "local-vm" environment,
+#   which is set in GitHub to accept the dev branch only.
+on:
+  push:
+    branches: [dev]
+    paths:
+      - "backend/**"
+      - ".github/workflows/deploy-local.yml"
+  workflow_dispatch: # lets you re-run a deploy by hand from the Actions tab
+
+permissions:
+  contents: read
+
+# Never run two deploys at once; a newer push waits for the current one to finish.
+concurrency:
+  group: deploy-local-vm
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    name: Build and test (GitHub's machine)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    # Throwaway MongoDB and Redis for the tests (BullMQ queues and rate limits need a real Redis),
+    # like the ones the tests use on your laptop.
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+      redis:
+        image: redis:7.2.4
+        ports:
+          - 6379:6379
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22" # same as the Docker image and the VM
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      # --legacy-peer-deps: typegoose 11 vs mongoose 8, see the comment in backend/Dockerfile
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps --no-audit --no-fund
+
+      - name: Compile TypeScript
+        run: npm run build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Run tests
+        run: npm test
+        # Some modules check for these when they are first loaded, so the tests need them set.
+        # Fake values only: no test talks to AWS or Google. On your laptop backend/.env fills them in.
+        env:
+          TEST_MONGODB_URI: mongodb://localhost:27017/flagpilot-test
+          OTEL_SDK_DISABLED: "true"
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_S3_BUCKET: ci-placeholder
+          JWT_SECRET: ci-only
+          GOOGLE_CLIENT_ID: ci-placeholder
+          GOOGLE_CLIENT_SECRET: ci-placeholder
+
+      # Only what the server needs to run. node_modules is installed on the VM itself,
+      # and the VM's .env never leaves the VM.
+      - name: Package the release
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-release
+          retention-days: 3
+          path: |
+            backend/build
+            backend/public
+            backend/openapi
+            backend/package.json
+            backend/package-lock.json
+            backend/scripts/dub_tts.py
+
+  deploy:
+    # One deploy job per VM. Each VM's runner has its own label (vm-1, vm-2, worker-1), so every
+    # server gets the release. The dub worker runs the same app; its .env makes it run dubs. With only "local-vm", one random free runner would take the single job.
+    name: Deploy to ${{ matrix.vm }} (runner inside the VM)
+    needs: build-and-test
+    strategy:
+      matrix:
+        vm: [vm-1, vm-2, worker-1]
+      fail-fast: false # one broken server shouldn't stop the other from updating
+    runs-on: [self-hosted, local-vm, "${{ matrix.vm }}"]
+    environment: local-vm
+    steps:
+      - name: Download the release
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-release
+          path: ${{ runner.temp }}/release
+
+      # Same as the manual deploy in devops.md: copy the files over the app,
+      # but never touch the server's .env or its node_modules.
+      - name: Copy files into ~/app
+        run: |
+          rsync -a --delete \
+            --exclude '.env' \
+            --exclude 'node_modules' \
+            "${{ runner.temp }}/release/" "$HOME/app/"
+
+      - name: Install production dependencies
+        working-directory: /home/ubuntu/app
+        run: npm ci --omit=dev --legacy-peer-deps --no-audit --no-fund
+
+      # Restart if the app is already running; on a freshly built VM (cloud-init) it isn't yet,
+      # so start it the same way it was first started by hand in step 4.
+      - name: Start or restart the app
+        working-directory: /home/ubuntu/app
+        run: |
+          if pm2 describe api > /dev/null 2>&1; then
+            pm2 restart api --update-env
+          else
+            pm2 start build/index.js --name api \
+              --node-args="-r ./build/instrumentation.js" \
+              --max-memory-restart 600M
+          fi
+          pm2 save
+
+      # Go through nginx, like a real visitor. Fail the deploy if the app doesn't come back.
+      - name: Health check
+        run: |
+          for i in $(seq 1 15); do
+            if curl -fsS -o /dev/null http://127.0.0.1/; then
+              echo "App is up (attempt $i)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::App did not answer on http://127.0.0.1/ after 30 seconds"
+          pm2 logs api --lines 50 --nostream
+          exit 1
