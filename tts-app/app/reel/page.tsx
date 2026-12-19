@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 import { splitScript, charCount } from '@/lib/split';
 import { buildInstruction, parseNumberedList } from '@/lib/prompts';
+import { clampSettings, defaultLogoSettings, logoPlacement, type LogoSettings } from '@/lib/logo';
+import LogoPreview from './LogoPreview';
 
 const DEFAULT_MAX_CHARS = 100;
 const MIN_MAX_CHARS = 20;
@@ -31,6 +33,7 @@ const clampMaxChars = (n: number) =>
 const STORAGE_KEY = 'reel-maker-v1';
 // The channel logo is kept on the phone (as a small PNG) so it is picked once.
 const LOGO_KEY = 'reel-maker-logo';
+const LOGO_SETTINGS_KEY = 'reel-maker-logo-settings';
 const LOGO_MAX_SIDE = 512;
 
 // Shrinks a picked logo to at most LOGO_MAX_SIDE px and returns it as a PNG
@@ -143,6 +146,9 @@ export default function ReelMaker() {
   const singleImageTarget = useRef<string | null>(null);
   const logoInput = useRef<HTMLInputElement>(null);
   const [logo, setLogo] = useState<string | null>(null);
+  // Width / height of the logo image, and where she placed it.
+  const [logoAspect, setLogoAspect] = useState<number | null>(null);
+  const [logoSettings, setLogoSettings] = useState<LogoSettings | null>(null);
 
   // Restore text work (script, voices' text, prompts) after a refresh.
   // Audio and images live only in memory.
@@ -160,6 +166,8 @@ export default function ReelMaker() {
         /* eslint-enable react-hooks/set-state-in-effect */
       }
       setLogo(localStorage.getItem(LOGO_KEY));
+      const savedLogo = JSON.parse(localStorage.getItem(LOGO_SETTINGS_KEY) || 'null');
+      if (savedLogo && [savedLogo.cx, savedLogo.cy, savedLogo.scale].every(Number.isFinite)) setLogoSettings(savedLogo);
     } catch {
       /* ignore broken saved state */
     }
@@ -173,6 +181,22 @@ export default function ReelMaker() {
       JSON.stringify({ script, style, voice, maxChars, cards: cards.map(({ text, prompt }) => ({ text, prompt })) }),
     );
   }, [loaded, script, style, voice, maxChars, cards]);
+
+  // Learn the logo's shape whenever it changes (also after a refresh).
+  useEffect(() => {
+    if (!logo) return;
+    const img = new Image();
+    img.onload = () => setLogoAspect(img.naturalWidth / img.naturalHeight || 1);
+    img.src = logo;
+  }, [logo]);
+
+  // Start in the top-right corner the first time; keep her choice after that.
+  const activeLogoSettings =
+    logoAspect && (logoSettings ? clampSettings(logoSettings, logoAspect) : defaultLogoSettings(logoAspect));
+  const changeLogoSettings = (next: LogoSettings) => {
+    setLogoSettings(next);
+    localStorage.setItem(LOGO_SETTINGS_KEY, JSON.stringify(next));
+  };
 
   // Warn before leaving if voices or images would be lost.
   const hasMedia = cards.some((c) => c.audio || c.image);
@@ -375,6 +399,7 @@ export default function ReelMaker() {
 
   const removeLogo = () => {
     setLogo(null);
+    setLogoAspect(null);
     localStorage.removeItem(LOGO_KEY);
   };
 
@@ -416,13 +441,19 @@ export default function ReelMaker() {
         }
       };
       await Promise.all([worker(), worker(), worker()]);
-      const logoUrl = logo ? await send(`inputs/${run}/logo.png`, await (await fetch(logo)).blob()) : undefined;
+      const logoBody =
+        logo && logoAspect && activeLogoSettings
+          ? {
+              url: await send(`inputs/${run}/logo.png`, await (await fetch(logo)).blob()),
+              ...logoPlacement(activeLogoSettings, logoAspect),
+            }
+          : undefined;
 
       setBuildStatus('Building video… keep this screen open (about 1 min)');
       const res = await fetch('/api/render', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items, logoUrl }),
+        body: JSON.stringify({ items, logo: logoBody }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error?.message ?? `Video build failed (${res.status})`);
@@ -767,39 +798,51 @@ export default function ReelMaker() {
             {/* Step 5: build */}
             <section className="space-y-3">
               <h2 className="font-semibold">4. Video</h2>
-              <div className="flex items-center gap-3 p-3 rounded-xl border border-slate-800 bg-slate-900/60">
-                <div className="w-14 h-14 shrink-0 rounded-lg border border-slate-700 bg-[repeating-conic-gradient(#334155_0_25%,#1e293b_0_50%)] bg-[length:12px_12px] flex items-center justify-center overflow-hidden">
-                  {logo ? (
-                    // eslint-disable-next-line @next/next/no-img-element -- local data URL preview
-                    <img src={logo} alt="Your logo" className="max-w-full max-h-full object-contain" />
-                  ) : (
-                    <ImagePlus className="w-5 h-5 text-slate-500" />
-                  )}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm">{logo ? 'Logo added' : 'Logo (optional)'}</p>
-                  <p className="text-xs text-slate-500">
-                    {logo ? 'Shown in the top-right corner of the video. Saved on this phone.' : 'Adds your logo to the top-right corner.'}
-                  </p>
-                </div>
-                <button onClick={() => logoInput.current?.click()} disabled={!!buildStatus} className={btnGhost}>
-                  {logo ? 'Change' : 'Add logo'}
-                </button>
-                {logo && (
-                  <button onClick={removeLogo} disabled={!!buildStatus} className={btnGhost} aria-label="Remove logo">
-                    <Trash2 className="w-4 h-4" />
+              <div className="p-3 rounded-xl border border-slate-800 bg-slate-900/60 space-y-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-14 h-14 shrink-0 rounded-lg border border-slate-700 bg-[repeating-conic-gradient(#334155_0_25%,#1e293b_0_50%)] bg-[length:12px_12px] flex items-center justify-center overflow-hidden">
+                    {logo ? (
+                      // eslint-disable-next-line @next/next/no-img-element -- local data URL preview
+                      <img src={logo} alt="Your logo" className="max-w-full max-h-full object-contain" />
+                    ) : (
+                      <ImagePlus className="w-5 h-5 text-slate-500" />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm">{logo ? 'Logo added' : 'Logo (optional)'}</p>
+                    <p className="text-xs text-slate-500">
+                      {logo ? 'Move and resize it below. Saved on this phone.' : 'Adds your logo to every image of the video.'}
+                    </p>
+                  </div>
+                  <button onClick={() => logoInput.current?.click()} disabled={!!buildStatus} className={btnGhost}>
+                    {logo ? 'Change' : 'Add logo'}
                   </button>
+                  {logo && (
+                    <button onClick={removeLogo} disabled={!!buildStatus} className={btnGhost} aria-label="Remove logo">
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
+                  <input
+                    ref={logoInput}
+                    type="file"
+                    accept="image/*"
+                    hidden
+                    onChange={(e) => {
+                      pickLogo(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+                {logo && logoAspect && activeLogoSettings && (
+                  <LogoPreview
+                    logo={logo}
+                    aspect={logoAspect}
+                    settings={activeLogoSettings}
+                    onChange={changeLogoSettings}
+                    background={cards.find((c) => c.image)?.image?.url}
+                    disabled={!!buildStatus}
+                  />
                 )}
-                <input
-                  ref={logoInput}
-                  type="file"
-                  accept="image/*"
-                  hidden
-                  onChange={(e) => {
-                    pickLogo(e.target.files?.[0]);
-                    e.target.value = '';
-                  }}
-                />
               </div>
               {video && (
                 <div className="space-y-3">

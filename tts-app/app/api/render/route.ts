@@ -3,7 +3,8 @@ import { promises as fs, createReadStream } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { put, del } from '@vercel/blob';
-import { buildVideo } from '@/lib/video';
+import { buildVideo, type FrameLogo } from '@/lib/video';
+import { parsePlacement } from '@/lib/logo';
 import { deleteOldBlobs } from '@/lib/cleanup';
 
 // Vercel's free plan allows up to 300 seconds.
@@ -49,10 +50,11 @@ export async function POST(req: Request) {
   if (!items.every((it) => isBlobUrl(it?.imageUrl) && isBlobUrl(it?.audioUrl))) {
     return NextResponse.json({ error: { message: 'Every item needs a Vercel Blob imageUrl and audioUrl' } }, { status: 400 });
   }
-  // Optional logo for the top-right corner.
-  const logoUrl: string | undefined = body.logoUrl ?? undefined;
-  if (logoUrl !== undefined && !isBlobUrl(logoUrl)) {
-    return NextResponse.json({ error: { message: 'logoUrl must be a Vercel Blob URL' } }, { status: 400 });
+  // Optional logo: a Blob URL plus where it goes (see lib/logo.ts).
+  const logoUrl: string | undefined = body.logo?.url ?? undefined;
+  const logoPlace = body.logo ? parsePlacement(body.logo) : null;
+  if (body.logo && (!isBlobUrl(logoUrl) || !logoPlace)) {
+    return NextResponse.json({ error: { message: 'logo needs a Vercel Blob url, x, y and width' } }, { status: 400 });
   }
 
   // Runs alongside the build; awaited before responding.
@@ -67,14 +69,14 @@ export async function POST(req: Request) {
         return { imagePath, audioPath };
       }),
     );
-    let logoPath: string | undefined;
-    if (logoUrl) {
-      logoPath = path.join(workDir, `logo${extOf(logoUrl, '.png')}`);
-      await download(logoUrl, logoPath);
+    let logo: FrameLogo | undefined;
+    if (logoUrl && logoPlace) {
+      logo = { ...logoPlace, path: path.join(workDir, `logo${extOf(logoUrl, '.png')}`) };
+      await download(logoUrl, logo.path);
     }
     const downloadedAt = Date.now();
 
-    const result = await buildVideo(scenes, workDir, logoPath);
+    const result = await buildVideo(scenes, workDir, logo);
     // Stream the file in parts (multipart retries failed parts), instead of
     // holding the whole video in memory and sending it in one request.
     const { size: sizeBytes } = await fs.stat(result.outputPath);
