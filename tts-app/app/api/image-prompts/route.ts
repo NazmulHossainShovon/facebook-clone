@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { buildInstruction } from '@/lib/prompts';
 import { getGoogleAccessToken } from '@/lib/auth';
+import { isSignedIn, notSignedIn } from '@/lib/session';
 
 export const maxDuration = 60;
 
@@ -8,6 +9,7 @@ export const maxDuration = 60;
 const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
 export async function POST(req: Request) {
+  if (!isSignedIn(req)) return notSignedIn();
   const body = await req.json().catch(() => ({}));
   const parts: string[] = Array.isArray(body.parts) ? body.parts.filter((p: unknown) => typeof p === 'string') : [];
   const style = typeof body.style === 'string' && body.style.trim() ? body.style.trim().slice(0, 500) : 'photorealistic, cinematic lighting';

@@ -24,6 +24,7 @@ import { splitScript, charCount } from '@/lib/split';
 import { buildInstruction, parseNumberedList } from '@/lib/prompts';
 import { clampSettings, defaultLogoSettings, logoPlacement, type LogoSettings } from '@/lib/logo';
 import LogoPreview from './LogoPreview';
+import SignOutButton from '../SignOutButton';
 
 const DEFAULT_MAX_CHARS = 100;
 const MIN_MAX_CHARS = 20;
@@ -509,6 +510,7 @@ export default function ReelMaker() {
             <Link href="/" className="text-indigo-400 hover:text-indigo-300">
               Single voice
             </Link>
+            <SignOutButton className="text-xs" />
           </div>
         </div>
       </header>

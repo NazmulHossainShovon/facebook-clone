@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/auth';
 import { convertWavToMp3 } from '@/lib/audio-converter';
+import { isSignedIn, notSignedIn } from '@/lib/session';
 
 export async function POST(req: NextRequest) {
+  if (!isSignedIn(req)) return notSignedIn();
   try {
     const body = await req.json().catch(() => ({}));
 

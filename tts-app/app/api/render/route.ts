@@ -6,6 +6,7 @@ import { put, del } from '@vercel/blob';
 import { buildVideo, type FrameLogo } from '@/lib/video';
 import { parsePlacement } from '@/lib/logo';
 import { deleteOldBlobs } from '@/lib/cleanup';
+import { isSignedIn, notSignedIn } from '@/lib/session';
 
 // Vercel's free plan allows up to 300 seconds.
 export const maxDuration = 300;
@@ -39,6 +40,7 @@ function extOf(url: string, fallback: string) {
 }
 
 export async function POST(req: Request) {
+  if (!isSignedIn(req)) return notSignedIn();
   const started = Date.now();
   const body = await req.json().catch(() => ({}));
   const items: RenderItem[] = Array.isArray(body.items) ? body.items : [];

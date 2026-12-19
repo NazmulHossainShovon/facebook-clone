@@ -1,8 +1,10 @@
 import { del } from '@vercel/blob';
+import { isSignedIn, notSignedIn } from '@/lib/session';
 
 // Called by the Reel Maker once the finished video is saved on the phone,
 // so the MP4 does not sit in Blob storage. Only deletes files under videos/.
 export async function POST(req: Request) {
+  if (!isSignedIn(req)) return notSignedIn();
   const body = await req.json().catch(() => ({}));
   const value: unknown = body?.url;
   let url: URL;
