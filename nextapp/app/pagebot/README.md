@@ -1,0 +1,188 @@
+# PageBot
+
+PageBot (working name) is an AI sales assistant for Facebook-Page-based shops in Bangladesh (f-commerce). A shop owner connects their Facebook Page, adds their products and business details, and the AI answers customers on Messenger 24/7 in Bangla, understands product photos customers send, and takes cash-on-delivery orders. The owner sees every conversation and order in a dashboard and can take over any chat at any time.
+
+This file is the running record of the product: what it does, how it works, how to run it, and what we decided along the way. Add to it as the product grows.
+
+## Key Features (MVP)
+
+* **AI replies on Messenger**: Customers message the Page; the bot answers from the shop's own product list and business information, always in Bangla (see Business & Compliance Notes).
+* **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
+* **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
+* **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
+* **Order taking**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka, shows a summary with the total, and creates the order only after the customer confirms.
+* **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
+* **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
+* **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox.
+* **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
+* **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered, or cancelled).
+* **Test Playground**: Chat with the bot as a customer (including photos) without Facebook. It uses exactly the same prompt and order logic as Messenger.
+* **Encrypted Page tokens**: Facebook Page access tokens are stored AES-256-GCM encrypted and never returned by the API.
+
+## Dashboard Pages
+
+| Route | What it does |
+|---|---|
+| `/pagebot` | List shops, create a shop |
+| `/pagebot/[shopId]` | Business details, delivery charges, bot tone, bot on/off, Facebook Page connection, delete shop |
+| `/pagebot/[shopId]/products` | Add/edit/delete products, sizes, colors, stock, photos (upload or URL) |
+| `/pagebot/[shopId]/inbox` | Messenger conversations, manual reply, pause/resume bot per customer (polls every 5 s) |
+| `/pagebot/[shopId]/orders` | Orders and status changes (polls every 15 s) |
+| `/pagebot/[shopId]/playground` | Talk to the bot as a customer, without Facebook |
+
+Frontend code: `nextapp/app/pagebot/**`, `nextapp/components/pagebot/**`.
+
+## How a Message Flows
+
+```
+Customer sends a message / photo to the Page on Messenger
+        │
+        ▼
+Facebook POSTs the event to  /api/pagebot/webhook   (signed with the app secret)
+        │  signature checked, 200 returned immediately, work continues in the background
+        ▼
+Find the shop by Page ID → save the customer message (duplicate retries ignored by message id)
+        │
+        ├─ bot off for the shop, or paused for this customer → stop (owner handles it)
+        ▼
+Load the last 24 messages + download the latest photos/videos
+        │
+        ▼
+Gemini: system prompt (business info + full catalog + rules) + chat history (+ catalog photos if the
+customer sent a photo) → JSON { reply, handoff, order }
+        │
+        ├─ order present → validate + reserve stock + create order → send reply + order summary
+        ├─ order invalid → send "Sorry, I couldn't place the order yet: <reason>"
+        ├─ handoff → send reply, mark conversation "needs you" and pause the bot for it
+        ▼
+Send the reply with the Send API, save it with its Facebook message id
+(so the echo Facebook sends back for it is recognised and ignored)
+```
+
+Messages from the same customer are processed one at a time, in order (an in-memory chain per Page + customer), so two quick messages never get two overlapping answers.
+
+### Why the AI returns JSON instead of calling tools
+
+For the MVP the whole catalog fits in the prompt ("level 1" knowledge), and Gemini's structured output (`responseSchema`) gives one predictable answer per turn: the reply, a handoff flag, and an order only on the turn the customer confirms. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
+
+## Backend
+
+Code lives in `backend/src`:
+
+| File | Role |
+|---|---|
+| `routers/pagebotRouter.ts` | All `/api/pagebot` routes (webhook + dashboard API) |
+| `services/pagebot/botEngine.ts` | Webhook event processing, per-customer queue, AI turn, owner replies |
+| `services/pagebot/aiResponder.ts` | System prompt, Gemini call, media download, catalog photo matching |
+| `services/pagebot/orderService.ts` | Order validation, stock reservation, phone normalisation, summary text |
+| `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
+| `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
+| `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership |
+
+`index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
+
+### API Endpoints Reference
+
+Public (called by Facebook):
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/pagebot/webhook` | Webhook verification (`hub.verify_token` must equal `PAGEBOT_VERIFY_TOKEN`) |
+| POST | `/api/pagebot/webhook` | Messenger events; requires a valid `X-Hub-Signature-256` |
+
+Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the shop belongs to the user):
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET / POST | `/api/pagebot/shops` | List / create shops |
+| POST | `/api/pagebot/shops/demo` | Create (or reset) the fictional demo shop for the logged-in user |
+| GET / PATCH / DELETE | `/api/pagebot/shops/:shopId` | Read / update / delete a shop (delete removes all its data) |
+| POST | `/api/pagebot/shops/:shopId/facebook` | Connect a Page: `{ pageId, pageAccessToken }`; checks the token and subscribes the Page to the app |
+| DELETE | `/api/pagebot/shops/:shopId/facebook` | Disconnect the Page |
+| GET / POST | `/api/pagebot/shops/:shopId/products` | List / create products |
+| PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product |
+| GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations |
+| GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation |
+| PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you" |
+| POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
+| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders |
+| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final |
+| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }] }` → `{ messages, handoff, order }` |
+
+### Environment Variables (backend `.env`)
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `GEMINI_API_KEY` | yes | Google AI Studio key (already used by `/api/gemini`) |
+| `PAGEBOT_GEMINI_MODEL` | no | Default `gemini-flash-lite-latest`: about 1 s per reply. `gemini-flash-latest` is smarter but took 40–60 s per reply on the free tier in our test (Dec 2026), too slow for chat |
+| `PAGEBOT_GEMINI_FALLBACK_MODEL` | no | Default `gemini-flash-latest`. Tried once after the main model fails 3 times with overload/rate-limit errors (the free tier often answers 503 "high demand"). `none` disables it |
+| `FB_APP_SECRET` | for Messenger | Meta app → App settings → Basic → App secret. Webhooks are rejected without it |
+| `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
+| `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
+| `FB_GRAPH_VERSION` | no | Default `v23.0` |
+
+## Setting Up Facebook (development, no App Review needed)
+
+1. Go to developers.facebook.com → **Create app** → type **Business**.
+2. Add the **Messenger** product.
+3. Expose the backend over public HTTPS, e.g. `cloudflared tunnel --url http://localhost:4000` or `ngrok http 4000`.
+4. Messenger → **Webhooks**: callback URL `https://<tunnel>/api/pagebot/webhook`, verify token = `PAGEBOT_VERIFY_TOKEN`. Subscribe to `messages`, `messaging_postbacks`, `message_echoes`.
+5. Messenger → **Access tokens**: add the Page (you need full control of the Page) and **Generate token**. Copy the Page ID and token.
+6. In PageBot → shop → **Facebook Page**, paste the Page ID and token → **Connect Page**. This also subscribes the Page to the app.
+7. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
+
+### What works before App Review
+
+The app starts in Development mode with Standard Access. **Only people with a role on the Meta app (admins, developers, testers) get bot replies.** Messages from everyone else arrive in the Page's normal inbox and never reach PageBot. To answer real customers the app needs **Advanced Access to `pages_messaging`** through App Review, which needs **Business Verification** (a trade license is enough).
+
+## Business & Compliance Notes (decisions so far)
+
+* Market: Facebook-Page-based sellers in Bangladesh (clothing first, then food and others). First pilot: one real fashion Page.
+* Reply language is fixed for every shop, not a shop setting: the bot always writes everyday Bangladeshi Bangla in Bangla letters, even when the customer writes in English or Banglish. Product names, sizes, phone numbers and order codes stay in English, and numbers use English digits (৳850). Why: every customer is in Bangladesh and can read Bangla, one fixed language keeps replies consistent and easy to test, and the fast AI model mixed languages when it had to choose. The bot's fixed messages (order confirmation, order errors, handoff) are in Bangla too. Revisit only if shop owners ask for an English option.
+* Legal: sole proprietorship trade license from DNCC/DSCC + e-TIN, then a business bank account and a domain. Needed for Meta Business Verification and later for bKash/Nagad merchant accounts.
+* Meta: build and pilot in Development mode with testers → Business Verification → App Review (`pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `pages_show_list`; `pages_manage_engagement` if we add comment replies). App Review needs a privacy policy, a data deletion page and a screencast per permission.
+* Messaging rules: replies use `messaging_type: RESPONSE`, valid only within 24 hours of the customer's last message, which a reply bot always is. No promotional messages.
+* AI: Gemini free tier for development. Free-tier data may be used by Google for training, so switch to the paid tier before real customer data (phone numbers, addresses) flows through it.
+* Competitors exist (Probaho AI, Byte Minus, SSFlows, SetuChat, Reply.BD, Storea, Bartabox, Central Desk, BengalBot, TwingBot, ...). Plain AI replies are table stakes; reliability (never a wrong price), photo matching and a sharp niche are where we can win.
+
+## Demo Shop (fictional test data)
+
+`backend/src/scripts/seedPagebotDemo.ts` creates **Nilachol Fashion (Demo)**, a small fictional women's clothing shop for trying the AI in the Test Playground without Facebook:
+
+* 8 products: 3 kurtis (one **out of stock**), 2 three-pieces (one unstitched with no sizes), 2 sarees, 1 hijab. Prices from ৳350 to ৳4500. No photos.
+* Business info: online only, open 10am–10pm, cash on delivery inside Dhaka, bKash advance of the delivery charge outside Dhaka, 3-day exchange with conditions, no refunds, size guide.
+* Delivery ৳70 inside Dhaka and ৳130 outside. 1–2 days inside Dhaka, 3–5 days outside.
+
+Easiest: on `/pagebot`, click **Create demo shop**. It creates the shop for whoever is logged in (`POST /api/pagebot/shops/demo`) and opens its playground. From the command line:
+
+```bash
+cd backend
+npm run seed:pagebot -- you@example.com   # the email you log in to the dashboard with
+```
+
+The script prints the playground link. A shop only opens for the account that owns it; any other login gets "Shop not found". Running it again deletes that user's previous demo shop (with its test orders and chats) and recreates it, which is also how you reset stock after test orders.
+
+Good things to try: prices and sizes, the out-of-stock georgette kurti, a product that doesn't exist, bargaining, the exchange policy, a question the info doesn't answer (e.g. "showroom kothay?"), a full order inside and outside Dhaka, and a wrong phone number.
+
+## Testing
+
+```bash
+cd backend
+TEST_MONGODB_URI=mongodb://localhost:27017/x npx jest src/tests/pagebot.test.ts
+```
+
+Graph API and Gemini are mocked; a local MongoDB is needed (the test uses a `pagebot-test` database and drops it). For the real AI, use the dashboard **Test Playground**.
+
+## Known Limitations / Roadmap
+
+* **Facebook Login connect flow** instead of pasting a Page token (needs `pages_show_list` etc.; long-lived Page tokens from the user token).
+* **Comment replies**: answer "price?" comments publicly and send a private reply (`feed` webhook + `pages_manage_engagement`).
+* **Send product photos** back to customers (needs publicly reachable image URLs).
+* **Durable queue**: processing is in-process. A restart during an AI call drops that reply, and the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.
+* **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses the first 10 products with photos. Beyond that: search / embeddings.
+* **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, COD fraud check.
+* **Usage limits & billing** per shop (AI replies per month).
+* **Privacy policy + data deletion callback** pages, required for App Review.
+* **Realtime inbox** (socket.io is already in the backend) instead of polling.
+* Playground orders are real orders (marked "test") and reserve stock: cancel them to return the stock.

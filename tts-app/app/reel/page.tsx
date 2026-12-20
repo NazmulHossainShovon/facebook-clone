@@ -21,7 +21,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { splitScript, charCount } from '@/lib/split';
-import { buildInstruction, parseNumberedList } from '@/lib/prompts';
+import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLE, parseNumberedList, withStyle } from '@/lib/prompts';
 import { clampSettings, defaultLogoSettings, logoPlacement, type LogoSettings } from '@/lib/logo';
 import LogoPreview from './LogoPreview';
 import SignOutButton from '../SignOutButton';
@@ -87,7 +87,6 @@ const DEFAULT_VOICE: VoiceSettings = {
   languageCode: 'bn-bd',
   speakingRate: 1,
 };
-const DEFAULT_STYLE = 'photorealistic, cinematic lighting';
 
 const newId = () => Math.random().toString(36).slice(2, 10);
 
@@ -160,7 +159,7 @@ export default function ReelMaker() {
         // Restoring from localStorage can only happen after hydration.
         /* eslint-disable react-hooks/set-state-in-effect */
         setScript(saved.script ?? '');
-        setStyle(saved.style ?? DEFAULT_STYLE);
+        setStyle(!saved.style || saved.style === OLD_DEFAULT_STYLE ? DEFAULT_STYLE : saved.style);
         setMaxCharsInput(String(clampMaxChars(Number(saved.maxChars ?? DEFAULT_MAX_CHARS))));
         setVoice({ ...DEFAULT_VOICE, ...saved.voice });
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
@@ -308,7 +307,7 @@ export default function ReelMaker() {
   };
 
   const applyPasted = () => {
-    const list = parseNumberedList(pasted, cards.length);
+    const list = parseNumberedList(pasted, cards.length).map((p) => withStyle(p, style));
     setCards((cs) => cs.map((c, i) => ({ ...c, prompt: list[i] || c.prompt })));
     setPasted('');
     setManualPrompts(false);

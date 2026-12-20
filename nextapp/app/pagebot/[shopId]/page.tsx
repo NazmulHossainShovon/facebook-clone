@@ -1,0 +1,257 @@
+"use client";
+
+import { useParams, useRouter } from "next/navigation";
+import { FormEvent, useEffect, useState } from "react";
+import apiClient from "../../lib/api-client";
+import {
+  Shop,
+  errorMessage,
+  inputClass,
+  labelClass,
+  primaryButton,
+  secondaryButton,
+} from "components/pagebot/types";
+
+function announce(shop: Shop) {
+  window.dispatchEvent(new CustomEvent("pagebot:shop-updated", { detail: shop }));
+}
+
+export default function ShopSettings() {
+  const { shopId } = useParams<{ shopId: string }>();
+  const router = useRouter();
+  const [shop, setShop] = useState<Shop | null>(null);
+  const [form, setForm] = useState<Shop | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  const [pageId, setPageId] = useState("");
+  const [pageToken, setPageToken] = useState("");
+  const [connecting, setConnecting] = useState(false);
+
+  useEffect(() => {
+    apiClient
+      .get(`/api/pagebot/shops/${shopId}`)
+      .then((res) => {
+        setShop(res.data);
+        setForm(res.data);
+      })
+      .catch((e) => setNotice({ kind: "error", text: errorMessage(e) }));
+  }, [shopId]);
+
+  if (!form || !shop) {
+    return <div className="text-sm text-gray-500">{notice?.text || "Loading…"}</div>;
+  }
+
+  const update = <K extends keyof Shop>(key: K, value: Shop[K]) => setForm({ ...form, [key]: value });
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setNotice(null);
+    try {
+      const res = await apiClient.patch(`/api/pagebot/shops/${shopId}`, {
+        name: form.name,
+        businessInfo: form.businessInfo,
+        tone: form.tone,
+        deliveryChargeInsideDhaka: Number(form.deliveryChargeInsideDhaka) || 0,
+        deliveryChargeOutsideDhaka: Number(form.deliveryChargeOutsideDhaka) || 0,
+        deliveryTimeInfo: form.deliveryTimeInfo,
+        botEnabled: form.botEnabled,
+      });
+      setShop(res.data);
+      setForm(res.data);
+      announce(res.data);
+      setNotice({ kind: "ok", text: "Saved." });
+    } catch (err) {
+      setNotice({ kind: "error", text: errorMessage(err) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const connect = async (e: FormEvent) => {
+    e.preventDefault();
+    setConnecting(true);
+    setNotice(null);
+    try {
+      const res = await apiClient.post(`/api/pagebot/shops/${shopId}/facebook`, {
+        pageId: pageId.trim(),
+        pageAccessToken: pageToken.trim(),
+      });
+      setShop(res.data);
+      setForm({ ...form, fbPageId: res.data.fbPageId, fbPageName: res.data.fbPageName });
+      announce(res.data);
+      setPageToken("");
+      setNotice({ kind: "ok", text: `Connected to “${res.data.fbPageName}”.` });
+    } catch (err) {
+      setNotice({ kind: "error", text: errorMessage(err) });
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const disconnect = async () => {
+    if (!confirm("Disconnect this Facebook Page? The bot will stop answering on it.")) return;
+    try {
+      const res = await apiClient.delete(`/api/pagebot/shops/${shopId}/facebook`);
+      setShop(res.data);
+      announce(res.data);
+      setNotice({ kind: "ok", text: "Disconnected." });
+    } catch (err) {
+      setNotice({ kind: "error", text: errorMessage(err) });
+    }
+  };
+
+  const removeShop = async () => {
+    if (!confirm(`Delete “${shop.name}” with all its products, conversations and orders? This cannot be undone.`)) return;
+    try {
+      await apiClient.delete(`/api/pagebot/shops/${shopId}`);
+      router.push("/pagebot");
+    } catch (err) {
+      setNotice({ kind: "error", text: errorMessage(err) });
+    }
+  };
+
+  const webhookUrl = `${process.env.NEXT_PUBLIC_API_URL || "https://YOUR-PUBLIC-BACKEND"}/api/pagebot/webhook`;
+
+  return (
+    <div className="max-w-3xl space-y-8">
+      <div>
+        <h1 className="text-2xl font-bold">{shop.name}</h1>
+        <p className="text-sm text-gray-600">Everything the AI knows about your business comes from this page and Products.</p>
+      </div>
+
+      {notice ? (
+        <div className={`rounded p-3 text-sm ${notice.kind === "ok" ? "bg-green-50 text-green-800" : "bg-red-50 text-red-700"}`}>
+          {notice.text}
+        </div>
+      ) : null}
+
+      {/* ---------------- Facebook connection ---------------- */}
+      <section className="rounded border p-4">
+        <h2 className="mb-2 text-lg font-semibold">Facebook Page</h2>
+        {shop.fbPageId ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm">
+              Connected to <strong>{shop.fbPageName}</strong> <span className="text-gray-500">(ID {shop.fbPageId})</span>
+            </div>
+            <button type="button" className={secondaryButton} onClick={disconnect}>
+              Disconnect
+            </button>
+          </div>
+        ) : (
+          <form onSubmit={connect} className="space-y-3">
+            <p className="text-sm text-gray-600">
+              MVP setup: paste the Page ID and a Page access token from your Meta app (see the README for the exact
+              steps). Later this becomes a one-click “Continue with Facebook” button.
+            </p>
+            <div>
+              <label className={labelClass}>Page ID</label>
+              <input className={inputClass} value={pageId} onChange={(e) => setPageId(e.target.value)} placeholder="e.g. 102938475610293" />
+            </div>
+            <div>
+              <label className={labelClass}>Page access token</label>
+              <input
+                className={inputClass}
+                type="password"
+                autoComplete="off"
+                value={pageToken}
+                onChange={(e) => setPageToken(e.target.value)}
+                placeholder="EAAB…"
+              />
+            </div>
+            <button className={primaryButton} disabled={connecting || !pageId.trim() || !pageToken.trim()}>
+              {connecting ? "Connecting…" : "Connect Page"}
+            </button>
+          </form>
+        )}
+        <div className="mt-4 rounded bg-gray-50 p-3 text-xs text-gray-600">
+          Webhook URL for the Meta app dashboard (must be public HTTPS, e.g. through a Cloudflare Tunnel or ngrok):
+          <code className="mt-1 block break-all text-gray-800">{webhookUrl}</code>
+          Until the Meta app passes App Review, only people with a role on the app (admins, developers, testers) get
+          AI replies. Other customers&apos; messages just land in the normal Page inbox.
+        </div>
+      </section>
+
+      {/* ---------------- Business info ---------------- */}
+      <form onSubmit={save} className="space-y-4 rounded border p-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-semibold">Business details</h2>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={form.botEnabled} onChange={(e) => update("botEnabled", e.target.checked)} />
+            Bot answers customers
+          </label>
+        </div>
+
+        <div>
+          <label className={labelClass}>Shop name</label>
+          <input className={inputClass} value={form.name} onChange={(e) => update("name", e.target.value)} />
+        </div>
+
+        <div>
+          <label className={labelClass}>Business information</label>
+          <textarea
+            className={`${inputClass} h-48`}
+            value={form.businessInfo}
+            onChange={(e) => update("businessInfo", e.target.value)}
+            placeholder={`Write everything a customer might ask about, for example:
+- Payment: cash on delivery. Outside Dhaka, ৳120 delivery charge in advance by bKash 017XXXXXXXX.
+- Exchange within 3 days if the size doesn't fit. No refunds.
+- We reply 10am–10pm. Showroom: none, online only.
+- All kurtis are cotton, made in Bangladesh.`}
+          />
+          <p className="mt-1 text-xs text-gray-500">The bot only states facts written here or in Products. Anything else goes to you.</p>
+        </div>
+
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <label className={labelClass}>Delivery charge inside Dhaka (৳)</label>
+            <input
+              className={inputClass}
+              type="number"
+              min={0}
+              value={form.deliveryChargeInsideDhaka}
+              onChange={(e) => update("deliveryChargeInsideDhaka", Number(e.target.value))}
+            />
+          </div>
+          <div>
+            <label className={labelClass}>Delivery charge outside Dhaka (৳)</label>
+            <input
+              className={inputClass}
+              type="number"
+              min={0}
+              value={form.deliveryChargeOutsideDhaka}
+              onChange={(e) => update("deliveryChargeOutsideDhaka", Number(e.target.value))}
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className={labelClass}>Delivery time</label>
+          <input
+            className={inputClass}
+            value={form.deliveryTimeInfo}
+            onChange={(e) => update("deliveryTimeInfo", e.target.value)}
+            placeholder="Inside Dhaka 1–2 days, outside Dhaka 3–5 days"
+          />
+        </div>
+
+        <div>
+          <label className={labelClass}>How the bot should talk</label>
+          <textarea className={`${inputClass} h-20`} value={form.tone} onChange={(e) => update("tone", e.target.value)} />
+        </div>
+
+        <button className={primaryButton} disabled={saving}>
+          {saving ? "Saving…" : "Save"}
+        </button>
+      </form>
+
+      <section className="rounded border border-red-200 p-4">
+        <h2 className="mb-2 text-lg font-semibold text-red-700">Danger zone</h2>
+        <button type="button" className="rounded border border-red-300 px-4 py-2 text-sm text-red-700 hover:bg-red-50" onClick={removeShop}>
+          Delete shop
+        </button>
+      </section>
+    </div>
+  );
+}

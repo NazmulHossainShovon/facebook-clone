@@ -20,6 +20,7 @@ import { chartRouter } from "./routers/chartRouter";
 import { dpsRouter } from "./routers/dpsRouter";
 import { segmentRouter } from "./routers/segmentRouter";
 import flagpilotRouter from "./routers/flagpilot";
+import { pagebotRouter } from "./routers/pagebotRouter";
 import { startFlagpilotTrackWorker } from "./queues/flagpilotTrackQueue";
 import { installProcessErrorReporting } from "./observability/errors";
 import { createServer } from "http";
@@ -76,6 +77,10 @@ app.use(
 
 // Use raw body parser specifically for Paddle webhooks before the JSON parser
 app.use("/paddle/webhook", express.raw({ type: "application/json" }));
+// PageBot: Facebook signs the raw webhook body, so keep it raw. The dashboard playground sends
+// photos as base64, so its JSON may be bigger than the default 100kb.
+app.use("/api/pagebot/webhook", express.raw({ type: "*/*", limit: "5mb" }));
+app.use("/api/pagebot/shops", express.json({ limit: "15mb" }));
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -101,6 +106,7 @@ app.use("/api/charts", chartRouter);
 app.use("/api/dps", dpsRouter);
 app.use("/api/segment", segmentRouter);
 app.use("/api/flagpilot", flagpilotRouter);
+app.use("/api/pagebot", pagebotRouter);
 
 // Separate route for Paddle webhook to avoid JSON parsing interference
 import { handlePaddleWebhook } from "./routers/paymentRouter";

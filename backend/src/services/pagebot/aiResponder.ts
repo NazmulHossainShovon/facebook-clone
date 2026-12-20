@@ -1,0 +1,307 @@
+import axios from "axios";
+import { IPagebotShop } from "../../models/pagebotShopModel";
+import { IPagebotProduct } from "../../models/pagebotProductModel";
+
+/**
+ * Asks Gemini for the next reply in a customer conversation.
+ *
+ * MVP approach ("level 1" in the README): the whole catalog and the business info go into the
+ * system prompt. Gemini answers with JSON: the reply text, whether a human is needed, and an order
+ * once the customer has confirmed one. Prices and totals are never taken from the AI: the order
+ * service recomputes them from the database.
+ */
+
+const MODEL = process.env.PAGEBOT_GEMINI_MODEL || "gemini-flash-lite-latest";
+/** Used when the main model is overloaded. Slower, but a late answer beats no answer. Set to "none" to disable. */
+const FALLBACK_MODEL = process.env.PAGEBOT_GEMINI_FALLBACK_MODEL || "gemini-flash-latest";
+const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
+const MAX_PRODUCT_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_PRODUCT_IMAGES = 10;
+const HISTORY_LIMIT = 24;
+
+export type ChatTurn = {
+  role: "customer" | "bot" | "owner";
+  text: string;
+  /** Media the customer sent. Only the latest turns' media is sent to the AI. */
+  media?: { mimeType: string; base64: string }[];
+  /** Attachment types we could not pass to the AI (too big, unsupported). */
+  skippedMedia?: string[];
+};
+
+export type AiOrderItem = { productId: string; size?: string; color?: string; quantity: number };
+
+export type AiOrder = {
+  customerName: string;
+  phone: string;
+  address: string;
+  deliveryArea: "inside_dhaka" | "outside_dhaka";
+  note?: string;
+  items: AiOrderItem[];
+};
+
+export type AiResult = {
+  reply: string;
+  handoff: boolean;
+  handoffReason?: string;
+  order?: AiOrder | null;
+};
+
+const RESPONSE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    reply: { type: "STRING", description: "The message to send to the customer." },
+    handoff: {
+      type: "BOOLEAN",
+      description: "true if a human from the shop must take over this conversation.",
+    },
+    handoffReason: { type: "STRING" },
+    order: {
+      type: "OBJECT",
+      nullable: true,
+      description:
+        "Only when the customer has explicitly confirmed the final order summary in their latest message. Otherwise null.",
+      properties: {
+        customerName: { type: "STRING" },
+        phone: { type: "STRING" },
+        address: { type: "STRING" },
+        deliveryArea: { type: "STRING", enum: ["inside_dhaka", "outside_dhaka"] },
+        note: { type: "STRING" },
+        items: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              productId: { type: "STRING" },
+              size: { type: "STRING" },
+              color: { type: "STRING" },
+              quantity: { type: "INTEGER" },
+            },
+            required: ["productId", "quantity"],
+          },
+        },
+      },
+      required: ["customerName", "phone", "address", "deliveryArea", "items"],
+    },
+  },
+  required: ["reply", "handoff"],
+};
+
+function productLine(p: IPagebotProduct): string {
+  const bits = [
+    `id=${p._id}`,
+    `name="${p.name}"`,
+    `price=৳${p.price}`,
+    p.sizes.length ? `sizes=${p.sizes.join("/")}` : "",
+    p.colors.length ? `colors=${p.colors.join("/")}` : "",
+    p.stock > 0 ? `in stock (${p.stock})` : "OUT OF STOCK",
+    p.description ? `about: ${p.description.replace(/\s+/g, " ").slice(0, 300)}` : "",
+  ];
+  return "- " + bits.filter(Boolean).join(" | ");
+}
+
+export function buildSystemPrompt(
+  shop: IPagebotShop,
+  products: IPagebotProduct[],
+  placedOrderCodes: string[] = []
+): string {
+  return `You are the Messenger sales assistant for "${shop.name}", an online shop that sells through its Facebook Page in Bangladesh.
+
+LANGUAGE (fixed; it decides only the language and script, while STYLE below decides tone and how to address the customer):
+Always write "reply" in everyday Bangladeshi Bangla using Bangla letters, whatever language the customer writes in (English, Banglish or Bangla). Never reply in English sentences and never write Bangla with English letters.
+- Write casual spoken Bangla (চলিত ভাষা), the way a friendly shop assistant texts. Short sentences. No bookish words.
+- Keep these in English exactly as written above: the shop name, product names, sizes (S, M, L, XL), colors that are product options, phone numbers and order codes.
+- Write every number with English digits (৳850, 3 দিন), never Bangla digits. Write prices as ৳850 only, without adding "টাকা".
+Example: customer "how much is the cotton kurti?" → "Block Print Cotton Kurti এর দাম ৳850। M, L, XL সাইজ আছে। কোন সাইজ লাগবে?" (the example shows language only; address the customer the way STYLE says)
+
+STYLE: ${shop.tone}
+Keep replies short, like a real shop assistant on Messenger. No markdown, no headings. Use ৳ for prices.
+
+BUSINESS INFORMATION (the only facts you may state about the business):
+${shop.businessInfo || "(none given)"}
+Delivery charge inside Dhaka: ৳${shop.deliveryChargeInsideDhaka}. Outside Dhaka: ৳${shop.deliveryChargeOutsideDhaka}.
+${shop.deliveryTimeInfo ? `Delivery time: ${shop.deliveryTimeInfo}` : ""}
+
+PRODUCT CATALOG (the only products, prices and stock that exist):
+${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
+
+RULES:
+1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
+2. If the customer sends a photo, compare it with the catalog (product photos may be attached, labelled with their id). If you are not sure which product it is, ask, or hand off. Never guess a price for an unknown item.
+3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem, wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
+4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Then show a short summary with item prices, delivery charge and total, and ask the customer to confirm.
+5. Fill "order" ONLY in the turn where the customer clearly confirms that summary (e.g. "yes", "confirm", "ji", "ok order koren"). Use the exact product ids from the catalog. In all other turns order must be null.
+6. Payment is cash on delivery unless the business information says otherwise.
+${placedOrderCodes.length ? `7. Orders already placed in this conversation: ${placedOrderCodes.join(", ")}. Do not place them again; only create a new order if the customer asks for something new.` : ""}
+
+Messages marked [Shop owner] were written by a human from the shop. Stay consistent with them.`;
+}
+
+/** Downloads media so it can be sent to Gemini inline. Returns null if too big or unreachable. */
+export async function fetchMedia(
+  url: string,
+  maxBytes = MAX_MEDIA_BYTES
+): Promise<{ mimeType: string; base64: string } | null> {
+  try {
+    const res = await axios.get<ArrayBuffer>(url, {
+      responseType: "arraybuffer",
+      timeout: 20000,
+      maxContentLength: maxBytes,
+    });
+    const mimeType = String(res.headers["content-type"] || "").split(";")[0].trim();
+    if (!/^(image|video|audio)\//.test(mimeType)) return null;
+    return { mimeType, base64: Buffer.from(res.data).toString("base64") };
+  } catch {
+    return null;
+  }
+}
+
+// Small in-memory cache so catalog photos are not downloaded for every customer image
+const productImageCache = new Map<string, { mimeType: string; base64: string } | null>();
+const PRODUCT_IMAGE_CACHE_MAX = 30;
+
+async function productImage(url: string) {
+  if (productImageCache.has(url)) return productImageCache.get(url) ?? null;
+  const media = await fetchMedia(url, MAX_PRODUCT_IMAGE_BYTES);
+  if (productImageCache.size >= PRODUCT_IMAGE_CACHE_MAX) {
+    const first = productImageCache.keys().next().value;
+    if (first !== undefined) productImageCache.delete(first);
+  }
+  productImageCache.set(url, media);
+  return media;
+}
+
+type GeminiPart = { text: string } | { inline_data: { mime_type: string; data: string } };
+type GeminiContent = { role: "user" | "model"; parts: GeminiPart[] };
+
+function toContents(history: ChatTurn[]): GeminiContent[] {
+  const contents: GeminiContent[] = [];
+  for (const turn of history.slice(-HISTORY_LIMIT)) {
+    const role = turn.role === "customer" ? "user" : "model";
+    const parts: GeminiPart[] = [];
+    const prefix = turn.role === "owner" ? "[Shop owner] " : "";
+    for (const m of turn.media || []) {
+      parts.push({ inline_data: { mime_type: m.mimeType, data: m.base64 } });
+    }
+    const skipped = turn.skippedMedia?.length
+      ? ` [customer also sent: ${turn.skippedMedia.join(", ")} that you cannot see]`
+      : "";
+    const text = `${prefix}${turn.text || ""}${skipped}`.trim();
+    if (text) parts.push({ text });
+    if (!parts.length) continue;
+    // Gemini wants alternating roles: merge consecutive turns from the same side
+    const last = contents[contents.length - 1];
+    if (last && last.role === role) last.parts.push(...parts);
+    else contents.push({ role, parts });
+  }
+  // The conversation must start with the user
+  while (contents.length && contents[0].role !== "user") contents.shift();
+  return contents;
+}
+
+export async function generateReply(
+  shop: IPagebotShop,
+  products: IPagebotProduct[],
+  history: ChatTurn[],
+  placedOrderCodes: string[] = []
+): Promise<AiResult> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
+
+  const contents = toContents(history);
+  if (!contents.length) throw new Error("Nothing to reply to");
+
+  // When the customer's latest message has a photo, show the AI the catalog photos to match against
+  const latest = contents[contents.length - 1];
+  const customerSentImage =
+    latest.role === "user" &&
+    latest.parts.some((p) => "inline_data" in p && p.inline_data.mime_type.startsWith("image/"));
+  if (customerSentImage) {
+    const withImages = products.filter((p) => p.imageUrls.length).slice(0, MAX_PRODUCT_IMAGES);
+    const catalogParts: GeminiPart[] = [];
+    const images = await Promise.all(withImages.map((p) => productImage(p.imageUrls[0])));
+    withImages.forEach((p, i) => {
+      const img = images[i];
+      if (!img) return;
+      catalogParts.push({ text: `Catalog photo of product id=${p._id} ("${p.name}"):` });
+      catalogParts.push({ inline_data: { mime_type: img.mimeType, data: img.base64 } });
+    });
+    if (catalogParts.length) {
+      latest.parts.unshift(
+        { text: "[Reference: the shop's catalog photos, not sent by the customer]" },
+        ...catalogParts,
+        { text: "[End of catalog photos. The customer's message follows]" }
+      );
+    }
+  }
+
+  const body = {
+    systemInstruction: { parts: [{ text: buildSystemPrompt(shop, products, placedOrderCodes) }] },
+    contents,
+    generationConfig: {
+      temperature: 0.4,
+      responseMimeType: "application/json",
+      responseSchema: RESPONSE_SCHEMA,
+    },
+  };
+
+  const res = await callGemini(body, apiKey);
+
+  const text: string | undefined = res.data?.candidates?.[0]?.content?.parts
+    ?.map((p: { text?: string }) => p.text || "")
+    .join("");
+  if (!text) throw new Error("Gemini returned no answer");
+
+  let parsed: AiResult;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("Gemini returned invalid JSON");
+  }
+  if (typeof parsed.reply !== "string") throw new Error("Gemini answer has no reply");
+  return {
+    reply: parsed.reply.trim(),
+    handoff: Boolean(parsed.handoff),
+    handoffReason: parsed.handoffReason,
+    order: parsed.order && Array.isArray(parsed.order.items) && parsed.order.items.length ? parsed.order : null,
+  };
+}
+
+const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * The free tier often answers 503 "high demand" or 429. Retry the main model twice with backoff,
+ * then try the fallback model once. Other errors (bad request, bad key) fail straight away.
+ */
+async function callGemini(body: unknown, apiKey: string) {
+  const attempts: { model: string; delay: number }[] = [
+    { model: MODEL, delay: 0 },
+    { model: MODEL, delay: 1500 },
+    { model: MODEL, delay: 4000 },
+  ];
+  if (FALLBACK_MODEL && FALLBACK_MODEL !== "none" && FALLBACK_MODEL !== MODEL) {
+    attempts.push({ model: FALLBACK_MODEL, delay: 0 });
+  }
+  let lastError: any;
+  for (const { model, delay } of attempts) {
+    if (delay) await sleep(delay);
+    try {
+      return await axios.post(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        body,
+        {
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          timeout: 90000,
+        }
+      );
+    } catch (error: any) {
+      lastError = error;
+      const status = error?.response?.status;
+      // Timeouts and dropped connections are worth another try too
+      const networkError = ["ECONNABORTED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "EPIPE"].includes(error?.code);
+      if (!RETRYABLE.has(status) && !networkError) throw error;
+      console.warn(`[pagebot] Gemini ${model} failed (${status || error.code}), retrying`);
+    }
+  }
+  throw lastError;
+}

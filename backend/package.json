@@ -8,6 +8,7 @@
     "build": "tsc",
     "start": "node -r ./build/instrumentation.js build/index.js",
     "seed": "ts-node --transpile-only src/scripts/seedTeams.ts",
+    "seed:pagebot": "ts-node --transpile-only src/scripts/seedPagebotDemo.ts",
     "test": "jest --runInBand --detectOpenHandles --forceExit",
     "openapi:generate": "ts-node --transpile-only src/scripts/generateFlagpilotOpenapi.ts",
     "openapi:check": "ts-node --transpile-only src/scripts/generateFlagpilotOpenapi.ts --check",

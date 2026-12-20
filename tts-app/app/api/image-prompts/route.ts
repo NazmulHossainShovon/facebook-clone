@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { buildInstruction } from '@/lib/prompts';
+import { buildInstruction, DEFAULT_STYLE, withStyle } from '@/lib/prompts';
 import { getGoogleAccessToken } from '@/lib/auth';
 import { isSignedIn, notSignedIn } from '@/lib/session';
 
@@ -12,7 +12,7 @@ export async function POST(req: Request) {
   if (!isSignedIn(req)) return notSignedIn();
   const body = await req.json().catch(() => ({}));
   const parts: string[] = Array.isArray(body.parts) ? body.parts.filter((p: unknown) => typeof p === 'string') : [];
-  const style = typeof body.style === 'string' && body.style.trim() ? body.style.trim().slice(0, 500) : 'photorealistic, cinematic lighting';
+  const style = typeof body.style === 'string' && body.style.trim() ? body.style.trim().slice(0, 500) : DEFAULT_STYLE;
 
   if (parts.length === 0 || parts.length > 100) {
     return NextResponse.json({ error: { message: 'Send between 1 and 100 parts' } }, { status: 400 });
@@ -83,6 +83,6 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: { message: 'Gemini returned an unexpected answer; try again' } }, { status: 502 });
   }
   // Pad or trim so there is always exactly one prompt per part.
-  const fixed = parts.map((_, i) => (prompts as string[])[i] ?? '');
+  const fixed = parts.map((_, i) => withStyle((prompts as string[])[i] ?? '', style));
   return NextResponse.json({ prompts: fixed, model: MODEL });
 }

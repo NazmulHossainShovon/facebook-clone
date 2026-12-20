@@ -1,0 +1,52 @@
+import mongoose, { Document, Schema } from "mongoose";
+
+/**
+ * PageBot: one shop = one business owner's Facebook Page plus everything the AI needs to know
+ * about that business. See nextapp/app/pagebot/README.md.
+ */
+export interface IPagebotShop extends Document {
+  _id: mongoose.Types.ObjectId;
+  ownerId: string;
+  name: string;
+  /** Free text the AI answers from: payment methods, return policy, opening hours, etc. */
+  businessInfo: string;
+  /** How the bot should talk, e.g. "friendly, reply in the customer's language". */
+  tone: string;
+  deliveryChargeInsideDhaka: number;
+  deliveryChargeOutsideDhaka: number;
+  deliveryTimeInfo: string;
+  /** Master switch. When off, messages are stored but the bot never replies. */
+  botEnabled: boolean;
+  fbPageId?: string;
+  fbPageName?: string;
+  /** Encrypted with services/pagebot/tokenCrypto. Never returned by the API. */
+  fbPageAccessTokenEnc?: string;
+  fbConnectedAt?: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const pagebotShopSchema = new Schema<IPagebotShop>(
+  {
+    ownerId: { type: String, required: true, index: true },
+    name: { type: String, required: true, trim: true },
+    businessInfo: { type: String, default: "" },
+    tone: {
+      type: String,
+      default:
+        "Friendly and short. Reply in the same language the customer uses (Bangla, Banglish or English).",
+    },
+    deliveryChargeInsideDhaka: { type: Number, default: 60 },
+    deliveryChargeOutsideDhaka: { type: Number, default: 120 },
+    deliveryTimeInfo: { type: String, default: "" },
+    botEnabled: { type: Boolean, default: true },
+    // One Page can only belong to one shop, otherwise a webhook would not know where to go
+    fbPageId: { type: String, index: { unique: true, sparse: true } },
+    fbPageName: { type: String },
+    fbPageAccessTokenEnc: { type: String, select: false },
+    fbConnectedAt: { type: Date },
+  },
+  { timestamps: true }
+);
+
+export const PagebotShop = mongoose.model<IPagebotShop>("PagebotShop", pagebotShopSchema);

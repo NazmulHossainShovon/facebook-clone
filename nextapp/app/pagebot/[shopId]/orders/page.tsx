@@ -1,0 +1,127 @@
+"use client";
+
+import { useParams } from "next/navigation";
+import { useEffect, useState } from "react";
+import apiClient from "../../../lib/api-client";
+import { ORDER_STATUSES, Order, OrderStatus, errorMessage } from "components/pagebot/types";
+
+const statusStyle: Record<OrderStatus, string> = {
+  pending: "bg-yellow-100 text-yellow-800",
+  confirmed: "bg-blue-100 text-blue-800",
+  shipped: "bg-purple-100 text-purple-800",
+  delivered: "bg-green-100 text-green-800",
+  cancelled: "bg-gray-200 text-gray-600",
+};
+
+export default function Orders() {
+  const { shopId } = useParams<{ shopId: string }>();
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState<OrderStatus | "all">("all");
+  const [error, setError] = useState("");
+
+  const load = () =>
+    apiClient
+      .get(`/api/pagebot/shops/${shopId}/orders`)
+      .then((res) => setOrders(res.data || []))
+      .catch((e) => setError(errorMessage(e)))
+      .finally(() => setLoading(false));
+
+  useEffect(() => {
+    load();
+    const timer = setInterval(load, 15000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shopId]);
+
+  const setStatus = async (order: Order, status: OrderStatus) => {
+    if (status === "cancelled" && !confirm(`Cancel order ${order.code}? Its stock goes back to the products.`)) return;
+    try {
+      const res = await apiClient.patch(`/api/pagebot/shops/${shopId}/orders/${order._id}`, { status });
+      setOrders((list) => list.map((o) => (o._id === order._id ? res.data : o)));
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const shown = filter === "all" ? orders : orders.filter((o) => o.status === filter);
+
+  return (
+    <div className="max-w-5xl space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h1 className="text-2xl font-bold">Orders</h1>
+          <p className="text-sm text-gray-600">Orders the bot took on Messenger (and test orders from the playground).</p>
+        </div>
+        <select className="rounded border px-2 py-1 text-sm" value={filter} onChange={(e) => setFilter(e.target.value as OrderStatus | "all")}>
+          <option value="all">All statuses</option>
+          {ORDER_STATUSES.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {error ? <div className="rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
+      {loading ? <div className="text-sm text-gray-500">Loading…</div> : null}
+      {!loading && !shown.length ? <div className="rounded border p-4 text-sm text-gray-600">No orders.</div> : null}
+
+      <ul className="space-y-3">
+        {shown.map((o) => (
+          <li key={o._id} className="rounded border p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-mono font-semibold">#{o.code}</span>
+                <span className={`rounded px-2 py-0.5 text-xs ${statusStyle[o.status]}`}>{o.status}</span>
+                {o.source === "playground" ? <span className="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">test</span> : null}
+              </div>
+              <div className="text-xs text-gray-500">{new Date(o.createdAt).toLocaleString()}</div>
+            </div>
+
+            <div className="mt-2 grid gap-3 text-sm md:grid-cols-2">
+              <div>
+                <div className="font-medium">{o.customerName || "—"}</div>
+                <a href={`tel:${o.phone}`} className="text-blue-700">
+                  {o.phone}
+                </a>
+                <div className="text-gray-700">{o.address}</div>
+                <div className="text-xs text-gray-500">{o.deliveryArea === "outside_dhaka" ? "Outside Dhaka" : "Inside Dhaka"}</div>
+                {o.note ? <div className="mt-1 text-xs italic text-gray-600">Note: {o.note}</div> : null}
+              </div>
+              <div>
+                {o.items.map((i, idx) => (
+                  <div key={idx} className="flex justify-between">
+                    <span>
+                      {i.name}
+                      {[i.size, i.color].filter(Boolean).length ? ` (${[i.size, i.color].filter(Boolean).join(", ")})` : ""} × {i.quantity}
+                    </span>
+                    <span>৳{i.unitPrice * i.quantity}</span>
+                  </div>
+                ))}
+                <div className="flex justify-between text-gray-600">
+                  <span>Delivery</span>
+                  <span>৳{o.deliveryCharge}</span>
+                </div>
+                <div className="flex justify-between border-t pt-1 font-semibold">
+                  <span>Total</span>
+                  <span>৳{o.total}</span>
+                </div>
+              </div>
+            </div>
+
+            {o.status !== "cancelled" ? (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {ORDER_STATUSES.filter((s) => s !== o.status).map((s) => (
+                  <button key={s} className="rounded border px-2 py-1 text-xs hover:bg-gray-50" onClick={() => setStatus(o, s)}>
+                    Mark {s}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}

@@ -1,0 +1,73 @@
+export type Shop = {
+  _id: string;
+  name: string;
+  businessInfo: string;
+  tone: string;
+  deliveryChargeInsideDhaka: number;
+  deliveryChargeOutsideDhaka: number;
+  deliveryTimeInfo: string;
+  botEnabled: boolean;
+  fbPageId?: string;
+  fbPageName?: string;
+  fbConnectedAt?: string;
+};
+
+export type Product = {
+  _id: string;
+  name: string;
+  description: string;
+  price: number;
+  sizes: string[];
+  colors: string[];
+  stock: number;
+  imageUrls: string[];
+  active: boolean;
+};
+
+export type Conversation = {
+  _id: string;
+  psid: string;
+  customerName?: string;
+  botPaused: boolean;
+  needsHuman: boolean;
+  lastMessageAt: string;
+  lastMessagePreview: string;
+};
+
+export type Message = {
+  _id: string;
+  role: "customer" | "bot" | "owner";
+  text: string;
+  attachments: { type: string; url: string }[];
+  createdAt: string;
+};
+
+export type OrderStatus = "pending" | "confirmed" | "shipped" | "delivered" | "cancelled";
+export const ORDER_STATUSES: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered", "cancelled"];
+
+export type Order = {
+  _id: string;
+  code: string;
+  source: "messenger" | "playground";
+  customerName: string;
+  phone: string;
+  address: string;
+  deliveryArea: "inside_dhaka" | "outside_dhaka";
+  items: { productId: string; name: string; size?: string; color?: string; quantity: number; unitPrice: number }[];
+  subtotal: number;
+  deliveryCharge: number;
+  total: number;
+  note: string;
+  status: OrderStatus;
+  createdAt: string;
+};
+
+/** Pulls the server's message out of an axios error. */
+export function errorMessage(error: any, fallback = "Something went wrong"): string {
+  return error?.response?.data?.message || error?.message || fallback;
+}
+
+export const inputClass = "w-full rounded border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none";
+export const labelClass = "mb-1 block text-sm font-medium text-gray-700";
+export const primaryButton = "rounded bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50";
+export const secondaryButton = "rounded border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50";

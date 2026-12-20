@@ -1,6 +1,14 @@
 // The instruction given to the AI that writes one image prompt per voice.
 // Also copied to the clipboard when no Gemini key is set, so it can be pasted
 // into ChatGPT instead.
+// Default look: human-like characters, but clearly 3D cartoon / game style,
+// never photorealistic people.
+export const DEFAULT_STYLE =
+  'stylized 3D cartoon, like a modern animated movie or video game, soft lighting, vibrant colors';
+
+// The default used before the cartoon look; saved settings with it are upgraded.
+export const OLD_DEFAULT_STYLE = 'photorealistic, cinematic lighting';
+
 export function buildInstruction(parts: string[], style: string) {
   const numbered = parts.map((p, i) => `${i + 1}. ${p}`).join('\n');
   return [
@@ -11,12 +19,25 @@ export function buildInstruction(parts: string[], style: string) {
     '- Write each prompt in English, 1–3 sentences, describing one clear scene that matches what that part says.',
     '- Keep people, places and look consistent across all prompts so the images feel like one video.',
     '- Each prompt is used on its own in an image generator, so never refer to other prompts (no "the same woman", "as before", "previous scene"). Instead repeat the full description of any recurring person (age, look, clothes) in every prompt where they appear.',
+    '- Women: never show a woman\'s or girl\'s face. Show her from behind, turned fully away, with her face out of frame, or with her face fully covered by a veil (niqab). Say this explicitly in every prompt that has a woman or girl, e.g. "her face is not visible, seen from behind".',
+    '- Prophets (any prophet, including Prophet Muhammad, peace be upon him) and the Companions of Prophet Muhammad (Sahaba, e.g. Abu Bakr, Umar, Uthman, Ali, Bilal, Khadijah, Aisha): never show them as a person, figure, silhouette, face, body, hands or shadow, and never write their names in the prompt. Where one of them would appear, describe instead "a soft glowing vertical elliptical light" (a tall oval of gentle white-gold light) standing in that spot, with the rest of the scene around it. If the part is only about them, show the setting with that light in it.',
     '- Vertical 9:16 composition. No text, letters, captions or watermarks in the image.',
     `- Visual style for every image: ${style}`,
+    '- Do not write the style words in the prompts: the app adds the style to the start of every prompt itself. Just describe the scene so it fits that style.',
+    '- People are stylized 3D cartoon characters (human-like, with expressive features, like characters in an animated movie or a video game), never photorealistic or real-looking humans. Unless the style above clearly asks for realism, avoid words like "photorealistic", "realistic", "photo", "ultra-detailed skin" or "cinematic photograph".',
     '',
     'Narration parts:',
     numbered,
   ].join('\n');
+}
+
+// Puts the full style at the start of a prompt (the AI tends to shorten it).
+export function withStyle(prompt: string, style: string) {
+  const p = prompt.trim();
+  if (!p) return p;
+  const s = style.trim().replace(/[.\s]+$/, '');
+  if (!s || p.toLowerCase().startsWith(s.toLowerCase())) return p;
+  return `${s}. ${p}`;
 }
 
 // Reads a numbered list ("1. ...", "2) ...") pasted back from a chatbot.

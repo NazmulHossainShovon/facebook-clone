@@ -1,0 +1,81 @@
+import mongoose, { Document, Schema } from "mongoose";
+
+export const PAGEBOT_ORDER_STATUSES = [
+  "pending",
+  "confirmed",
+  "shipped",
+  "delivered",
+  "cancelled",
+] as const;
+export type PagebotOrderStatus = (typeof PAGEBOT_ORDER_STATUSES)[number];
+
+export interface IPagebotOrderItem {
+  productId: mongoose.Types.ObjectId;
+  name: string;
+  size?: string;
+  color?: string;
+  quantity: number;
+  unitPrice: number;
+}
+
+export interface IPagebotOrder extends Document {
+  _id: mongoose.Types.ObjectId;
+  shopId: mongoose.Types.ObjectId;
+  conversationId?: mongoose.Types.ObjectId;
+  /** Short number shown to the customer, e.g. "A7K2Q". */
+  code: string;
+  source: "messenger" | "playground";
+  customerName: string;
+  phone: string;
+  address: string;
+  deliveryArea: "inside_dhaka" | "outside_dhaka";
+  items: IPagebotOrderItem[];
+  subtotal: number;
+  deliveryCharge: number;
+  total: number;
+  note: string;
+  status: PagebotOrderStatus;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const pagebotOrderSchema = new Schema<IPagebotOrder>(
+  {
+    shopId: { type: Schema.Types.ObjectId, required: true, index: true },
+    conversationId: { type: Schema.Types.ObjectId },
+    code: { type: String, required: true },
+    source: { type: String, enum: ["messenger", "playground"], default: "messenger" },
+    customerName: { type: String, default: "" },
+    phone: { type: String, default: "" },
+    address: { type: String, default: "" },
+    deliveryArea: {
+      type: String,
+      enum: ["inside_dhaka", "outside_dhaka"],
+      default: "inside_dhaka",
+    },
+    items: {
+      type: [
+        {
+          productId: { type: Schema.Types.ObjectId, required: true },
+          name: { type: String, required: true },
+          size: { type: String },
+          color: { type: String },
+          quantity: { type: Number, required: true, min: 1 },
+          unitPrice: { type: Number, required: true, min: 0 },
+          _id: false,
+        },
+      ],
+      default: [],
+    },
+    subtotal: { type: Number, required: true },
+    deliveryCharge: { type: Number, required: true },
+    total: { type: Number, required: true },
+    note: { type: String, default: "" },
+    status: { type: String, enum: PAGEBOT_ORDER_STATUSES, default: "pending" },
+  },
+  { timestamps: true }
+);
+pagebotOrderSchema.index({ shopId: 1, createdAt: -1 });
+pagebotOrderSchema.index({ shopId: 1, code: 1 }, { unique: true });
+
+export const PagebotOrder = mongoose.model<IPagebotOrder>("PagebotOrder", pagebotOrderSchema);
