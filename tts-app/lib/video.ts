@@ -2,11 +2,8 @@ import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import ffmpegPath from 'ffmpeg-static';
-import type { LogoPlacement } from '@/lib/logo';
+import { frameSize, type LogoPlacement, type Orientation } from '@/lib/logo';
 
-// Reels / Shorts size.
-const WIDTH = 1080;
-const HEIGHT = 1920;
 const FPS = 30;
 
 export interface Scene {
@@ -49,11 +46,13 @@ export interface FrameLogo extends LogoPlacement {
   path: string;
 }
 
-// Turns any image into one 1080x1920 frame: the image fitted in the middle,
+// Turns any image into one frame (1080x1920 vertical or 1920x1080 landscape):
+// the image fitted in the middle,
 // with a blurred, zoomed copy of itself filling the empty space behind it.
 // Optionally draws a logo on top, at an exact spot and width (its height
 // follows the logo's shape). Placement maths lives in lib/logo.ts.
-async function makeFrame(imagePath: string, outPath: string, logo?: FrameLogo): Promise<void> {
+async function makeFrame(imagePath: string, outPath: string, orientation: Orientation, logo?: FrameLogo): Promise<void> {
+  const { w: WIDTH, h: HEIGHT } = frameSize(orientation);
   let filter =
     `[0:v]split[a][b];` +
     `[a]scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=increase,crop=${WIDTH}:${HEIGHT},boxblur=30:3[bg];` +
@@ -77,13 +76,18 @@ export interface BuildResult {
 
 // Builds one MP4 where each image stays on screen exactly as long as its audio.
 // Works one scene at a time so memory stays low (Vercel free plan: 2 GB).
-export async function buildVideo(scenes: Scene[], workDir: string, logo?: FrameLogo): Promise<BuildResult> {
+export async function buildVideo(
+  scenes: Scene[],
+  workDir: string,
+  logo?: FrameLogo,
+  orientation: Orientation = 'vertical',
+): Promise<BuildResult> {
   const t0 = Date.now();
   const durations: number[] = [];
   const frames: string[] = [];
   for (let i = 0; i < scenes.length; i++) {
     const framePath = path.join(workDir, `frame-${i}.jpg`);
-    await makeFrame(scenes[i].imagePath, framePath, logo);
+    await makeFrame(scenes[i].imagePath, framePath, orientation, logo);
     frames.push(framePath);
     durations.push(await getAudioDuration(scenes[i].audioPath));
   }

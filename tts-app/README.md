@@ -9,6 +9,29 @@ One account, no sign-up. Set `AUTH_EMAIL`, `AUTH_PASSWORD_HASH` (run
 `npm run set-password`) and `AUTH_SECRET` (32+ random characters) on Vercel and in
 `.env.local`. Every page and API route is locked without it.
 
+## Splitting the script into voices
+
+Each paragraph (each line of the pasted script) becomes one voice, exactly as
+written (`splitParagraphs` in `lib/split.ts`). Blank lines are skipped, and
+there's no character limit. A card's "Split in two" button can still cut one
+voice in half, at a sentence end or comma.
+
+## Video shape
+
+Under the script she picks **Vertical** (9:16, 1080x1920 for Reels, Shorts and
+TikTok) or **Landscape** (16:9, 1920x1080 for YouTube and Facebook video). The
+choice is saved on her phone. It's used everywhere:
+
+- The video frames (`lib/video.ts`). An image of the other shape is fitted in the
+  middle, with a blurred copy filling the empty space.
+- The logo preview and placement (`lib/logo.ts`: `frameSize`, `bands`). The logo
+  spot is saved separately for each shape.
+- The image prompts: the instruction asks for that shape, and the app adds it to
+  the start of every prompt.
+
+Prompts written for one shape don't change when she switches; she taps
+"Write image prompts" again.
+
 ## Reel Maker image prompts
 
 "Write image prompts" sends each voice card's text to Gemini
@@ -17,11 +40,15 @@ The instruction lives in `lib/prompts.ts`:
 
 - Default style (`DEFAULT_STYLE`): stylized 3D cartoon, like an animated movie or
   video game. People look human, but never photorealistic.
-- The app adds the full style to the start of every prompt itself (`withStyle`),
+- The app adds the full style and the video shape to the start of every prompt itself (`withStyle`),
   for Gemini answers and for lists pasted back from ChatGPT, because the AI
   tends to shorten it.
-- Women's and girls' faces are never shown: seen from behind, turned away,
-  out of frame, or face fully veiled.
+- Every woman and girl wears a black niqab in every scene and from every angle,
+  so her face is never visible.
+- Women's and girls' clothing is always very loose and fully covering (loose
+  abaya or jilbab with hijab, long sleeves, ankle length, black gloves, socks or
+  closed shoes). No skin is visible, and it never shows the shape of the chest,
+  waist, hips or other body parts.
 - Prophets and the Companions of Prophet Muhammad (peace be upon him) are never
   drawn or named. In their place the prompt shows "a soft glowing vertical
   elliptical light".

@@ -1,3 +1,5 @@
+import type { Orientation } from '@/lib/logo';
+
 // The instruction given to the AI that writes one image prompt per voice.
 // Also copied to the clipboard when no Gemini key is set, so it can be pasted
 // into ChatGPT instead.
@@ -9,19 +11,23 @@ export const DEFAULT_STYLE =
 // The default used before the cartoon look; saved settings with it are upgraded.
 export const OLD_DEFAULT_STYLE = 'photorealistic, cinematic lighting';
 
-export function buildInstruction(parts: string[], style: string) {
+export function buildInstruction(parts: string[], style: string, orientation: Orientation = 'vertical') {
+  const shape = orientation === 'landscape' ? 'horizontal landscape (16:9)' : 'vertical (9:16)';
   const numbered = parts.map((p, i) => `${i + 1}. ${p}`).join('\n');
   return [
-    'You write image prompts for a vertical (9:16) short video / reel.',
+    orientation === 'landscape'
+      ? 'You write image prompts for a horizontal landscape (16:9) video.'
+      : 'You write image prompts for a vertical (9:16) short video / reel.',
     'The narration is split into numbered parts. One image is shown while each part is spoken.',
     `Write exactly ${parts.length} image prompts, one per part, in the same order.`,
     'Rules:',
     '- Write each prompt in English, 1–3 sentences, describing one clear scene that matches what that part says.',
     '- Keep people, places and look consistent across all prompts so the images feel like one video.',
     '- Each prompt is used on its own in an image generator, so never refer to other prompts (no "the same woman", "as before", "previous scene"). Instead repeat the full description of any recurring person (age, look, clothes) in every prompt where they appear.',
-    '- Women: never show a woman\'s or girl\'s face. Show her from behind, turned fully away, with her face out of frame, or with her face fully covered by a veil (niqab). Say this explicitly in every prompt that has a woman or girl, e.g. "her face is not visible, seen from behind".',
+    '- Women: every woman and girl, in every scene and from every angle (front, side or back), wears a black niqab that fully covers her face, so her face is never visible. Say this explicitly in every prompt that has a woman or girl, e.g. "her face fully covered by a black niqab".',
+    '- Women\'s and girls\' clothing: always very loose, modest and fully covering, like a loose abaya or jilbab with a hijab. Long sleeves, hem to the ankles, hair and neck covered, hands always in black gloves, feet in socks or closed shoes: no skin visible anywhere. The fabric hangs loosely and never shows the shape of the chest, waist, hips or any other body part; nothing tight, fitted, clinging or see-through. Write this out in every prompt that has a woman or girl, e.g. "wearing a very loose, flowing abaya, hijab and niqab that hides her body shape, black gloves on her hands, no skin visible".',
     '- Prophets (any prophet, including Prophet Muhammad, peace be upon him) and the Companions of Prophet Muhammad (Sahaba, e.g. Abu Bakr, Umar, Uthman, Ali, Bilal, Khadijah, Aisha): never show them as a person, figure, silhouette, face, body, hands or shadow, and never write their names in the prompt. Where one of them would appear, describe instead "a soft glowing vertical elliptical light" (a tall oval of gentle white-gold light) standing in that spot, with the rest of the scene around it. If the part is only about them, show the setting with that light in it.',
-    '- Vertical 9:16 composition. No text, letters, captions or watermarks in the image.',
+    `- ${shape[0].toUpperCase()}${shape.slice(1)} composition. No text, letters, captions or watermarks in the image.`,
     `- Visual style for every image: ${style}`,
     '- Do not write the style words in the prompts: the app adds the style to the start of every prompt itself. Just describe the scene so it fits that style.',
     '- People are stylized 3D cartoon characters (human-like, with expressive features, like characters in an animated movie or a video game), never photorealistic or real-looking humans. Unless the style above clearly asks for realism, avoid words like "photorealistic", "realistic", "photo", "ultra-detailed skin" or "cinematic photograph".',
@@ -31,13 +37,16 @@ export function buildInstruction(parts: string[], style: string) {
   ].join('\n');
 }
 
-// Puts the full style at the start of a prompt (the AI tends to shorten it).
-export function withStyle(prompt: string, style: string) {
+// Puts the full style and the video shape at the start of a prompt (the AI
+// tends to shorten or drop them).
+export function withStyle(prompt: string, style: string, orientation: Orientation = 'vertical') {
   const p = prompt.trim();
   if (!p) return p;
+  const shape = orientation === 'landscape' ? 'wide horizontal 16:9 landscape image' : 'tall vertical 9:16 image';
   const s = style.trim().replace(/[.\s]+$/, '');
-  if (!s || p.toLowerCase().startsWith(s.toLowerCase())) return p;
-  return `${s}. ${p}`;
+  const head = s ? `${s}, ${shape}` : shape;
+  if (p.toLowerCase().startsWith(head.toLowerCase())) return p;
+  return `${head}. ${p}`;
 }
 
 // Reads a numbered list ("1. ...", "2) ...") pasted back from a chatbot.

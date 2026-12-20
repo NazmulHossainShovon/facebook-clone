@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { put, del } from '@vercel/blob';
 import { buildVideo, type FrameLogo } from '@/lib/video';
-import { parsePlacement } from '@/lib/logo';
+import { isOrientation, parsePlacement } from '@/lib/logo';
 import { deleteOldBlobs } from '@/lib/cleanup';
 import { isSignedIn, notSignedIn } from '@/lib/session';
 
@@ -52,9 +52,13 @@ export async function POST(req: Request) {
   if (!items.every((it) => isBlobUrl(it?.imageUrl) && isBlobUrl(it?.audioUrl))) {
     return NextResponse.json({ error: { message: 'Every item needs a Vercel Blob imageUrl and audioUrl' } }, { status: 400 });
   }
+  const orientation = body.orientation === undefined ? 'vertical' : body.orientation;
+  if (!isOrientation(orientation)) {
+    return NextResponse.json({ error: { message: 'orientation must be vertical or landscape' } }, { status: 400 });
+  }
   // Optional logo: a Blob URL plus where it goes (see lib/logo.ts).
   const logoUrl: string | undefined = body.logo?.url ?? undefined;
-  const logoPlace = body.logo ? parsePlacement(body.logo) : null;
+  const logoPlace = body.logo ? parsePlacement(body.logo, orientation) : null;
   if (body.logo && (!isBlobUrl(logoUrl) || !logoPlace)) {
     return NextResponse.json({ error: { message: 'logo needs a Vercel Blob url, x, y and width' } }, { status: 400 });
   }
@@ -78,7 +82,7 @@ export async function POST(req: Request) {
     }
     const downloadedAt = Date.now();
 
-    const result = await buildVideo(scenes, workDir, logo);
+    const result = await buildVideo(scenes, workDir, logo, orientation);
     // Stream the file in parts (multipart retries failed parts), instead of
     // holding the whole video in memory and sending it in one request.
     const { size: sizeBytes } = await fs.stat(result.outputPath);

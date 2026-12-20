@@ -2,10 +2,8 @@
 
 import { useRef } from 'react';
 import {
-  BOTTOM_BAND,
-  TOP_BAND,
-  VIDEO_H,
-  VIDEO_W,
+  bands,
+  frameSize,
   MAX_SCALE,
   MIN_SCALE,
   clampSettings,
@@ -13,12 +11,14 @@ import {
   logoPlacement,
   type Corner,
   type LogoSettings,
+  type Orientation,
 } from '@/lib/logo';
 
 interface Props {
   logo: string;
   aspect: number;
   settings: LogoSettings;
+  orientation: Orientation;
   onChange: (next: LogoSettings) => void;
   /** First card's image, so the preview looks like her video. */
   background?: string;
@@ -32,12 +32,15 @@ const CORNERS: { corner: Corner; label: string }[] = [
   { corner: 'bottom-right', label: '↘' },
 ];
 
-// A small 9:16 copy of the video frame. The logo is placed with the same
+// A small copy of the video frame (9:16 or 16:9). The logo is placed with the same
 // maths the server uses (lib/logo.ts), so this is exactly where it will be.
-export default function LogoPreview({ logo, aspect, settings, onChange, background, disabled }: Props) {
+export default function LogoPreview({ logo, aspect, settings, orientation, onChange, background, disabled }: Props) {
+  const { w: VIDEO_W, h: VIDEO_H } = frameSize(orientation);
+  const band = bands(orientation);
+  const landscape = orientation === 'landscape';
   const frame = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; cx: number; cy: number } | null>(null);
-  const place = logoPlacement(settings, aspect);
+  const place = logoPlacement(settings, aspect, orientation);
   const pct = (n: number, of: number) => `${(n / of) * 100}%`;
 
   const onPointerDown = (e: React.PointerEvent) => {
@@ -57,6 +60,7 @@ export default function LogoPreview({ logo, aspect, settings, onChange, backgrou
           cy: start.cy + (e.clientY - start.y) / box.height,
         },
         aspect,
+        orientation,
       ),
     );
   };
@@ -65,27 +69,27 @@ export default function LogoPreview({ logo, aspect, settings, onChange, backgrou
   };
 
   return (
-    <div className="flex gap-4 items-start">
+    <div className={landscape ? 'space-y-3' : 'flex gap-4 items-start'}>
       <div
         ref={frame}
-        className="relative w-40 shrink-0 aspect-[9/16] rounded-lg overflow-hidden border border-slate-700 bg-gradient-to-b from-sky-700 to-emerald-600 bg-cover bg-center select-none"
+        className={`relative shrink-0 rounded-lg ${landscape ? 'w-full max-w-sm aspect-[16/9]' : 'w-40 aspect-[9/16]'} overflow-hidden border border-slate-700 bg-gradient-to-b from-sky-700 to-emerald-600 bg-cover bg-center select-none`}
         style={background ? { backgroundImage: `url(${background})` } : undefined}
       >
         {!background && (
           <span className="absolute inset-0 flex items-center justify-center text-xs text-white/70">Your video</span>
         )}
-        {/* Where Reels / Shorts draw their own buttons and captions. */}
+        {/* Where the player draws its own buttons, title, captions or controls. */}
         <div
           className="absolute inset-x-0 top-0 bg-black/30 border-b border-dashed border-white/40 text-[9px] text-white/70 px-1"
-          style={{ height: pct(TOP_BAND, VIDEO_H) }}
+          style={{ height: pct(band.top, VIDEO_H) }}
         >
-          app buttons
+          {band.topLabel}
         </div>
         <div
           className="absolute inset-x-0 bottom-0 bg-black/30 border-t border-dashed border-white/40 text-[9px] text-white/70 px-1 flex items-end"
-          style={{ height: pct(BOTTOM_BAND, VIDEO_H) }}
+          style={{ height: pct(band.bottom, VIDEO_H) }}
         >
-          captions
+          {band.bottomLabel}
         </div>
         {/* eslint-disable-next-line @next/next/no-img-element -- local data URL preview */}
         <img
@@ -112,7 +116,7 @@ export default function LogoPreview({ logo, aspect, settings, onChange, backgrou
             step={0.05}
             value={settings.scale}
             disabled={disabled}
-            onChange={(e) => onChange(clampSettings({ ...settings, scale: Number(e.target.value) }, aspect))}
+            onChange={(e) => onChange(clampSettings({ ...settings, scale: Number(e.target.value) }, aspect, orientation))}
             className="w-full"
           />
         </label>
@@ -124,7 +128,7 @@ export default function LogoPreview({ logo, aspect, settings, onChange, backgrou
                 key={corner}
                 type="button"
                 disabled={disabled}
-                onClick={() => onChange({ ...settings, ...cornerCenter(corner, aspect, settings.scale) })}
+                onClick={() => onChange({ ...settings, ...cornerCenter(corner, aspect, settings.scale, orientation) })}
                 className="h-9 rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                 aria-label={`Move logo to ${corner.replace('-', ' ')}`}
               >
