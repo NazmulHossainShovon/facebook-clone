@@ -51,7 +51,7 @@ Load the last 24 messages + download the latest photos/videos
 Gemini: system prompt (business info + full catalog + rules) + chat history (+ catalog photos if the
 customer sent a photo) → JSON { reply, handoff, order }
         │
-        ├─ order present → validate + reserve stock + create order → send reply + order summary
+        ├─ order present → validate + reserve stock + create order → send order summary ("order received"), then the AI's reply
         ├─ order invalid → send "Sorry, I couldn't place the order yet: <reason>"
         ├─ handoff → send reply, mark conversation "needs you" and pause the bot for it
         ▼
@@ -139,7 +139,8 @@ The app starts in Development mode with Standard Access. **Only people with a ro
 ## Business & Compliance Notes (decisions so far)
 
 * Market: Facebook-Page-based sellers in Bangladesh (clothing first, then food and others). First pilot: one real fashion Page.
-* Reply language is fixed for every shop, not a shop setting: the bot always writes everyday Bangladeshi Bangla in Bangla letters, even when the customer writes in English or Banglish. Product names, sizes, phone numbers and order codes stay in English, and numbers use English digits (৳850). Why: every customer is in Bangladesh and can read Bangla, one fixed language keeps replies consistent and easy to test, and the fast AI model mixed languages when it had to choose. The bot's fixed messages (order confirmation, order errors, handoff) are in Bangla too. Revisit only if shop owners ask for an English option.
+* The bot never tells a customer an order is "confirmed". When the customer agrees to the summary, the order is saved as pending and the chat says "📝 আপনার অর্ডারটি নেওয়া হয়েছে" (received) with the order number and totals; the AI's reply comes after it and only says what the customer still has to do (e.g. pay the delivery charge by bKash and send the transaction ID). The owner checks the payment and confirms by hand on the Orders page. Why: the system cannot see bKash payments, and saying "confirmed" before the owner has looked overpromised (found in playground testing, 2026-12-20). Later option: a "waiting for payment" status that stores the transaction ID on the order.
+* Reply language is fixed for every shop, not a shop setting: the bot always writes everyday Bangladeshi Bangla in Bangla letters, even when the customer writes in English or Banglish. Product names, sizes, phone numbers and order codes stay in English, and numbers use English digits (৳850). Why: every customer is in Bangladesh and can read Bangla, one fixed language keeps replies consistent and easy to test, and the fast AI model mixed languages when it had to choose. The bot's fixed messages (order received, order errors, handoff) are in Bangla too. Revisit only if shop owners ask for an English option.
 * Legal: sole proprietorship trade license from DNCC/DSCC + e-TIN, then a business bank account and a domain. Needed for Meta Business Verification and later for bKash/Nagad merchant accounts.
 * Meta: build and pilot in Development mode with testers → Business Verification → App Review (`pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `pages_show_list`; `pages_manage_engagement` if we add comment replies). App Review needs a privacy policy, a data deletion page and a screencast per permission.
 * Messaging rules: replies use `messaging_type: RESPONSE`, valid only within 24 hours of the customer's last message, which a reply bot always is. No promotional messages.

@@ -132,10 +132,10 @@ export function orderSummary(order: IPagebotOrder): string {
     return `• ${i.name}${variant ? ` (${variant})` : ""} × ${i.quantity} = ৳${i.unitPrice * i.quantity}`;
   });
   return [
-    `✅ অর্ডার কনফার্ম হয়েছে! অর্ডার নং: ${order.code}`,
+    `📝 আপনার অর্ডারটি নেওয়া হয়েছে। অর্ডার নং: ${order.code}`,
     ...lines,
     `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
     `মোট: ৳${order.total}`,
-    `ডেলিভারির আগে ${order.phone} নম্বরে কল করা হবে।`,
+    `শপ থেকে অর্ডারটি চেক করে কনফার্ম করা হবে। ফোন: ${order.phone}`,
   ].join("\n");
 }

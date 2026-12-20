@@ -46,8 +46,10 @@ export async function runAiTurn(
     const outcome = await createOrderFromAi(shop, ai.order, opts);
     if (outcome.ok) {
       result.order = outcome.order;
-      if (ai.reply) result.messages.push(ai.reply);
+      // Summary first, then the AI's reply, so anything the customer still has to do
+      // (e.g. pay the delivery charge by bKash) is the last thing they read
       result.messages.push(orderSummary(outcome.order));
+      if (ai.reply) result.messages.push(ai.reply);
     } else {
       // The AI's own text probably says "order placed": don't send it
       result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
