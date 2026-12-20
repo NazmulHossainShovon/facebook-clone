@@ -21,7 +21,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { splitScript, charCount } from '@/lib/split';
-import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLE, parseNumberedList } from '@/lib/prompts';
+import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLE, parseNumberedList, withStyle } from '@/lib/prompts';
 import { clampSettings, defaultLogoSettings, logoPlacement, type LogoSettings } from '@/lib/logo';
 import LogoPreview from './LogoPreview';
 import SignOutButton from '../SignOutButton';
@@ -307,7 +307,7 @@ export default function ReelMaker() {
   };
 
   const applyPasted = () => {
-    const list = parseNumberedList(pasted, cards.length);
+    const list = parseNumberedList(pasted, cards.length).map((p) => withStyle(p, style));
     setCards((cs) => cs.map((c, i) => ({ ...c, prompt: list[i] || c.prompt })));
     setPasted('');
     setManualPrompts(false);

@@ -17,8 +17,14 @@ The instruction lives in `lib/prompts.ts`:
 
 - Default style (`DEFAULT_STYLE`): stylized 3D cartoon, like an animated movie or
   video game. People look human, but never photorealistic.
-- Every prompt starts with the style, so each image gets it even when it's
-  generated on its own.
+- The app adds the full style to the start of every prompt itself (`withStyle`),
+  for Gemini answers and for lists pasted back from ChatGPT, because the AI
+  tends to shorten it.
+- Women's and girls' faces are never shown: seen from behind, turned away,
+  out of frame, or face fully veiled.
+- Prophets and the Companions of Prophet Muhammad (peace be upon him) are never
+  drawn or named. In their place the prompt shows "a soft glowing vertical
+  elliptical light".
 - The style can be changed in the page's settings. Saved settings still on the
   old "photorealistic" default switch to the cartoon style automatically.
 

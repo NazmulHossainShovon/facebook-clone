@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { buildInstruction, DEFAULT_STYLE } from '@/lib/prompts';
+import { buildInstruction, DEFAULT_STYLE, withStyle } from '@/lib/prompts';
 import { getGoogleAccessToken } from '@/lib/auth';
 import { isSignedIn, notSignedIn } from '@/lib/session';
 
@@ -83,6 +83,6 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: { message: 'Gemini returned an unexpected answer; try again' } }, { status: 502 });
   }
   // Pad or trim so there is always exactly one prompt per part.
-  const fixed = parts.map((_, i) => (prompts as string[])[i] ?? '');
+  const fixed = parts.map((_, i) => withStyle((prompts as string[])[i] ?? '', style));
   return NextResponse.json({ prompts: fixed, model: MODEL });
 }
