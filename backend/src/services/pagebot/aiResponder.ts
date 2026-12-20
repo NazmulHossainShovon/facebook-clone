@@ -98,9 +98,15 @@ const RESPONSE_SCHEMA = {
   required: ["reply", "handoff"],
 };
 
-function productLine(p: IPagebotProduct): string {
+/**
+ * The AI sees short product ids (P1, P2, …) instead of 24-character database ids: the fast model
+ * sometimes mistyped those (they differ only in the last characters). Mapped back in toRealIds().
+ */
+const shortId = (index: number) => `P${index + 1}`;
+
+function productLine(p: IPagebotProduct, index: number): string {
   const bits = [
-    `id=${p._id}`,
+    `id=${shortId(index)}`,
     `name="${p.name}"`,
     `price=৳${p.price}`,
     p.sizes.length ? `sizes=${p.sizes.join("/")}` : "",
@@ -234,7 +240,7 @@ export async function generateReply(
     withImages.forEach((p, i) => {
       const img = images[i];
       if (!img) return;
-      catalogParts.push({ text: `Catalog photo of product id=${p._id} ("${p.name}"):` });
+      catalogParts.push({ text: `Catalog photo of product id=${shortId(products.indexOf(p))} ("${p.name}"):` });
       catalogParts.push({ inline_data: { mime_type: img.mimeType, data: img.base64 } });
     });
     if (catalogParts.length) {
@@ -274,9 +280,22 @@ export async function generateReply(
     reply: parsed.reply.trim(),
     handoff: Boolean(parsed.handoff),
     handoffReason: parsed.handoffReason,
-    orderDraft: hasItems(parsed.orderDraft) ? parsed.orderDraft : null,
+    orderDraft: hasItems(parsed.orderDraft) ? toRealIds(parsed.orderDraft, products) : null,
     confirmsOrder: parsed.confirmsOrder === true,
   };
+}
+
+/** Turns the AI's short ids (or, as a fallback, exact product names) back into database ids. */
+export function toRealIds(order: AiOrder, products: IPagebotProduct[]): AiOrder {
+  const resolve = (raw: string) => {
+    const value = String(raw || "").trim();
+    const short = value.match(/^P(\d+)$/i);
+    const product = short
+      ? products[Number(short[1]) - 1]
+      : products.find((p) => String(p._id) === value || p.name.toLowerCase() === value.toLowerCase());
+    return product ? String(product._id) : value;
+  };
+  return { ...order, items: order.items.map((item) => ({ ...item, productId: resolve(item.productId) })) };
 }
 
 function hasItems(order: AiOrder | null | undefined): order is AiOrder {

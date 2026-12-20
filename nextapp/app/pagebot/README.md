@@ -67,6 +67,15 @@ Messages from the same customer are processed one at a time, in order (an in-mem
 
 For the MVP the whole catalog fits in the prompt ("level 1" knowledge), and Gemini's structured output (`responseSchema`) gives one predictable answer per turn: the reply, a handoff flag, an order draft once all details are known, and a yes/no "the customer confirmed the review".
 
+### Code guards on the AI's text (found by the eval, 2026-12-20)
+
+Rules in the prompt were not enough for the fast model, so code enforces these:
+
+* **English digits**: Bangla digits in the AI's replies are converted (`toEnglishDigits`). The prompt asked for English digits, but "১ থেকে ২ দিন" still came back in 8 of 21 eval cases.
+* **Never "order confirmed"**: on the turn an order is placed, sentences claiming it is confirmed are removed (`dropConfirmedClaims`); the rest (e.g. bKash instructions) is kept.
+* **No false "order taken"**: if the AI says the customer confirmed but no review is waiting, a fixed message (`NOTHING_TO_CONFIRM`) asks for the details again instead of the AI's text.
+* **Short product ids**: the prompt lists products as `P1`, `P2`, … and `toRealIds` maps them back (exact product names also work). The 24-character database ids differ only in the last characters, and a two-product order failed when one was mistyped.
+
 ### Why the AI does not retype the order on "confirm"
 
 First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).

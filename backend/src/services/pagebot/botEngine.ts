@@ -13,6 +13,29 @@ import { decryptToken } from "./tokenCrypto";
 import { getCustomerName, sendText, sendTyping } from "./metaGraph";
 
 const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
+/** Sent when the customer says "confirm" but no order review is waiting (the AI must not claim an order). */
+export const NOTHING_TO_CONFIRM =
+  "দুঃখিত, অর্ডারটা এখনো নেওয়া হয়নি। প্রোডাক্ট, সাইজ/কালার, আপনার নাম, ফোন নম্বর আর পুরো ঠিকানা আরেকবার লিখে দিন।";
+
+const BANGLA_DIGITS = "০১২৩৪৫৬৭৮৯";
+/** The shop writes numbers with English digits; the AI often slips into Bangla ones. */
+export function toEnglishDigits(text: string): string {
+  return text.replace(/[০-৯]/g, (d) => String(BANGLA_DIGITS.indexOf(d)));
+}
+
+const CONFIRMED_CLAIM = /(কনফার্ম|নিশ্চিত)\s*(করা\s*)?(হয়েছে|হয়ে গেছে|হলো)|\bconfirmed\b/i;
+/**
+ * Removes sentences saying the order is confirmed: only the owner confirms, after checking.
+ * Used on the turn an order is placed, where such a sentence is always false. Keeps the rest
+ * (e.g. bKash payment instructions).
+ */
+export function dropConfirmedClaims(text: string): string {
+  return text
+    .split(/(?<=[।!?])\s*|(?<=\.)\s+/)
+    .filter((sentence) => !CONFIRMED_CLAIM.test(sentence))
+    .join(" ")
+    .trim();
+}
 
 export type TurnResult = {
   /** Messages to send to the customer, in order. */
@@ -48,6 +71,7 @@ export async function runAiTurn(
     : [];
 
   const ai = await generateReply(shop, products, history, placed.map((o) => o.code));
+  ai.reply = toEnglishDigits(ai.reply);
   const result: TurnResult = {
     messages: [],
     handoff: ai.handoff,
@@ -67,7 +91,8 @@ export async function runAiTurn(
       // Summary first, then the AI's reply, so anything the customer still has to do
       // (e.g. pay the delivery charge by bKash) is the last thing they read
       result.messages.push(orderSummary(outcome.order));
-      if (ai.reply) result.messages.push(ai.reply);
+      const reply = dropConfirmedClaims(ai.reply);
+      if (reply) result.messages.push(reply);
     } else {
       // The AI's own text probably says "order placed": don't send it
       result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
@@ -84,6 +109,9 @@ export async function runAiTurn(
       result.pendingOrder = null;
       result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
     }
+  } else if (ai.confirmsOrder && !opts.pendingOrder) {
+    // Nothing was reviewed (lost, never shown, or failed its checks): never let the AI say "order placed"
+    result.messages.push(NOTHING_TO_CONFIRM);
   } else if (ai.reply) {
     result.messages.push(ai.reply);
   }

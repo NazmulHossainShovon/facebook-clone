@@ -27,7 +27,7 @@ import { app } from "../index";
 import { generateToken } from "../utils";
 import * as graph from "../services/pagebot/metaGraph";
 import * as ai from "../services/pagebot/aiResponder";
-import { enqueueMessagingEvent } from "../services/pagebot/botEngine";
+import { dropConfirmedClaims, enqueueMessagingEvent, NOTHING_TO_CONFIRM, toEnglishDigits } from "../services/pagebot/botEngine";
 import { normalizeBdPhone } from "../services/pagebot/orderService";
 import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import { PagebotShop } from "../models/pagebotShopModel";
@@ -87,6 +87,33 @@ describe("helpers", () => {
     expect(normalizeBdPhone("8801712345678")).toBe("01712345678");
     expect(normalizeBdPhone("0171234567")).toBeNull();
     expect(normalizeBdPhone("01212345678")).toBeNull();
+  });
+
+  it("turns Bangla digits into English ones", () => {
+    expect(toEnglishDigits("১ থেকে ২ দিন, ৳৮৫০")).toBe("1 থেকে 2 দিন, ৳850");
+  });
+
+  it("removes only the sentences that call the order confirmed", () => {
+    expect(
+      dropConfirmedClaims("ধন্যবাদ আপু! আপনার অর্ডারটি কনফার্ম করা হয়েছে। ৳130 বিকাশ করে transaction ID পাঠান।")
+    ).toBe("ধন্যবাদ আপু! ৳130 বিকাশ করে transaction ID পাঠান।");
+    expect(dropConfirmedClaims("Your order is confirmed. Thanks!")).toBe("Thanks!");
+    expect(dropConfirmedClaims("অর্ডার কনফার্ম করার জন্য ধন্যবাদ।")).toBe("অর্ডার কনফার্ম করার জন্য ধন্যবাদ।");
+  });
+
+  it("maps the AI's short product ids (or exact names) back to database ids", () => {
+    const products = [{ _id: new mongoose.Types.ObjectId(), name: "Red Kurti" }, { _id: new mongoose.Types.ObjectId(), name: "Hijab" }] as any[];
+    const order = ai.toRealIds(
+      {
+        customerName: "A",
+        phone: "01712345678",
+        address: "Somewhere in Dhaka",
+        deliveryArea: "inside_dhaka",
+        items: [{ productId: "P2", quantity: 1 }, { productId: "red kurti", quantity: 1 }, { productId: "P9", quantity: 1 }],
+      },
+      products
+    );
+    expect(order.items.map((i) => i.productId)).toEqual([String(products[1]._id), String(products[0]._id), "P9"]);
   });
 
   it("encrypts page tokens reversibly", () => {
@@ -284,7 +311,7 @@ describe("conversation flow", () => {
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "কোন প্রোডাক্টটা নিতে চান?", handoff: false, confirmsOrder: true });
     await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-noreview", "confirm") as any);
     expect(await PagebotOrder.countDocuments({ shopId })).toBe(before);
-    expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-noreview", "কোন প্রোডাক্টটা নিতে চান?", "page-token");
+    expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-noreview", NOTHING_TO_CONFIRM, "page-token");
   });
 
   it("pauses the bot when the owner replies from the Page", async () => {
