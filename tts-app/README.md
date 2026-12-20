@@ -20,8 +20,8 @@ The instruction lives in `lib/prompts.ts`:
 - The app adds the full style to the start of every prompt itself (`withStyle`),
   for Gemini answers and for lists pasted back from ChatGPT, because the AI
   tends to shorten it.
-- Women's and girls' faces are never shown: seen from behind, turned away,
-  out of frame, or face fully veiled.
+- Every woman and girl wears a black niqab in every scene and from every angle,
+  so her face is never visible.
 - Women's and girls' clothing is always very loose and fully covering (loose
   abaya or jilbab with hijab, long sleeves, ankle length, black gloves, socks or
   closed shoes). No skin is visible, and it never shows the shape of the chest,
