@@ -1,3 +1,29 @@
+# TTS app and Reel Maker
+
+Live at https://tts-reel-maker.vercel.app (the old `facebook-clone-nrh3.vercel.app`
+address can't be reached from Bangladesh).
+
+## Sign-in
+
+One account, no sign-up. Set `AUTH_EMAIL`, `AUTH_PASSWORD_HASH` (run
+`npm run set-password`) and `AUTH_SECRET` (32+ random characters) on Vercel and in
+`.env.local`. Every page and API route is locked without it.
+
+## Reel Maker image prompts
+
+"Write image prompts" sends each voice card's text to Gemini
+(`app/api/image-prompts/route.ts`), which writes one English image prompt per card.
+The instruction lives in `lib/prompts.ts`:
+
+- Default style (`DEFAULT_STYLE`): stylized 3D cartoon, like an animated movie or
+  video game. People look human, but never photorealistic.
+- Every prompt starts with the style, so each image gets it even when it's
+  generated on its own.
+- The style can be changed in the page's settings. Saved settings still on the
+  old "photorealistic" default switch to the cartoon style automatically.
+
+---
+
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
 ## Getting Started

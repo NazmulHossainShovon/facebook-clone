@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { buildInstruction } from '@/lib/prompts';
+import { buildInstruction, DEFAULT_STYLE } from '@/lib/prompts';
 import { getGoogleAccessToken } from '@/lib/auth';
 import { isSignedIn, notSignedIn } from '@/lib/session';
 
@@ -12,7 +12,7 @@ export async function POST(req: Request) {
   if (!isSignedIn(req)) return notSignedIn();
   const body = await req.json().catch(() => ({}));
   const parts: string[] = Array.isArray(body.parts) ? body.parts.filter((p: unknown) => typeof p === 'string') : [];
-  const style = typeof body.style === 'string' && body.style.trim() ? body.style.trim().slice(0, 500) : 'photorealistic, cinematic lighting';
+  const style = typeof body.style === 'string' && body.style.trim() ? body.style.trim().slice(0, 500) : DEFAULT_STYLE;
 
   if (parts.length === 0 || parts.length > 100) {
     return NextResponse.json({ error: { message: 'Send between 1 and 100 parts' } }, { status: 400 });

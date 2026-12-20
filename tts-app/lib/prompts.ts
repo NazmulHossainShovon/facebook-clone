@@ -1,6 +1,14 @@
 // The instruction given to the AI that writes one image prompt per voice.
 // Also copied to the clipboard when no Gemini key is set, so it can be pasted
 // into ChatGPT instead.
+// Default look: human-like characters, but clearly 3D cartoon / game style,
+// never photorealistic people.
+export const DEFAULT_STYLE =
+  'stylized 3D cartoon, like a modern animated movie or video game, soft lighting, vibrant colors';
+
+// The default used before the cartoon look; saved settings with it are upgraded.
+export const OLD_DEFAULT_STYLE = 'photorealistic, cinematic lighting';
+
 export function buildInstruction(parts: string[], style: string) {
   const numbered = parts.map((p, i) => `${i + 1}. ${p}`).join('\n');
   return [
@@ -13,6 +21,8 @@ export function buildInstruction(parts: string[], style: string) {
     '- Each prompt is used on its own in an image generator, so never refer to other prompts (no "the same woman", "as before", "previous scene"). Instead repeat the full description of any recurring person (age, look, clothes) in every prompt where they appear.',
     '- Vertical 9:16 composition. No text, letters, captions or watermarks in the image.',
     `- Visual style for every image: ${style}`,
+    '- Start every prompt with that style, so each image gets it even when used on its own.',
+    '- People are stylized 3D cartoon characters (human-like, with expressive features, like characters in an animated movie or a video game), never photorealistic or real-looking humans. Unless the style above clearly asks for realism, avoid words like "photorealistic", "realistic", "photo", "ultra-detailed skin" or "cinematic photograph".',
     '',
     'Narration parts:',
     numbered,
