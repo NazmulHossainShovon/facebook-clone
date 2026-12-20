@@ -177,7 +177,7 @@ describe("conversation flow", () => {
     expect(order!.phone).toBe("01712345678");
     expect((await PagebotProduct.findById(productId))!.stock).toBe(1);
     const summary = mockedGraph.sendText.mock.calls.map((c) => c[1]).find((t) => t.includes(order!.code));
-    expect(summary).toContain("Total: ৳1760");
+    expect(summary).toContain("মোট: ৳1760");
   });
 
   it("refuses an order beyond the stock and tells the customer", async () => {
@@ -196,7 +196,7 @@ describe("conversation flow", () => {
     expect(await PagebotOrder.countDocuments({ shopId })).toBe(1);
     const sent = mockedGraph.sendText.mock.calls.map((c) => c[1]);
     expect(sent).not.toContain("Order placed!");
-    expect(sent.some((t) => t.includes("out of stock"))).toBe(true);
+    expect(sent.some((t) => t.includes("স্টকে নেই"))).toBe(true);
   });
 
   it("pauses the bot when the owner replies from the Page", async () => {
@@ -218,7 +218,7 @@ describe("conversation flow", () => {
     await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-5", "my parcel is damaged!!") as any);
     const conversation = await PagebotConversation.findOne({ shopId, psid: "psid-5" });
     expect(conversation).toMatchObject({ botPaused: true, needsHuman: true });
-    expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-5", expect.stringContaining("team member"), "page-token");
+    expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-5", expect.stringContaining("টিমের একজন"), "page-token");
   });
 
   it("only lets the owner see the shop's data and never returns the token", async () => {

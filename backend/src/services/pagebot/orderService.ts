@@ -39,26 +39,26 @@ export async function createOrderFromAi(
   opts: { conversationId?: mongoose.Types.ObjectId; source: "messenger" | "playground" }
 ): Promise<OrderOutcome> {
   const phone = normalizeBdPhone(input.phone);
-  if (!phone) return { ok: false, reason: "the phone number doesn't look like a valid Bangladeshi mobile number" };
+  if (!phone) return { ok: false, reason: "ফোন নম্বরটা সঠিক মনে হচ্ছে না। 01 দিয়ে শুরু 11 ডিজিটের মোবাইল নম্বর দিন" };
   if (!input.address || input.address.trim().length < 8) {
-    return { ok: false, reason: "I need the full delivery address" };
+    return { ok: false, reason: "পুরো ডেলিভারি ঠিকানাটা দিন" };
   }
 
   const items: IPagebotOrderItem[] = [];
   for (const item of input.items) {
     if (!mongoose.isValidObjectId(item.productId)) {
-      return { ok: false, reason: "I couldn't find one of the products" };
+      return { ok: false, reason: "একটা প্রোডাক্ট খুঁজে পাচ্ছি না" };
     }
     const product = await PagebotProduct.findOne({ _id: item.productId, shopId: shop._id, active: true });
-    if (!product) return { ok: false, reason: "I couldn't find one of the products" };
+    if (!product) return { ok: false, reason: "একটা প্রোডাক্ট খুঁজে পাচ্ছি না" };
     const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
     const size = pick(item.size, product.sizes);
-    if (size === false) return { ok: false, reason: `please choose a size for ${product.name} (${product.sizes.join(", ")})` };
+    if (size === false) return { ok: false, reason: `${product.name} এর সাইজ বলুন (${product.sizes.join(", ")})` };
     const color = pick(item.color, product.colors);
-    if (color === false) return { ok: false, reason: `please choose a color for ${product.name} (${product.colors.join(", ")})` };
+    if (color === false) return { ok: false, reason: `${product.name} এর কালার বলুন (${product.colors.join(", ")})` };
     items.push({ productId: product._id, name: product.name, size, color, quantity, unitPrice: product.price });
   }
-  if (!items.length) return { ok: false, reason: "the order has no products" };
+  if (!items.length) return { ok: false, reason: "অর্ডারে কোনো প্রোডাক্ট নেই" };
 
   // Same items from the same conversation in the last 10 minutes: the AI repeated itself
   if (opts.conversationId) {
@@ -81,7 +81,7 @@ export async function createOrderFromAi(
     );
     if (!updated) {
       await releaseStock(shop._id, reserved);
-      return { ok: false, reason: `sorry, ${item.name} is out of stock for that quantity` };
+      return { ok: false, reason: `${item.name} এই পরিমাণে স্টকে নেই` };
     }
     reserved.push(item);
   }
@@ -132,10 +132,10 @@ export function orderSummary(order: IPagebotOrder): string {
     return `• ${i.name}${variant ? ` (${variant})` : ""} × ${i.quantity} = ৳${i.unitPrice * i.quantity}`;
   });
   return [
-    `✅ Order confirmed! Order no: ${order.code}`,
+    `✅ অর্ডার কনফার্ম হয়েছে! অর্ডার নং: ${order.code}`,
     ...lines,
-    `Delivery: ৳${order.deliveryCharge}`,
-    `Total: ৳${order.total}`,
-    `We'll call ${order.phone} before delivery.`,
+    `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
+    `মোট: ৳${order.total}`,
+    `ডেলিভারির আগে ${order.phone} নম্বরে কল করা হবে।`,
   ].join("\n");
 }

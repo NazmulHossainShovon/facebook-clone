@@ -1,12 +1,12 @@
 # PageBot
 
-PageBot (working name) is an AI sales assistant for Facebook-Page-based shops in Bangladesh (f-commerce). A shop owner connects their Facebook Page, adds their products and business details, and the AI answers customers on Messenger 24/7 in Bangla, Banglish or English, understands product photos customers send, and takes cash-on-delivery orders. The owner sees every conversation and order in a dashboard and can take over any chat at any time.
+PageBot (working name) is an AI sales assistant for Facebook-Page-based shops in Bangladesh (f-commerce). A shop owner connects their Facebook Page, adds their products and business details, and the AI answers customers on Messenger 24/7 in Bangla, understands product photos customers send, and takes cash-on-delivery orders. The owner sees every conversation and order in a dashboard and can take over any chat at any time.
 
 This file is the running record of the product: what it does, how it works, how to run it, and what we decided along the way. Add to it as the product grows.
 
 ## Key Features (MVP)
 
-* **AI replies on Messenger**: Customers message the Page; the bot answers from the shop's own product list and business information, in the customer's language.
+* **AI replies on Messenger**: Customers message the Page; the bot answers from the shop's own product list and business information, always in Bangla (see Business & Compliance Notes).
 * **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
 * **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
 * **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
@@ -139,6 +139,7 @@ The app starts in Development mode with Standard Access. **Only people with a ro
 ## Business & Compliance Notes (decisions so far)
 
 * Market: Facebook-Page-based sellers in Bangladesh (clothing first, then food and others). First pilot: one real fashion Page.
+* Reply language is fixed for every shop, not a shop setting: the bot always writes everyday Bangladeshi Bangla in Bangla letters, even when the customer writes in English or Banglish. Product names, sizes, phone numbers and order codes stay in English, and numbers use English digits (৳850). Why: every customer is in Bangladesh and can read Bangla, one fixed language keeps replies consistent and easy to test, and the fast AI model mixed languages when it had to choose. The bot's fixed messages (order confirmation, order errors, handoff) are in Bangla too. Revisit only if shop owners ask for an English option.
 * Legal: sole proprietorship trade license from DNCC/DSCC + e-TIN, then a business bank account and a domain. Needed for Meta Business Verification and later for bKash/Nagad merchant accounts.
 * Meta: build and pilot in Development mode with testers → Business Verification → App Review (`pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `pages_show_list`; `pages_manage_engagement` if we add comment replies). App Review needs a privacy policy, a data deletion page and a screencast per permission.
 * Messaging rules: replies use `messaging_type: RESPONSE`, valid only within 24 hours of the customer's last message, which a reply bot always is. No promotional messages.

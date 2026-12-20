@@ -115,7 +115,7 @@ export async function createDemoShop(ownerId: string): Promise<IPagebotShop> {
     ownerId,
     name: DEMO_SHOP_NAME,
     businessInfo,
-    tone: "Warm and polite, like a helpful shop assistant. Call women customers 'apu'. Keep replies short. Reply in the same language and script the customer uses (Bangla, Banglish or English).",
+    tone: "Warm and polite, like a helpful shop assistant. Call women customers 'apu'. Keep replies short.",
     deliveryChargeInsideDhaka: 70,
     deliveryChargeOutsideDhaka: 130,
     deliveryTimeInfo: "Inside Dhaka 1-2 days, outside Dhaka 3-5 days (Fridays excluded)",

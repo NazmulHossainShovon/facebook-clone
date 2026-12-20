@@ -12,7 +12,7 @@ import { createOrderFromAi, orderSummary } from "./orderService";
 import { decryptToken } from "./tokenCrypto";
 import { getCustomerName, sendText, sendTyping } from "./metaGraph";
 
-const HANDOFF_FALLBACK = "Thanks! A team member will reply to you shortly.";
+const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 
 export type TurnResult = {
   /** Messages to send to the customer, in order. */
@@ -50,7 +50,7 @@ export async function runAiTurn(
       result.messages.push(orderSummary(outcome.order));
     } else {
       // The AI's own text probably says "order placed": don't send it
-      result.messages.push(`Sorry, I couldn't place the order yet: ${outcome.reason}.`);
+      result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
     }
   } else if (ai.reply) {
     result.messages.push(ai.reply);
