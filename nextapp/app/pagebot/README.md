@@ -181,6 +181,34 @@ TEST_MONGODB_URI=mongodb://localhost:27017/x npx jest src/tests/pagebot.test.ts
 
 Graph API and Gemini are mocked; a local MongoDB is needed (the test uses a `pagebot-test` database and drops it). For the real AI, use the dashboard **Test Playground**.
 
+Two kinds of tests, on purpose:
+
+| | Unit tests (`pagebot.test.ts`) | AI evals (`npm run eval:pagebot`) |
+|---|---|---|
+| Question | Does our code handle whatever the AI says correctly? | Does the real AI behave well? |
+| Gemini | Fake (each test says what the AI "answered") | Real |
+| Cost / speed | Free, seconds | ~34 Gemini requests, ~3-4 min for a full run |
+| Result | Pass / fail, same every time | Pass rate per case (the AI varies between runs) |
+| When | Every change | Before a release, or after changing the prompt or order logic |
+
+### AI evals
+
+```bash
+cd backend
+npm run eval:pagebot -- --list          # cases and request counts, calls nothing
+npm run eval:pagebot                    # all 21 cases once (~34 requests)
+npm run eval:pagebot -- orders          # one group: language | facts | handoff | orders
+npm run eval:pagebot -- order-two-items # one case by id
+npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky behaviour
+```
+
+* Files: `backend/src/evals/pagebot/` (`cases.ts` the conversations, `checks.ts` the checks, `run.ts` the runner).
+* Each conversation runs through the same `runAiTurn` as Messenger and the playground, against a fresh demo shop in a throwaway database (`pagebot_eval` on the `MONGODB_URI` server, dropped at the end; the runner refuses any database whose name doesn't start with `pagebot_eval`).
+* Every check is plain code, no AI judging the AI: Bangla letters, English digits, no markdown, every ৳ amount exists in the shop data, handoff yes/no, review shown, the saved order's total/phone/items, the AI never saying "order confirmed".
+* Quota: it prints the request count first, runs one request at a time with a 4 s pause (`--delay` to change) to stay under the free tier's per-minute limit, and reports how many requests it really made (retries included). Set `PAGEBOT_EVAL_GEMINI_API_KEY` to a key from a separate Google project to keep evals off the live bot's daily quota.
+* A JSON report with every transcript goes to `backend/eval-results/` (git-ignored), to compare runs before and after a change.
+* Exit code is 1 if any run failed, 2 if the runner itself broke.
+
 ## Known Limitations / Roadmap
 
 * **Facebook Login connect flow** instead of pasting a Page token (needs `pages_show_list` etc.; long-lived Page tokens from the user token).
