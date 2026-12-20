@@ -23,8 +23,9 @@ The instruction lives in `lib/prompts.ts`:
 - Women's and girls' faces are never shown: seen from behind, turned away,
   out of frame, or face fully veiled.
 - Women's and girls' clothing is always very loose and fully covering (loose
-  abaya or jilbab with hijab, long sleeves, ankle length). It never shows the
-  shape of the chest, waist, hips or other body parts.
+  abaya or jilbab with hijab, long sleeves, ankle length, black gloves, socks or
+  closed shoes). No skin is visible, and it never shows the shape of the chest,
+  waist, hips or other body parts.
 - Prophets and the Companions of Prophet Muhammad (peace be upon him) are never
   drawn or named. In their place the prompt shows "a soft glowing vertical
   elliptical light".
