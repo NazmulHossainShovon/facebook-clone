@@ -9,6 +9,13 @@ One account, no sign-up. Set `AUTH_EMAIL`, `AUTH_PASSWORD_HASH` (run
 `npm run set-password`) and `AUTH_SECRET` (32+ random characters) on Vercel and in
 `.env.local`. Every page and API route is locked without it.
 
+## Splitting the script into voices
+
+Each paragraph (each line of the pasted script) becomes one voice, exactly as
+written (`splitParagraphs` in `lib/split.ts`). Blank lines are skipped, and
+there's no character limit. A card's "Split in two" button can still cut one
+voice in half, at a sentence end or comma.
+
 ## Video shape
 
 Under the script she picks **Vertical** (9:16, 1080x1920 for Reels, Shorts and

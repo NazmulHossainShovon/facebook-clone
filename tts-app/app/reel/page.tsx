@@ -20,7 +20,7 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { splitScript, charCount } from '@/lib/split';
+import { splitParagraphs, splitScript, charCount } from '@/lib/split';
 import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLE, parseNumberedList, withStyle } from '@/lib/prompts';
 import {
   clampSettings,
@@ -33,11 +33,6 @@ import {
 import LogoPreview from './LogoPreview';
 import SignOutButton from '../SignOutButton';
 
-const DEFAULT_MAX_CHARS = 100;
-const MIN_MAX_CHARS = 20;
-const MAX_MAX_CHARS = 500;
-const clampMaxChars = (n: number) =>
-  Number.isFinite(n) ? Math.min(MAX_MAX_CHARS, Math.max(MIN_MAX_CHARS, Math.round(n))) : DEFAULT_MAX_CHARS;
 const STORAGE_KEY = 'reel-maker-v1';
 // The channel logo is kept on the phone (as a small PNG) so it is picked once.
 const LOGO_KEY = 'reel-maker-logo';
@@ -130,8 +125,6 @@ export default function ReelMaker() {
   const [cards, setCards] = useState<Card[]>([]);
   const [style, setStyle] = useState(DEFAULT_STYLE);
   // Kept as typed text so the box can be cleared while editing; clamped on use.
-  const [maxCharsInput, setMaxCharsInput] = useState(String(DEFAULT_MAX_CHARS));
-  const maxChars = maxCharsInput.trim() === '' ? DEFAULT_MAX_CHARS : clampMaxChars(Number(maxCharsInput));
   const [voice, setVoice] = useState<VoiceSettings>(DEFAULT_VOICE);
   const [showSettings, setShowSettings] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -175,7 +168,6 @@ export default function ReelMaker() {
         /* eslint-disable react-hooks/set-state-in-effect */
         setScript(saved.script ?? '');
         setStyle(!saved.style || saved.style === OLD_DEFAULT_STYLE ? DEFAULT_STYLE : saved.style);
-        setMaxCharsInput(String(clampMaxChars(Number(saved.maxChars ?? DEFAULT_MAX_CHARS))));
         setVoice({ ...DEFAULT_VOICE, ...saved.voice });
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
         if (isOrientation(saved.orientation)) setOrientation(saved.orientation);
@@ -202,12 +194,11 @@ export default function ReelMaker() {
         script,
         style,
         voice,
-        maxChars,
         orientation,
         cards: cards.map(({ text, prompt }) => ({ text, prompt })),
       }),
     );
-  }, [loaded, script, style, voice, maxChars, orientation, cards]);
+  }, [loaded, script, style, voice, orientation, cards]);
 
   // Learn the logo's shape whenever it changes (also after a refresh).
   useEffect(() => {
@@ -272,8 +263,7 @@ export default function ReelMaker() {
   // ---------- 1. Split ----------
   const split = () => {
     if (cards.length && !confirm('Replace the current voices with a fresh split?')) return;
-    setMaxCharsInput(String(maxChars));
-    setCards(splitScript(script, maxChars).map((text) => ({ id: newId(), text, prompt: '' })));
+    setCards(splitParagraphs(script).map((text) => ({ id: newId(), text, prompt: '' })));
     setVideo(null);
     setManualPrompts(false);
   };
@@ -559,6 +549,7 @@ export default function ReelMaker() {
             placeholder="Paste the full script here…"
             className={`${field} resize-y`}
           />
+          <p className="text-xs text-slate-500">Each paragraph (line) becomes one voice. Put each voice on its own line.</p>
           <div className="space-y-1">
             <span className="text-xs text-slate-400">Video shape</span>
             <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Video shape">
@@ -633,22 +624,6 @@ export default function ReelMaker() {
                   onChange={(e) => setVoice({ ...voice, languageCode: e.target.value })}
                   className={field}
                 />
-              </label>
-              <label className="space-y-1">
-                <span className="text-xs text-slate-400">
-                  Max characters per voice ({MIN_MAX_CHARS}–{MAX_MAX_CHARS})
-                </span>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  min={MIN_MAX_CHARS}
-                  max={MAX_MAX_CHARS}
-                  value={maxCharsInput}
-                  onChange={(e) => setMaxCharsInput(e.target.value)}
-                  onBlur={() => setMaxCharsInput(String(maxChars))}
-                  className={field}
-                />
-                <span className="text-xs text-slate-500">Used the next time you tap Split.</span>
               </label>
               <label className="space-y-1">
                 <span className="text-xs text-slate-400">Speaking rate ({voice.speakingRate})</span>
@@ -756,9 +731,7 @@ export default function ReelMaker() {
                       <div className="flex items-center justify-between">
                         <span className="text-sm font-semibold text-indigo-300">Voice {i + 1}</span>
                         <div className="flex items-center gap-0.5">
-                          <span className={`text-xs mr-2 ${n > maxChars ? 'text-red-400' : 'text-slate-500'}`}>
-                            {n}/{maxChars}
-                          </span>
+                          <span className="text-xs mr-2 text-slate-500">{n} chars</span>
                           <button title="Split in two" onClick={() => splitCard(i)} className={iconBtn}>
                             <Scissors className="w-4 h-4" />
                           </button>

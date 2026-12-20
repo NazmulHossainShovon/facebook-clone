@@ -1,4 +1,5 @@
-// Splits a script into "voices" of at most `max` characters.
+// Splits text into pieces of at most `max` characters (used by a card's
+// "Split in two" button).
 // Prefers to cut at sentence ends (। . ! ? and line breaks), then at commas
 // and similar, and only then at spaces. Never cuts inside a word unless a
 // single word is longer than `max`.
@@ -60,6 +61,16 @@ export function splitScript(script: string, max = 100): string[] {
   if (!text) return [];
   const sentences = splitAfter(text, SENTENCE_END).flatMap((s) => breakDown(s, max));
   return pack(sentences, max);
+}
+
+// The Reel Maker's split: every paragraph (each line of the pasted script)
+// becomes one voice, exactly as she wrote it. Blank lines are skipped.
+export function splitParagraphs(script: string): string[] {
+  return script
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
 }
 
 export const charCount = len;
