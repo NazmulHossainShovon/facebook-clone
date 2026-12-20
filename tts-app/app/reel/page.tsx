@@ -22,7 +22,14 @@ import {
 } from 'lucide-react';
 import { splitScript, charCount } from '@/lib/split';
 import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLE, parseNumberedList, withStyle } from '@/lib/prompts';
-import { clampSettings, defaultLogoSettings, logoPlacement, type LogoSettings } from '@/lib/logo';
+import {
+  clampSettings,
+  defaultLogoSettings,
+  isOrientation,
+  logoPlacement,
+  type LogoSettings,
+  type Orientation,
+} from '@/lib/logo';
 import LogoPreview from './LogoPreview';
 import SignOutButton from '../SignOutButton';
 
@@ -35,6 +42,12 @@ const STORAGE_KEY = 'reel-maker-v1';
 // The channel logo is kept on the phone (as a small PNG) so it is picked once.
 const LOGO_KEY = 'reel-maker-logo';
 const LOGO_SETTINGS_KEY = 'reel-maker-logo-settings';
+// The logo spot is kept separately for each video shape (vertical keeps the old key).
+const logoSettingsKey = (o: Orientation) => (o === 'vertical' ? LOGO_SETTINGS_KEY : `${LOGO_SETTINGS_KEY}-${o}`);
+const ORIENTATION_CHOICES: { value: Orientation; label: string; hint: string }[] = [
+  { value: 'vertical', label: 'Vertical', hint: '9:16 · Reels, Shorts, TikTok' },
+  { value: 'landscape', label: 'Landscape', hint: '16:9 · YouTube, Facebook video' },
+];
 const LOGO_MAX_SIDE = 512;
 
 // Shrinks a picked logo to at most LOGO_MAX_SIDE px and returns it as a PNG
@@ -72,6 +85,7 @@ interface VideoResult {
   fileName: string;
   seconds: number;
   local: boolean; // true when the video is held in phone memory, not online
+  orientation: Orientation;
 }
 
 interface VoiceSettings {
@@ -148,7 +162,8 @@ export default function ReelMaker() {
   const [logo, setLogo] = useState<string | null>(null);
   // Width / height of the logo image, and where she placed it.
   const [logoAspect, setLogoAspect] = useState<number | null>(null);
-  const [logoSettings, setLogoSettings] = useState<LogoSettings | null>(null);
+  const [logoSettingsByShape, setLogoSettingsByShape] = useState<Partial<Record<Orientation, LogoSettings>>>({});
+  const [orientation, setOrientation] = useState<Orientation>('vertical');
 
   // Restore text work (script, voices' text, prompts) after a refresh.
   // Audio and images live only in memory.
@@ -163,11 +178,16 @@ export default function ReelMaker() {
         setMaxCharsInput(String(clampMaxChars(Number(saved.maxChars ?? DEFAULT_MAX_CHARS))));
         setVoice({ ...DEFAULT_VOICE, ...saved.voice });
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
+        if (isOrientation(saved.orientation)) setOrientation(saved.orientation);
         /* eslint-enable react-hooks/set-state-in-effect */
       }
       setLogo(localStorage.getItem(LOGO_KEY));
-      const savedLogo = JSON.parse(localStorage.getItem(LOGO_SETTINGS_KEY) || 'null');
-      if (savedLogo && [savedLogo.cx, savedLogo.cy, savedLogo.scale].every(Number.isFinite)) setLogoSettings(savedLogo);
+      const byShape: Partial<Record<Orientation, LogoSettings>> = {};
+      for (const o of ['vertical', 'landscape'] as Orientation[]) {
+        const savedLogo = JSON.parse(localStorage.getItem(logoSettingsKey(o)) || 'null');
+        if (savedLogo && [savedLogo.cx, savedLogo.cy, savedLogo.scale].every(Number.isFinite)) byShape[o] = savedLogo;
+      }
+      setLogoSettingsByShape(byShape);
     } catch {
       /* ignore broken saved state */
     }
@@ -178,9 +198,16 @@ export default function ReelMaker() {
     if (!loaded) return;
     localStorage.setItem(
       STORAGE_KEY,
-      JSON.stringify({ script, style, voice, maxChars, cards: cards.map(({ text, prompt }) => ({ text, prompt })) }),
+      JSON.stringify({
+        script,
+        style,
+        voice,
+        maxChars,
+        orientation,
+        cards: cards.map(({ text, prompt }) => ({ text, prompt })),
+      }),
     );
-  }, [loaded, script, style, voice, maxChars, cards]);
+  }, [loaded, script, style, voice, maxChars, orientation, cards]);
 
   // Learn the logo's shape whenever it changes (also after a refresh).
   useEffect(() => {
@@ -191,11 +218,15 @@ export default function ReelMaker() {
   }, [logo]);
 
   // Start in the top-right corner the first time; keep her choice after that.
+  const logoSettings = logoSettingsByShape[orientation];
   const activeLogoSettings =
-    logoAspect && (logoSettings ? clampSettings(logoSettings, logoAspect) : defaultLogoSettings(logoAspect));
+    logoAspect &&
+    (logoSettings
+      ? clampSettings(logoSettings, logoAspect, orientation)
+      : defaultLogoSettings(logoAspect, orientation));
   const changeLogoSettings = (next: LogoSettings) => {
-    setLogoSettings(next);
-    localStorage.setItem(LOGO_SETTINGS_KEY, JSON.stringify(next));
+    setLogoSettingsByShape((m) => ({ ...m, [orientation]: next }));
+    localStorage.setItem(logoSettingsKey(orientation), JSON.stringify(next));
   };
 
   // Warn before leaving if voices or images would be lost.
@@ -289,7 +320,7 @@ export default function ReelMaker() {
       const res = await fetch('/api/image-prompts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ parts: cards.map((c) => c.text), style }),
+        body: JSON.stringify({ parts: cards.map((c) => c.text), style, orientation }),
       });
       const data = await res.json();
       if (res.status === 501 && data.error?.code === 'NO_KEY') {
@@ -307,7 +338,7 @@ export default function ReelMaker() {
   };
 
   const applyPasted = () => {
-    const list = parseNumberedList(pasted, cards.length).map((p) => withStyle(p, style));
+    const list = parseNumberedList(pasted, cards.length).map((p) => withStyle(p, style, orientation));
     setCards((cs) => cs.map((c, i) => ({ ...c, prompt: list[i] || c.prompt })));
     setPasted('');
     setManualPrompts(false);
@@ -445,7 +476,7 @@ export default function ReelMaker() {
         logo && logoAspect && activeLogoSettings
           ? {
               url: await send(`inputs/${run}/logo.png`, await (await fetch(logo)).blob()),
-              ...logoPlacement(activeLogoSettings, logoAspect),
+              ...logoPlacement(activeLogoSettings, logoAspect, orientation),
             }
           : undefined;
 
@@ -453,7 +484,7 @@ export default function ReelMaker() {
       const res = await fetch('/api/render', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items, logo: logoBody }),
+        body: JSON.stringify({ items, logo: logoBody, orientation }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error?.message ?? `Video build failed (${res.status})`);
@@ -466,14 +497,14 @@ export default function ReelMaker() {
         const vr = await fetch(data.videoUrl);
         if (!vr.ok) throw new Error(`Video fetch failed (${vr.status})`);
         const local = URL.createObjectURL(await vr.blob());
-        setVideo({ url: local, downloadUrl: local, fileName: name, seconds: data.totalSeconds, local: true });
+        setVideo({ url: local, downloadUrl: local, fileName: name, seconds: data.totalSeconds, local: true, orientation });
         fetch('/api/delete-video', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: data.videoUrl }),
         }).catch(() => {});
       } catch {
-        setVideo({ url: data.videoUrl, downloadUrl: data.downloadUrl, fileName: name, seconds: data.totalSeconds, local: false });
+        setVideo({ url: data.videoUrl, downloadUrl: data.downloadUrl, fileName: name, seconds: data.totalSeconds, local: false, orientation });
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -528,6 +559,37 @@ export default function ReelMaker() {
             placeholder="Paste the full script here…"
             className={`${field} resize-y`}
           />
+          <div className="space-y-1">
+            <span className="text-xs text-slate-400">Video shape</span>
+            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Video shape">
+              {ORIENTATION_CHOICES.map((o) => (
+                <button
+                  key={o.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={orientation === o.value}
+                  disabled={!!buildStatus}
+                  onClick={() => setOrientation(o.value)}
+                  className={`flex items-center gap-3 p-3 rounded-xl border text-left disabled:opacity-50 ${
+                    orientation === o.value
+                      ? 'border-indigo-500 bg-indigo-500/10 text-slate-100'
+                      : 'border-slate-800 text-slate-400 hover:bg-slate-900'
+                  }`}
+                >
+                  <span
+                    aria-hidden
+                    className={`shrink-0 rounded-sm border-2 ${orientation === o.value ? 'border-indigo-400' : 'border-slate-600'} ${
+                      o.value === 'vertical' ? 'w-4 h-7' : 'w-7 h-4'
+                    }`}
+                  />
+                  <span>
+                    <span className="block text-sm font-medium">{o.label}</span>
+                    <span className="block text-xs text-slate-500">{o.hint}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="flex flex-wrap gap-2">
             <button onClick={split} disabled={!script.trim()} className={btnPrimary}>
               <Scissors className="w-4 h-4" /> Split into voices
@@ -629,7 +691,7 @@ export default function ReelMaker() {
                     Automatic prompts aren&apos;t set up yet. Copy this into ChatGPT, then paste its answer below.
                   </p>
                   <button
-                    onClick={() => copy(buildInstruction(cards.map((c) => c.text), style), 'chatgpt')}
+                    onClick={() => copy(buildInstruction(cards.map((c) => c.text), style, orientation), 'chatgpt')}
                     className={btnGhost}
                   >
                     {copied === 'chatgpt' ? <Check className="w-4 h-4" /> : <ClipboardCopy className="w-4 h-4" />}
@@ -839,6 +901,7 @@ export default function ReelMaker() {
                     logo={logo}
                     aspect={logoAspect}
                     settings={activeLogoSettings}
+                    orientation={orientation}
                     onChange={changeLogoSettings}
                     background={cards.find((c) => c.image)?.image?.url}
                     disabled={!!buildStatus}
@@ -847,7 +910,12 @@ export default function ReelMaker() {
               </div>
               {video && (
                 <div className="space-y-3">
-                  <video src={video.url} controls playsInline className="w-full max-w-xs mx-auto rounded-xl bg-black" />
+                  <video
+                    src={video.url}
+                    controls
+                    playsInline
+                    className={`w-full mx-auto rounded-xl bg-black ${video.orientation === 'landscape' ? '' : 'max-w-xs'}`}
+                  />
                   <a href={video.downloadUrl} download={video.fileName} className={`${btnPrimary} w-full bg-emerald-600 hover:bg-emerald-500`}>
                     Download MP4 ({Math.round(video.seconds)} s)
                   </a>
