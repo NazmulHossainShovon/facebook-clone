@@ -30,6 +30,8 @@ export default function Playground() {
   const [image, setImage] = useState<string | undefined>();
   const [thinking, setThinking] = useState(false);
   const [error, setError] = useState("");
+  // The order the bot last showed for review (📋). The backend places it when the customer confirms.
+  const [pendingOrder, setPendingOrder] = useState<unknown>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -66,8 +68,9 @@ export default function Playground() {
           imageDataUrl: keepImage ? t.imageDataUrl : undefined,
         };
       });
-      const res = await apiClient.post(`/api/pagebot/shops/${shopId}/playground`, { history });
+      const res = await apiClient.post(`/api/pagebot/shops/${shopId}/playground`, { history, pendingOrder });
       const messages: string[] = res.data.messages || [];
+      setPendingOrder(res.data.pendingOrder ?? null);
       setTurns((cur) => [
         ...cur,
         ...messages.map((m, i) => ({
@@ -93,7 +96,14 @@ export default function Playground() {
             Pretend to be a customer. Try Banglish, send a product screenshot, haggle, place an order.
           </p>
         </div>
-        <button className={secondaryButton} onClick={() => setTurns([])} disabled={!turns.length || thinking}>
+        <button
+          className={secondaryButton}
+          onClick={() => {
+            setTurns([]);
+            setPendingOrder(null);
+          }}
+          disabled={!turns.length || thinking}
+        >
           New chat
         </button>
       </div>

@@ -10,7 +10,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
 * **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
 * **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
-* **Order taking**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka, shows a summary with the total, and creates the order only after the customer confirms.
+* **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order.
 * **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox.
@@ -49,10 +49,12 @@ Load the last 24 messages + download the latest photos/videos
         │
         ▼
 Gemini: system prompt (business info + full catalog + rules) + chat history (+ catalog photos if the
-customer sent a photo) → JSON { reply, handoff, order }
+customer sent a photo) → JSON { reply, handoff, orderDraft, confirmsOrder }
         │
-        ├─ order present → validate + reserve stock + create order → send order summary ("order received"), then the AI's reply
-        ├─ order invalid → send "Sorry, I couldn't place the order yet: <reason>"
+        ├─ confirmsOrder + a reviewed order is remembered (and orderDraft is absent or the same)
+        │     → validate + reserve stock + create THE REVIEWED order → send "order received" summary, then the AI's reply
+        ├─ orderDraft new or changed → check it (no saving) → send the 📋 review, remember it on the conversation
+        │     (check fails → send "অর্ডারের তথ্যে একটু সমস্যা: <reason>" and forget the old review)
         ├─ handoff → send reply, mark conversation "needs you" and pause the bot for it
         ▼
 Send the reply with the Send API, save it with its Facebook message id
@@ -63,7 +65,11 @@ Messages from the same customer are processed one at a time, in order (an in-mem
 
 ### Why the AI returns JSON instead of calling tools
 
-For the MVP the whole catalog fits in the prompt ("level 1" knowledge), and Gemini's structured output (`responseSchema`) gives one predictable answer per turn: the reply, a handoff flag, and an order only on the turn the customer confirms. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
+For the MVP the whole catalog fits in the prompt ("level 1" knowledge), and Gemini's structured output (`responseSchema`) gives one predictable answer per turn: the reply, a handoff flag, an order draft once all details are known, and a yes/no "the customer confirmed the review".
+
+### Why the AI does not retype the order on "confirm"
+
+First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
 
 ## Backend
 
@@ -108,7 +114,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
 | GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders |
 | PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final |
-| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }] }` → `{ messages, handoff, order }` |
+| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder? }` → `{ messages, handoff, order, pendingOrder }` |
 
 ### Environment Variables (backend `.env`)
 
@@ -139,7 +145,7 @@ The app starts in Development mode with Standard Access. **Only people with a ro
 ## Business & Compliance Notes (decisions so far)
 
 * Market: Facebook-Page-based sellers in Bangladesh (clothing first, then food and others). First pilot: one real fashion Page.
-* The bot never tells a customer an order is "confirmed". When the customer agrees to the summary, the order is saved as pending and the chat says "📝 আপনার অর্ডারটি নেওয়া হয়েছে" (received) with the order number and totals; the AI's reply comes after it and only says what the customer still has to do (e.g. pay the delivery charge by bKash and send the transaction ID). The owner checks the payment and confirms by hand on the Orders page. Why: the system cannot see bKash payments, and saying "confirmed" before the owner has looked overpromised (found in playground testing, 2026-12-20). Later option: a "waiting for payment" status that stores the transaction ID on the order.
+* The bot never tells a customer an order is "confirmed". When the customer confirms the 📋 review, the order is saved as pending and the chat says "📝 আপনার অর্ডারটি নেওয়া হয়েছে" (received) with the order number and totals; the AI's reply comes after it and only says what the customer still has to do (e.g. pay the delivery charge by bKash and send the transaction ID). The owner checks the payment and confirms by hand on the Orders page. Why: the system cannot see bKash payments, and saying "confirmed" before the owner has looked overpromised (found in playground testing, 2026-12-20). Later option: a "waiting for payment" status that stores the transaction ID on the order.
 * Reply language is fixed for every shop, not a shop setting: the bot always writes everyday Bangladeshi Bangla in Bangla letters, even when the customer writes in English or Banglish. Product names, sizes, phone numbers and order codes stay in English, and numbers use English digits (৳850). Why: every customer is in Bangladesh and can read Bangla, one fixed language keeps replies consistent and easy to test, and the fast AI model mixed languages when it had to choose. The bot's fixed messages (order received, order errors, handoff) are in Bangla too. Revisit only if shop owners ask for an English option.
 * Legal: sole proprietorship trade license from DNCC/DSCC + e-TIN, then a business bank account and a domain. Needed for Meta Business Verification and later for bKash/Nagad merchant accounts.
 * Meta: build and pilot in Development mode with testers → Business Verification → App Review (`pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `pages_show_list`; `pages_manage_engagement` if we add comment replies). App Review needs a privacy policy, a data deletion page and a screencast per permission.

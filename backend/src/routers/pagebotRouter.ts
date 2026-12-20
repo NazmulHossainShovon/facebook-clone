@@ -424,6 +424,28 @@ const playgroundBody = z.object({
     )
     .min(1)
     .max(40),
+  /** The order the playground was shown for review last turn (the browser keeps it, like the history). */
+  pendingOrder: z
+    .object({
+      customerName: z.string().max(200),
+      phone: z.string().max(40),
+      address: z.string().max(1000),
+      deliveryArea: z.enum(["inside_dhaka", "outside_dhaka"]),
+      note: z.string().max(1000).optional(),
+      items: z
+        .array(
+          z.object({
+            productId: z.string().max(40),
+            size: z.string().max(40).optional(),
+            color: z.string().max(60).optional(),
+            quantity: z.number().int().min(1).max(100),
+          })
+        )
+        .min(1)
+        .max(20),
+    })
+    .nullable()
+    .optional(),
 });
 
 shops.post(
@@ -441,7 +463,7 @@ shops.post(
       };
     });
     try {
-      res.json(await runAiTurn(req.shop!, history, { source: "playground" }));
+      res.json(await runAiTurn(req.shop!, history, { source: "playground", pendingOrder: body.pendingOrder ?? null }));
     } catch (error: any) {
       res.status(502).json({ message: error?.response?.data?.error?.message || error.message });
     }

@@ -143,7 +143,7 @@ describe("conversation flow", () => {
   });
 
   it("replies to a customer message and ignores the retry", async () => {
-    mockedAi.generateReply.mockResolvedValueOnce({ reply: "Red Kurti is ৳850 😊", handoff: false, order: null });
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "Red Kurti is ৳850 😊", handoff: false });
     const event = customerEvent("psid-1", "red kurti price koto?");
     await enqueueMessagingEvent(PAGE_ID, event as any);
     await enqueueMessagingEvent(PAGE_ID, event as any); // Facebook retry: same mid
@@ -156,16 +156,34 @@ describe("conversation flow", () => {
     expect(roles).toEqual(["customer", "bot"]);
   });
 
-  it("creates the order with database prices and sends a summary", async () => {
+  it("places exactly the reviewed order, with database prices, when the customer confirms", async () => {
     mockedAi.generateReply.mockResolvedValueOnce({
-      reply: "Thank you!",
+      reply: "",
       handoff: false,
-      order: {
+      orderDraft: {
         customerName: "Rahim",
         phone: "+8801712345678",
         address: "House 5, Road 2, Dhanmondi, Dhaka",
         deliveryArea: "inside_dhaka",
         items: [{ productId: String(productId), size: "m", quantity: 2 }],
+      },
+    });
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-2", "Rahim, 01712345678, Dhanmondi") as any);
+    expect(await PagebotOrder.countDocuments({ shopId })).toBe(0);
+    const conversation = await PagebotConversation.findOne({ shopId, psid: "psid-2" });
+    expect(conversation?.pendingOrder?.customerName).toBe("Rahim");
+
+    // The AI repeats the same details (phone written differently) along with the confirm: still a confirm
+    mockedAi.generateReply.mockResolvedValueOnce({
+      reply: "Thank you!",
+      handoff: false,
+      confirmsOrder: true,
+      orderDraft: {
+        customerName: "rahim",
+        phone: "01712-345678",
+        address: "House 5, Road 2,  Dhanmondi, Dhaka",
+        deliveryArea: "inside_dhaka",
+        items: [{ productId: String(productId), size: "M", quantity: 2 }],
       },
     });
     await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-2", "ji confirm") as any);
@@ -178,13 +196,14 @@ describe("conversation flow", () => {
     expect((await PagebotProduct.findById(productId))!.stock).toBe(1);
     const summary = mockedGraph.sendText.mock.calls.map((c) => c[1]).find((t) => t.includes(order!.code));
     expect(summary).toContain("মোট: ৳1760");
+    expect((await PagebotConversation.findOne({ shopId, psid: "psid-2" }))?.pendingOrder).toBeNull();
   });
 
   it("refuses an order beyond the stock and tells the customer", async () => {
     mockedAi.generateReply.mockResolvedValueOnce({
       reply: "Order placed!",
       handoff: false,
-      order: {
+      orderDraft: {
         customerName: "Karim",
         phone: "01812345678",
         address: "Village X, Upazila Y, Rajshahi",
@@ -192,11 +211,80 @@ describe("conversation flow", () => {
         items: [{ productId: String(productId), size: "L", quantity: 5 }],
       },
     });
-    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-3", "confirm") as any);
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-3", "Karim, 01812345678, Rajshahi") as any);
     expect(await PagebotOrder.countDocuments({ shopId })).toBe(1);
     const sent = mockedGraph.sendText.mock.calls.map((c) => c[1]);
     expect(sent).not.toContain("Order placed!");
     expect(sent.some((t) => t.includes("স্টকে নেই"))).toBe(true);
+  });
+
+  it("shows the collected details for review before placing the order", async () => {
+    const before = await PagebotOrder.countDocuments({ shopId });
+    mockedAi.generateReply.mockResolvedValueOnce({
+      reply: "Your order is confirmed!",
+      handoff: false,
+      orderDraft: {
+        customerName: "Salma",
+        phone: "01912-345678",
+        address: "Flat 3B, Road 7, Uttara, Dhaka",
+        deliveryArea: "inside_dhaka",
+        items: [{ productId: String(productId), size: "L", quantity: 1 }],
+      },
+    });
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-review", "Salma, 01912345678, Uttara") as any);
+
+    const sent = mockedGraph.sendText.mock.calls.filter((c) => c[0] === "psid-review").map((c) => c[1]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("📋");
+    expect(sent[0]).toContain("নাম: Salma");
+    expect(sent[0]).toContain("ফোন: 01912345678");
+    expect(sent[0]).toContain("Flat 3B, Road 7, Uttara, Dhaka");
+    expect(sent[0]).toContain("মোট: ৳910");
+    expect(await PagebotOrder.countDocuments({ shopId })).toBe(before);
+  });
+
+  it("asks again instead of showing a review when a detail is wrong", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({
+      reply: "",
+      handoff: false,
+      orderDraft: {
+        customerName: "Salma",
+        phone: "12345",
+        address: "Flat 3B, Road 7, Uttara, Dhaka",
+        deliveryArea: "inside_dhaka",
+        items: [{ productId: String(productId), size: "L", quantity: 1 }],
+      },
+    });
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-review2", "Salma, 12345") as any);
+    const sent = mockedGraph.sendText.mock.calls.filter((c) => c[0] === "psid-review2").map((c) => c[1]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("ফোন নম্বরটা সঠিক মনে হচ্ছে না");
+    expect(sent[0]).not.toContain("📋");
+  });
+
+  it("forgets the reviewed order when a change to it fails the checks", async () => {
+    const draft = {
+      customerName: "Nila",
+      phone: "01612345678",
+      address: "Road 9, Mirpur 10, Dhaka",
+      deliveryArea: "inside_dhaka" as const,
+      items: [{ productId: String(productId), size: "M", quantity: 1 }],
+    };
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft });
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-change", "Nila, 01612345678, Mirpur") as any);
+    expect((await PagebotConversation.findOne({ shopId, psid: "psid-change" }))?.pendingOrder).toBeTruthy();
+
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: { ...draft, phone: "999" } });
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-change", "change phone to 999") as any);
+    expect((await PagebotConversation.findOne({ shopId, psid: "psid-change" }))?.pendingOrder).toBeNull();
+  });
+
+  it("does not place an order on a confirm when nothing was reviewed", async () => {
+    const before = await PagebotOrder.countDocuments({ shopId });
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "কোন প্রোডাক্টটা নিতে চান?", handoff: false, confirmsOrder: true });
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-noreview", "confirm") as any);
+    expect(await PagebotOrder.countDocuments({ shopId })).toBe(before);
+    expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-noreview", "কোন প্রোডাক্টটা নিতে চান?", "page-token");
   });
 
   it("pauses the bot when the owner replies from the Page", async () => {
@@ -214,7 +302,7 @@ describe("conversation flow", () => {
   });
 
   it("hands off to a human and stays quiet afterwards", async () => {
-    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: true, handoffReason: "complaint", order: null });
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: true, handoffReason: "complaint" });
     await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-5", "my parcel is damaged!!") as any);
     const conversation = await PagebotConversation.findOne({ shopId, psid: "psid-5" });
     expect(conversation).toMatchObject({ botPaused: true, needsHuman: true });

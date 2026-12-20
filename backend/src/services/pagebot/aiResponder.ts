@@ -43,7 +43,36 @@ export type AiResult = {
   reply: string;
   handoff: boolean;
   handoffReason?: string;
-  order?: AiOrder | null;
+  /** All order details collected (or changed): the system shows them for review. */
+  orderDraft?: AiOrder | null;
+  /** The customer confirmed the latest review: the system places that reviewed order. */
+  confirmsOrder?: boolean;
+};
+
+const ORDER_FIELDS = {
+  type: "OBJECT",
+  nullable: true,
+  properties: {
+    customerName: { type: "STRING" },
+    phone: { type: "STRING" },
+    address: { type: "STRING" },
+    deliveryArea: { type: "STRING", enum: ["inside_dhaka", "outside_dhaka"] },
+    note: { type: "STRING" },
+    items: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          productId: { type: "STRING" },
+          size: { type: "STRING" },
+          color: { type: "STRING" },
+          quantity: { type: "INTEGER" },
+        },
+        required: ["productId", "quantity"],
+      },
+    },
+  },
+  required: ["customerName", "phone", "address", "deliveryArea", "items"],
 };
 
 const RESPONSE_SCHEMA = {
@@ -55,32 +84,15 @@ const RESPONSE_SCHEMA = {
       description: "true if a human from the shop must take over this conversation.",
     },
     handoffReason: { type: "STRING" },
-    order: {
-      type: "OBJECT",
-      nullable: true,
+    orderDraft: {
+      ...ORDER_FIELDS,
       description:
-        "Only when the customer has explicitly confirmed the final order summary in their latest message. Otherwise null.",
-      properties: {
-        customerName: { type: "STRING" },
-        phone: { type: "STRING" },
-        address: { type: "STRING" },
-        deliveryArea: { type: "STRING", enum: ["inside_dhaka", "outside_dhaka"] },
-        note: { type: "STRING" },
-        items: {
-          type: "ARRAY",
-          items: {
-            type: "OBJECT",
-            properties: {
-              productId: { type: "STRING" },
-              size: { type: "STRING" },
-              color: { type: "STRING" },
-              quantity: { type: "INTEGER" },
-            },
-            required: ["productId", "quantity"],
-          },
-        },
-      },
-      required: ["customerName", "phone", "address", "deliveryArea", "items"],
+        "Fill when you have every order detail (items with size/color, quantity, name, phone, full address, inside/outside Dhaka) and the customer has not confirmed them yet, or when they change a detail after a review. The system then shows the customer a review and asks them to confirm. Otherwise null.",
+    },
+    confirmsOrder: {
+      type: "BOOLEAN",
+      description:
+        "true only when the customer's latest message clearly confirms the latest order review (the bot message starting with 📋) without changing anything. The system then places exactly the reviewed order.",
     },
   },
   required: ["reply", "handoff"],
@@ -128,8 +140,8 @@ RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
 2. If the customer sends a photo, compare it with the catalog (product photos may be attached, labelled with their id). If you are not sure which product it is, ask, or hand off. Never guess a price for an unknown item.
 3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem, wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
-4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Then show a short summary with item prices, delivery charge and total, and ask the customer to confirm.
-5. Fill "order" ONLY in the turn where the customer clearly confirms that summary (e.g. "yes", "confirm", "ji", "ok order koren"). Use the exact product ids from the catalog. In all other turns order must be null. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
+4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Ask only for what is still missing. Never choose a size, color or quantity for the customer: if they have not said it, ask (quantity may default to 1 only if they clearly want one piece). As soon as the customer has given all of it, fill "orderDraft". The system then sends the customer a review of their details, prices and total (a message starting with 📋) and asks them to confirm, so do not write your own summary or ask for confirmation yourself. If the customer changes a detail after a review, fill "orderDraft" again with the new details.
+5. Set "confirmsOrder" to true ONLY in the turn where the customer clearly confirms the latest 📋 review (e.g. "yes", "confirm", "ji", "ok order koren"); the system then places exactly the reviewed order. In all other turns it must be false. In "orderDraft" use the exact product ids from the catalog. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
 6. Payment is cash on delivery unless the business information says otherwise.
 ${placedOrderCodes.length ? `7. Orders already placed in this conversation: ${placedOrderCodes.join(", ")}. Do not place them again; only create a new order if the customer asks for something new.` : ""}
 
@@ -262,8 +274,13 @@ export async function generateReply(
     reply: parsed.reply.trim(),
     handoff: Boolean(parsed.handoff),
     handoffReason: parsed.handoffReason,
-    order: parsed.order && Array.isArray(parsed.order.items) && parsed.order.items.length ? parsed.order : null,
+    orderDraft: hasItems(parsed.orderDraft) ? parsed.orderDraft : null,
+    confirmsOrder: parsed.confirmsOrder === true,
   };
+}
+
+function hasItems(order: AiOrder | null | undefined): order is AiOrder {
+  return Boolean(order && Array.isArray(order.items) && order.items.length);
 }
 
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);

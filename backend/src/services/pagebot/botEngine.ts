@@ -7,8 +7,8 @@ import {
   PagebotConversation,
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
-import { ChatTurn, fetchMedia, generateReply } from "./aiResponder";
-import { createOrderFromAi, orderSummary } from "./orderService";
+import { AiOrder, ChatTurn, fetchMedia, generateReply } from "./aiResponder";
+import { checkOrder, createOrderFromAi, orderSummary, reviewMessage, sameOrder } from "./orderService";
 import { decryptToken } from "./tokenCrypto";
 import { getCustomerName, sendText, sendTyping } from "./metaGraph";
 
@@ -20,16 +20,24 @@ export type TurnResult = {
   handoff: boolean;
   handoffReason?: string;
   order?: IPagebotOrder;
+  /** The reviewed order to remember for the next turn (null = nothing pending). */
+  pendingOrder: AiOrder | null;
 };
 
 /**
- * One AI turn: ask the model, turn a confirmed order into a real one, and decide what to send.
+ * One AI turn: ask the model, show a complete order for review, turn a confirmed one into a
+ * real order, and decide what to send.
  * Used by both the Messenger webhook and the dashboard playground, so they behave the same.
  */
 export async function runAiTurn(
   shop: IPagebotShop,
   history: ChatTurn[],
-  opts: { conversationId?: mongoose.Types.ObjectId; source: "messenger" | "playground" }
+  opts: {
+    conversationId?: mongoose.Types.ObjectId;
+    source: "messenger" | "playground";
+    /** The order shown for review in an earlier turn, if any. */
+    pendingOrder?: AiOrder | null;
+  }
 ): Promise<TurnResult> {
   const products = await PagebotProduct.find({ shopId: shop._id, active: true }).sort({ name: 1 }).limit(300);
   const placed = opts.conversationId
@@ -40,12 +48,22 @@ export async function runAiTurn(
     : [];
 
   const ai = await generateReply(shop, products, history, placed.map((o) => o.code));
-  const result: TurnResult = { messages: [], handoff: ai.handoff, handoffReason: ai.handoffReason };
+  const result: TurnResult = {
+    messages: [],
+    handoff: ai.handoff,
+    handoffReason: ai.handoffReason,
+    pendingOrder: opts.pendingOrder ?? null,
+  };
 
-  if (ai.order) {
-    const outcome = await createOrderFromAi(shop, ai.order, opts);
+  // The AI often repeats the reviewed details along with the confirmation: that still counts as a confirm
+  const changedDraft = ai.orderDraft && !(opts.pendingOrder && sameOrder(ai.orderDraft, opts.pendingOrder));
+
+  if (ai.confirmsOrder && opts.pendingOrder && !changedDraft) {
+    // Place exactly what the customer reviewed, not whatever the AI would retype now
+    const outcome = await createOrderFromAi(shop, opts.pendingOrder, opts);
     if (outcome.ok) {
       result.order = outcome.order;
+      result.pendingOrder = null;
       // Summary first, then the AI's reply, so anything the customer still has to do
       // (e.g. pay the delivery charge by bKash) is the last thing they read
       result.messages.push(orderSummary(outcome.order));
@@ -53,6 +71,18 @@ export async function runAiTurn(
     } else {
       // The AI's own text probably says "order placed": don't send it
       result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
+    }
+  } else if (ai.orderDraft && changedDraft) {
+    // All details collected: show them back from our own data and ask the customer to confirm.
+    // The AI's text is dropped so it can't contradict the review.
+    const checked = await checkOrder(shop, ai.orderDraft);
+    if (checked.ok) {
+      result.messages.push(reviewMessage(checked.order));
+      result.pendingOrder = ai.orderDraft;
+    } else {
+      // The customer was changing something: the old review no longer stands
+      result.pendingOrder = null;
+      result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
     }
   } else if (ai.reply) {
     result.messages.push(ai.reply);
@@ -152,7 +182,11 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
 
   let turn: TurnResult;
   try {
-    turn = await runAiTurn(shop, history, { conversationId: conversation._id, source: "messenger" });
+    turn = await runAiTurn(shop, history, {
+      conversationId: conversation._id,
+      source: "messenger",
+      pendingOrder: conversation.pendingOrder ?? null,
+    });
   } catch (error: any) {
     // Say nothing rather than something wrong; flag the thread for the owner
     console.error("[pagebot] AI failed:", error?.response?.data?.error?.message || error?.message);
@@ -180,6 +214,7 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
     {
       lastMessageAt: new Date(),
       ...(last ? { lastMessagePreview: last.slice(0, 120) } : {}),
+      pendingOrder: turn.pendingOrder,
       ...(turn.handoff ? { botPaused: true, needsHuman: true } : {}),
     }
   );

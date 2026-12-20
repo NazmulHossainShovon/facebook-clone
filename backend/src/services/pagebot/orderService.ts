@@ -24,6 +24,24 @@ export function normalizeBdPhone(raw: string): string | null {
   return /^01[3-9]\d{8}$/.test(digits) ? digits : null;
 }
 
+/** True when two AI orders describe the same thing (ignoring case, spacing and phone format). */
+export function sameOrder(a: AiOrder, b: AiOrder): boolean {
+  const text = (v?: string) => (v || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const items = (o: AiOrder) =>
+    o.items
+      .map((i) => [i.productId, text(i.size), text(i.color), Math.max(1, Math.floor(Number(i.quantity) || 1))].join(":"))
+      .sort()
+      .join("|");
+  return (
+    text(a.customerName) === text(b.customerName) &&
+    normalizeBdPhone(a.phone) === normalizeBdPhone(b.phone) &&
+    text(a.address) === text(b.address) &&
+    a.deliveryArea === b.deliveryArea &&
+    text(a.note) === text(b.note) &&
+    items(a) === items(b)
+  );
+}
+
 function pick(value: string | undefined, allowed: string[]): string | undefined | false {
   if (!allowed.length) return value || undefined;
   if (!value) return false;
@@ -33,11 +51,29 @@ function pick(value: string | undefined, allowed: string[]): string | undefined 
 
 export type OrderOutcome = { ok: true; order: IPagebotOrder } | { ok: false; reason: string };
 
-export async function createOrderFromAi(
+/** An order that passed every check but is not saved and has no stock reserved. */
+export type CheckedOrder = {
+  customerName: string;
+  phone: string;
+  address: string;
+  deliveryArea: "inside_dhaka" | "outside_dhaka";
+  note: string;
+  items: IPagebotOrderItem[];
+  subtotal: number;
+  deliveryCharge: number;
+  total: number;
+};
+
+/**
+ * Checks what the AI collected against the database without saving anything: used both for the
+ * review the customer sees before confirming and for the final order.
+ */
+export async function checkOrder(
   shop: IPagebotShop,
-  input: AiOrder,
-  opts: { conversationId?: mongoose.Types.ObjectId; source: "messenger" | "playground" }
-): Promise<OrderOutcome> {
+  input: AiOrder
+): Promise<{ ok: true; order: CheckedOrder } | { ok: false; reason: string }> {
+  const customerName = (input.customerName || "").trim();
+  if (!customerName) return { ok: false, reason: "আপনার নামটা বলুন" };
   const phone = normalizeBdPhone(input.phone);
   if (!phone) return { ok: false, reason: "ফোন নম্বরটা সঠিক মনে হচ্ছে না। 01 দিয়ে শুরু 11 ডিজিটের মোবাইল নম্বর দিন" };
   if (!input.address || input.address.trim().length < 8) {
@@ -56,9 +92,39 @@ export async function createOrderFromAi(
     if (size === false) return { ok: false, reason: `${product.name} এর সাইজ বলুন (${product.sizes.join(", ")})` };
     const color = pick(item.color, product.colors);
     if (color === false) return { ok: false, reason: `${product.name} এর কালার বলুন (${product.colors.join(", ")})` };
+    if (product.stock < quantity) return { ok: false, reason: `${product.name} এই পরিমাণে স্টকে নেই` };
     items.push({ productId: product._id, name: product.name, size, color, quantity, unitPrice: product.price });
   }
   if (!items.length) return { ok: false, reason: "অর্ডারে কোনো প্রোডাক্ট নেই" };
+
+  const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+  const deliveryArea = input.deliveryArea === "outside_dhaka" ? "outside_dhaka" : "inside_dhaka";
+  const deliveryCharge =
+    deliveryArea === "outside_dhaka" ? shop.deliveryChargeOutsideDhaka : shop.deliveryChargeInsideDhaka;
+  return {
+    ok: true,
+    order: {
+      customerName,
+      phone,
+      address: input.address.trim(),
+      deliveryArea,
+      note: (input.note || "").trim(),
+      items,
+      subtotal,
+      deliveryCharge,
+      total: subtotal + deliveryCharge,
+    },
+  };
+}
+
+export async function createOrderFromAi(
+  shop: IPagebotShop,
+  input: AiOrder,
+  opts: { conversationId?: mongoose.Types.ObjectId; source: "messenger" | "playground" }
+): Promise<OrderOutcome> {
+  const checked = await checkOrder(shop, input);
+  if (!checked.ok) return checked;
+  const { items } = checked.order;
 
   // Same items from the same conversation in the last 10 minutes: the AI repeated itself
   if (opts.conversationId) {
@@ -86,10 +152,6 @@ export async function createOrderFromAi(
     reserved.push(item);
   }
 
-  const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
-  const deliveryCharge =
-    input.deliveryArea === "outside_dhaka" ? shop.deliveryChargeOutsideDhaka : shop.deliveryChargeInsideDhaka;
-
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const order = await PagebotOrder.create({
@@ -97,15 +159,7 @@ export async function createOrderFromAi(
         conversationId: opts.conversationId,
         code: newCode(),
         source: opts.source,
-        customerName: (input.customerName || "").trim(),
-        phone,
-        address: input.address.trim(),
-        deliveryArea: input.deliveryArea === "outside_dhaka" ? "outside_dhaka" : "inside_dhaka",
-        items,
-        subtotal,
-        deliveryCharge,
-        total: subtotal + deliveryCharge,
-        note: (input.note || "").trim(),
+        ...checked.order,
       });
       return { ok: true, order };
     } catch (error: any) {
@@ -126,14 +180,35 @@ export async function releaseStock(shopId: mongoose.Types.ObjectId, items: IPage
   }
 }
 
-export function orderSummary(order: IPagebotOrder): string {
-  const lines = order.items.map((i) => {
+function itemLines(items: IPagebotOrderItem[]): string[] {
+  return items.map((i) => {
     const variant = [i.size, i.color].filter(Boolean).join(", ");
     return `• ${i.name}${variant ? ` (${variant})` : ""} × ${i.quantity} = ৳${i.unitPrice * i.quantity}`;
   });
+}
+
+/** Shown before the order is placed. The AI is told this message starts with 📋. */
+export function reviewMessage(order: CheckedOrder): string {
+  return [
+    "📋 অর্ডারের তথ্যগুলো একবার মিলিয়ে নিন:",
+    `নাম: ${order.customerName}`,
+    `ফোন: ${order.phone}`,
+    `ঠিকানা: ${order.address}`,
+    `এলাকা: ${order.deliveryArea === "outside_dhaka" ? "ঢাকার বাইরে" : "ঢাকার ভিতরে"}`,
+    ...(order.note ? [`নোট: ${order.note}`] : []),
+    "",
+    ...itemLines(order.items),
+    `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
+    `মোট: ৳${order.total}`,
+    "",
+    "সব ঠিক থাকলে \"কনফার্ম\" লিখুন। কিছু বদলাতে চাইলে জানান।",
+  ].join("\n");
+}
+
+export function orderSummary(order: IPagebotOrder): string {
   return [
     `📝 আপনার অর্ডারটি নেওয়া হয়েছে। অর্ডার নং: ${order.code}`,
-    ...lines,
+    ...itemLines(order.items),
     `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
     `মোট: ৳${order.total}`,
     `শপ থেকে অর্ডারটি চেক করে কনফার্ম করা হবে। ফোন: ${order.phone}`,

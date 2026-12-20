@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import type { AiOrder } from "../services/pagebot/aiResponder";
 
 /** One Messenger thread between a customer (PSID) and a shop's Page. */
 export interface IPagebotConversation extends Document {
@@ -13,6 +14,8 @@ export interface IPagebotConversation extends Document {
   needsHuman: boolean;
   lastMessageAt: Date;
   lastMessagePreview: string;
+  /** The order the customer was last shown for review (📋). Placed as-is when they confirm. */
+  pendingOrder?: AiOrder | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -26,6 +29,7 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     needsHuman: { type: Boolean, default: false },
     lastMessageAt: { type: Date, default: Date.now },
     lastMessagePreview: { type: String, default: "" },
+    pendingOrder: { type: Schema.Types.Mixed, default: null },
   },
   { timestamps: true }
 );
