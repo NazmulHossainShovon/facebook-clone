@@ -22,6 +22,9 @@ import { decryptToken } from "./tokenCrypto";
 import { getCustomerName, sendText, sendTyping } from "./metaGraph";
 
 const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
+/** Sent (once) when the AI can't answer at all, e.g. the Gemini quota ran out. */
+export const AI_DOWN_REPLY =
+  "দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 /** Sent when the customer says "confirm" but no order review is waiting (the AI must not claim an order). */
 export const NOTHING_TO_CONFIRM =
   "দুঃখিত, অর্ডারটা এখনো নেওয়া হয়নি। প্রোডাক্ট, সাইজ/কালার, আপনার নাম, ফোন নম্বর আর পুরো ঠিকানা আরেকবার লিখে দিন।";
@@ -398,25 +401,30 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
       offTopicStrikes: conversation.offTopicStrikes ?? 0,
     });
   } catch (error: any) {
-    // Say nothing rather than something wrong; flag the thread for the owner
+    // The AI is down even after retries (often the free quota). Don't leave the customer in
+    // silence: send one fixed message and flag the chat for the owner. The bot is not paused,
+    // so the next message tries the AI again. While the AI stays down, the message is not repeated.
     console.error("[pagebot] AI failed:", error?.response?.data?.error?.message || error?.message);
-    await PagebotConversation.updateOne({ _id: conversation._id }, { needsHuman: true });
+    await PagebotConversation.updateOne({ _id: conversation._id }, { needsHuman: true, aiFailed: true });
+    const lastBot = await PagebotMessage.findOne({ conversationId: conversation._id, role: "bot", text: { $ne: "" } })
+      .sort({ createdAt: -1 })
+      .select("text");
+    if (lastBot?.text !== AI_DOWN_REPLY) {
+      try {
+        await sendBotMessage(shop._id, conversation._id, psid, AI_DOWN_REPLY, token);
+        await PagebotConversation.updateOne(
+          { _id: conversation._id },
+          { lastMessageAt: new Date(), lastMessagePreview: AI_DOWN_REPLY.slice(0, 120) }
+        );
+      } catch (sendError: any) {
+        console.error("[pagebot] could not send the AI-down message:", sendError?.message);
+      }
+    }
     return;
   }
 
   for (const message of turn.messages) {
-    const mids = await sendText(psid, message, token);
-    await PagebotMessage.create({
-      shopId: shop._id,
-      conversationId: conversation._id,
-      role: "bot",
-      text: message,
-      mid: mids[0],
-    });
-    // Extra parts of a long message would come back as echoes too
-    for (const extra of mids.slice(1)) {
-      await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text: "", mid: extra });
-    }
+    await sendBotMessage(shop._id, conversation._id, psid, message, token);
   }
   const last = turn.messages[turn.messages.length - 1];
   await PagebotConversation.updateOne(
@@ -424,6 +432,7 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
     {
       lastMessageAt: new Date(),
       ...(last ? { lastMessagePreview: last.slice(0, 120) } : {}),
+      aiFailed: false,
       pendingOrder: turn.pendingOrder,
       pendingCancel: turn.pendingCancel,
       offTopicStrikes: turn.offTopicStrikes,
@@ -432,6 +441,22 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
       ...(turn.handoff ? { botPaused: true, needsHuman: true } : {}),
     }
   );
+}
+
+/** Sends one bot message on Messenger and saves it (and the ids of any extra parts). */
+async function sendBotMessage(
+  shopId: mongoose.Types.ObjectId,
+  conversationId: mongoose.Types.ObjectId,
+  psid: string,
+  text: string,
+  token: string
+) {
+  const mids = await sendText(psid, text, token);
+  await PagebotMessage.create({ shopId, conversationId, role: "bot", text, mid: mids[0] });
+  // Extra parts of a long message would come back as echoes too
+  for (const extra of mids.slice(1)) {
+    await PagebotMessage.create({ shopId, conversationId, role: "bot", text: "", mid: extra });
+  }
 }
 
 /** Rebuilds the chat for the AI. Media is only downloaded for the latest customer messages. */

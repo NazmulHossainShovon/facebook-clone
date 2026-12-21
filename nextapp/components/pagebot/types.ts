@@ -32,6 +32,7 @@ export type Conversation = {
   needsHuman: boolean;
   /** The bot stopped itself after 3 off-topic messages in a row. */
   botStoppedOffTopic?: boolean;
+  aiFailed?: boolean;
   lastMessageAt: string;
   lastMessagePreview: string;
 };

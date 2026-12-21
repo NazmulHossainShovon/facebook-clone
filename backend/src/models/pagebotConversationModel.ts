@@ -22,6 +22,8 @@ export interface IPagebotConversation extends Document {
   offTopicStrikes: number;
   /** The bot stopped itself because of off-topic messages (shown in the inbox; resuming clears it). */
   botStoppedOffTopic: boolean;
+  /** The AI failed on the last customer message (the customer got the "trouble replying" message). */
+  aiFailed: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -39,6 +41,7 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     pendingCancel: { type: Schema.Types.ObjectId, default: null },
     offTopicStrikes: { type: Number, default: 0 },
     botStoppedOffTopic: { type: Boolean, default: false },
+    aiFailed: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

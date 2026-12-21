@@ -53,6 +53,8 @@ Load the last 24 messages + download the latest photos/videos
 Gemini: system prompt (business info + full catalog + rules) + chat history (+ catalog photos if the
 customer sent a photo) → JSON { reply, handoff, orderDraft, confirmsOrder }
         │
+        ├─ Gemini still failing after retries (quota, outage) → send "দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে…"
+        │     once, mark the conversation "AI error: needs you", stop (see "When the AI is down")
         ├─ confirmsOrder + a reviewed order is remembered (and orderDraft is absent or the same)
         │     → validate + reserve stock + create THE REVIEWED order → send "order received" summary, then the AI's reply
         ├─ orderDraft new or changed → check it (no saving) → send the 📋 review, remember it on the conversation
@@ -107,6 +109,16 @@ Goal: someone with no intention to buy can't keep the AI busy and use up the sho
 * This stops one person. Someone with many accounts still gets about 3 AI calls per account; a per-shop daily cap (roadmap) is the safety net for that.
 * Playground: the browser keeps the count (`offTopicStrikes`); New chat resets it.
 
+### When the AI is down
+
+If Gemini still fails after the retries and the fallback model (often the free daily quota ran out), the customer is not left in silence (added 2026-12-21):
+
+* The bot sends one fixed message: "দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।"
+* The conversation gets `aiFailed` + `needsHuman`; the Inbox shows "AI error: needs you" with a short explanation.
+* The bot is **not** paused: the next customer message tries the AI again. While it keeps failing, the message is not repeated (only sent if the bot's last message was something else).
+* When the AI answers again, `aiFailed` clears; "needs you" stays until the owner resumes the bot, because the customer's earlier question went unanswered.
+* There is no push or email alert to the owner yet (roadmap). The playground still shows the raw error, which is more useful while testing.
+
 ### Why the AI does not retype the order on "confirm"
 
 First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
@@ -150,7 +162,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product |
 | GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations |
 | GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation |
-| PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you" and the off-topic strikes |
+| PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you", the AI-error flag and the off-topic strikes |
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
 | GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders |
 | PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final (409 if it was cancelled meanwhile, e.g. by the customer) |
@@ -258,6 +270,7 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses the first 10 products with photos. Beyond that: search / embeddings.
 * **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, COD fraud check.
 * **Usage limits & billing** per shop (AI replies per month), plus a per-shop daily AI cap and per-customer rate limits against quota abuse from many accounts.
+* **Owner alerts**: push / email / Messenger alert when a chat needs the owner (handoff or AI error). Today the only signal is the Inbox badge.
 * **Combine quick messages**: wait ~3 s and answer several messages in one AI call.
 * **Privacy policy + data deletion callback** pages, required for App Review.
 * **Realtime inbox** (socket.io is already in the backend) instead of polling.

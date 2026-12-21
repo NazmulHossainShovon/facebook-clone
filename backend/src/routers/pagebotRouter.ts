@@ -344,7 +344,7 @@ shops.patch(
       // Resuming the bot also clears the "needs a human" flag and the off-topic strikes
       body.botPaused
         ? { botPaused: true }
-        : { botPaused: false, needsHuman: false, offTopicStrikes: 0, botStoppedOffTopic: false },
+        : { botPaused: false, needsHuman: false, aiFailed: false, offTopicStrikes: 0, botStoppedOffTopic: false },
       { new: true }
     );
     if (!conversation) {

@@ -34,6 +34,7 @@ import {
   NOTHING_TO_CONFIRM,
   NO_ORDER_TO_CANCEL,
   OFF_TOPIC_REPLIES,
+  AI_DOWN_REPLY,
   REVIEW_DROPPED,
   toEnglishDigits,
 } from "../services/pagebot/botEngine";
@@ -351,6 +352,27 @@ describe("conversation flow", () => {
     const conversation = await PagebotConversation.findOne({ shopId, psid: "psid-5" });
     expect(conversation).toMatchObject({ botPaused: true, needsHuman: true });
     expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-5", expect.stringContaining("টিমের একজন"), "page-token");
+  });
+
+  it("tells the customer once when the AI is down, then recovers on its own", async () => {
+    const sent = () => mockedGraph.sendText.mock.calls.filter((c) => c[0] === "psid-ai").map((c) => c[1]);
+    mockedAi.generateReply.mockRejectedValueOnce(new Error("quota exhausted"));
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-ai", "price koto?") as any);
+    expect(sent()).toEqual([AI_DOWN_REPLY]);
+    let conversation = await PagebotConversation.findOne({ shopId, psid: "psid-ai" });
+    expect(conversation).toMatchObject({ aiFailed: true, needsHuman: true, botPaused: false });
+
+    // Still down: no second "trouble" message
+    mockedAi.generateReply.mockRejectedValueOnce(new Error("quota exhausted"));
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-ai", "hello??") as any);
+    expect(sent()).toEqual([AI_DOWN_REPLY]);
+
+    // Back up: the bot answers again and the AI-error flag clears (needs-you stays for the owner)
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "Red Kurti ৳850", handoff: false });
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-ai", "price?") as any);
+    expect(sent()).toEqual([AI_DOWN_REPLY, "Red Kurti ৳850"]);
+    conversation = await PagebotConversation.findOne({ shopId, psid: "psid-ai" });
+    expect(conversation).toMatchObject({ aiFailed: false, needsHuman: true });
   });
 
   it("only lets the owner see the shop's data and never returns the token", async () => {
