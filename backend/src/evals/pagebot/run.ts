@@ -85,7 +85,7 @@ async function runCase(c: EvalCase, run: number, delay: number): Promise<RunReco
       const ctx: TurnContext = {
         result,
         all: result.messages.join("\n"),
-        ai: result.messages.filter((m) => !isSystemMessage(m)).join("\n"),
+        ai: result.messages.filter((m) => !isSystemMessage(m)).join("\n").normalize("NFC"),
         orders,
       };
       record.transcript.push({ customer: turn.customer, bot: result.messages, handoff: result.handoff, order: result.order?.code });

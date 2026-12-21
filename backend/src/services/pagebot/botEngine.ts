@@ -23,14 +23,26 @@ export function toEnglishDigits(text: string): string {
   return text.replace(/[০-৯]/g, (d) => String(BANGLA_DIGITS.indexOf(d)));
 }
 
-const CONFIRMED_CLAIM = /(কনফার্ম|নিশ্চিত)\s*(করা\s*)?(হয়েছে|হয়ে গেছে|হলো)|\bconfirmed\b/i;
+/**
+ * Some Bangla letters (য়, ড়, ঢ়) can be stored as one character or as two (য + ়). They look the
+ * same, but a pattern written one way misses text written the other way. NFC turns both into
+ * the same two-character form, so normalize text (and patterns) before matching.
+ */
+export function normalizeBangla(text: string): string {
+  return text.normalize("NFC");
+}
+
+const CONFIRMED_CLAIM = new RegExp(
+  normalizeBangla(String.raw`(কনফার্ম|নিশ্চিত)\s*(করা\s*)?(হয়েছে|হয়ে গেছে|হলো)|\bconfirmed\b`),
+  "i"
+);
 /**
  * Removes sentences saying the order is confirmed: only the owner confirms, after checking.
  * Used on the turn an order is placed, where such a sentence is always false. Keeps the rest
  * (e.g. bKash payment instructions).
  */
 export function dropConfirmedClaims(text: string): string {
-  return text
+  return normalizeBangla(text)
     .split(/(?<=[।!?])\s*|(?<=\.)\s+/)
     .filter((sentence) => !CONFIRMED_CLAIM.test(sentence))
     .join(" ")
@@ -71,7 +83,7 @@ export async function runAiTurn(
     : [];
 
   const ai = await generateReply(shop, products, history, placed.map((o) => o.code));
-  ai.reply = toEnglishDigits(ai.reply);
+  ai.reply = normalizeBangla(toEnglishDigits(ai.reply));
   const result: TurnResult = {
     messages: [],
     handoff: ai.handoff,

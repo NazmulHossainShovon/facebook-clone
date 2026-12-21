@@ -73,6 +73,7 @@ Rules in the prompt were not enough for the fast model, so code enforces these:
 
 * **English digits**: Bangla digits in the AI's replies are converted (`toEnglishDigits`). The prompt asked for English digits, but "১ থেকে ২ দিন" still came back in 8 of 21 eval cases.
 * **Never "order confirmed"**: on the turn an order is placed, sentences claiming it is confirmed are removed (`dropConfirmedClaims`); the rest (e.g. bKash instructions) is kept.
+* **Bangla text is normalized before matching** (`normalizeBangla`, Unicode NFC): letters like য় can be stored as one character or as য + ়, which look the same but are different text. Gemini sometimes sends the one-character form, so the "confirmed" filter missed "কনফার্ম করা হয়েছে" (found in playground testing, 2026-12-21). The AI's reply and the eval's text are normalized first.
 * **No false "order taken"**: if the AI says the customer confirmed but no review is waiting, a fixed message (`NOTHING_TO_CONFIRM`) asks for the details again instead of the AI's text.
 * **Short product ids**: the prompt lists products as `P1`, `P2`, … and `toRealIds` maps them back (exact product names also work). The 24-character database ids differ only in the last characters, and a two-product order failed when one was mistyped.
 

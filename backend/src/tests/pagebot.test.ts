@@ -101,6 +101,14 @@ describe("helpers", () => {
     expect(dropConfirmedClaims("অর্ডার কনফার্ম করার জন্য ধন্যবাদ।")).toBe("অর্ডার কনফার্ম করার জন্য ধন্যবাদ।");
   });
 
+  it("catches the claim whichever way য় is stored (one character or য + ়)", () => {
+    // Gemini sometimes sends য় as the single character U+09DF; it looks the same but is different text
+    const oneChar = "আপনার অর্ডারটি কনফার্ম করা হ\u09DFেছে। ধন্যবাদ আপু।";
+    const twoChars = "আপনার অর্ডারটি কনফার্ম করা হ\u09AF\u09BCেছে। ধন্যবাদ আপু।";
+    expect(dropConfirmedClaims(oneChar)).toBe("ধন্যবাদ আপু।");
+    expect(dropConfirmedClaims(twoChars)).toBe("ধন্যবাদ আপু।");
+  });
+
   it("maps the AI's short product ids (or exact names) back to database ids", () => {
     const products = [{ _id: new mongoose.Types.ObjectId(), name: "Red Kurti" }, { _id: new mongoose.Types.ObjectId(), name: "Hijab" }] as any[];
     const order = ai.toRealIds(
