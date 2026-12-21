@@ -324,21 +324,59 @@ export type FbMessagingEvent = {
 
 // Messages from one customer are handled one at a time, in order, so two quick messages don't
 // get two overlapping answers (and the echo of our own reply is seen after we saved it).
-const chains = new Map<string, Promise<void>>();
+const chains = new Map<string, Promise<unknown>>();
 
-export function enqueueMessagingEvent(pageId: string, event: FbMessagingEvent): Promise<void> {
-  const echo = Boolean(event.message?.is_echo);
-  const psid = echo ? event.recipient.id : event.sender.id;
-  const key = `${pageId}:${psid}`;
+function inChain<T>(key: string, job: () => Promise<T>): Promise<T | undefined> {
   const previous = chains.get(key) || Promise.resolve();
   const next = previous
-    .then(() => handleMessagingEvent(pageId, psid, event))
-    .catch((error) => console.error("[pagebot] event failed:", error?.message || error));
+    .then(job)
+    .catch((error) => {
+      console.error("[pagebot] event failed:", error?.message || error);
+      return undefined;
+    });
   chains.set(key, next);
   next.finally(() => {
     if (chains.get(key) === next) chains.delete(key);
   });
   return next;
+}
+
+// Customers often send "hi", "price?", "red ta" as separate messages a second apart. Each message
+// is saved at once, but the bot waits until the customer has been quiet for a moment and then
+// answers all of them in one AI call (the AI already sees back-to-back customer messages as one turn).
+const COMBINE_MAX_MS = 10_000;
+const combineDelayMs = () => {
+  const ms = Number(process.env.PAGEBOT_COMBINE_MS ?? 3000);
+  return Number.isFinite(ms) && ms >= 0 ? ms : 3000;
+};
+const waits = new Map<string, { firstAt: number; timer?: NodeJS.Timeout; done: (() => void)[] }>();
+
+/** Answers the chat once the customer has been quiet for a moment (or 10 s after their first message). */
+function answerWhenQuiet(pageId: string, psid: string, key: string): Promise<void> {
+  return new Promise((resolve) => {
+    let wait = waits.get(key);
+    if (!wait) {
+      wait = { firstAt: Date.now(), done: [] };
+      waits.set(key, wait);
+    }
+    const current = wait;
+    current.done.push(resolve);
+    clearTimeout(current.timer);
+    const delay = Math.min(combineDelayMs(), Math.max(0, COMBINE_MAX_MS - (Date.now() - current.firstAt)));
+    current.timer = setTimeout(() => {
+      waits.delete(key);
+      inChain(key, () => answerConversation(pageId, psid)).finally(() => current.done.forEach((done) => done()));
+    }, delay);
+  });
+}
+
+/** Resolves once the message is saved and, if the bot answers it, once that answer is sent. */
+export async function enqueueMessagingEvent(pageId: string, event: FbMessagingEvent): Promise<void> {
+  const echo = Boolean(event.message?.is_echo);
+  const psid = echo ? event.recipient.id : event.sender.id;
+  const key = `${pageId}:${psid}`;
+  const shouldAnswer = await inChain(key, () => saveMessagingEvent(pageId, psid, event));
+  if (shouldAnswer) await answerWhenQuiet(pageId, psid, key);
 }
 
 async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: string) {
@@ -355,14 +393,15 @@ async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: 
   return conversation as IPagebotConversation;
 }
 
-async function handleMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent) {
+/** Saves one incoming event. Returns true when the bot should answer the chat. */
+async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent): Promise<boolean> {
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
-  if (!shop || !shop.fbPageAccessTokenEnc) return;
+  if (!shop || !shop.fbPageAccessTokenEnc) return false;
   const token = decryptToken(shop.fbPageAccessTokenEnc);
 
   const msg = event.message;
   const mid = msg?.mid || event.postback?.mid;
-  if (mid && (await PagebotMessage.exists({ mid }))) return; // retry, or the echo of our own reply
+  if (mid && (await PagebotMessage.exists({ mid }))) return false; // retry, or the echo of our own reply
 
   const conversation = await getOrCreateConversation(shop, psid, token);
   const text = msg?.text || event.postback?.title || "";
@@ -377,7 +416,7 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
       { _id: conversation._id },
       { botPaused: true, lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
     );
-    return;
+    return false;
   }
 
   await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid });
@@ -386,7 +425,25 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
     { lastMessageAt: new Date(), lastMessagePreview: text || `[${attachments.map((a) => a.type).join(", ")}]` }
   );
 
-  if (!shop.botEnabled || conversation.botPaused) return;
+  return Boolean(shop.botEnabled && !conversation.botPaused);
+}
+
+/** One bot turn for the chat: answers every customer message since the bot's last reply. */
+async function answerConversation(pageId: string, psid: string) {
+  // Read everything fresh: the owner may have paused the bot or replied during the wait
+  const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
+  if (!shop || !shop.fbPageAccessTokenEnc || !shop.botEnabled) return;
+  const conversation = await PagebotConversation.findOne({ shopId: shop._id, psid });
+  if (!conversation || conversation.botPaused) return;
+  // Nothing new to answer (an earlier turn already covered these messages)
+  const latest = await PagebotMessage.findOne({
+    conversationId: conversation._id,
+    $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
+  })
+    .sort({ createdAt: -1, _id: -1 })
+    .select("role");
+  if (latest?.role !== "customer") return;
+  const token = decryptToken(shop.fbPageAccessTokenEnc);
 
   await sendTyping(psid, token);
   const history = await loadHistory(conversation._id);

@@ -47,6 +47,11 @@ Find the shop by Page ID → save the customer message (duplicate retries ignore
         │
         ├─ bot off for the shop, or paused for this customer → stop (owner handles it)
         ▼
+Wait until the customer has been quiet for 3 s (at most 10 s after their first message), then answer
+all their new messages in one AI call (see "Combining quick messages")
+        │
+        ├─ owner paused the bot or replied by hand during the wait, or nothing new to answer → stop
+        ▼
 Load the last 24 messages + download the latest photos/videos
         │
         ▼
@@ -66,6 +71,17 @@ Send the reply with the Send API, save it with its Facebook message id
 ```
 
 Messages from the same customer are processed one at a time, in order (an in-memory chain per Page + customer), so two quick messages never get two overlapping answers.
+
+### Combining quick messages
+
+Customers often type "hi", "red kurti", "price koto?" as three messages a second apart (added 2026-12-21). Answering each one cost three AI calls and gave three replies, the first two answering half a question.
+
+* Every message is **saved at once**, but the answer waits until the customer has been quiet for **3 s** (`PAGEBOT_COMBINE_MS`). Each new message restarts the wait, up to **10 s** after the first one so a customer who keeps typing still gets an answer.
+* Then **one** AI call answers everything since the bot's last reply. The AI already sees back-to-back customer messages as one turn, so nothing changed in the prompt.
+* The answer step reads the conversation fresh: if the owner paused the bot or replied by hand during the wait, the bot says nothing.
+* Off-topic strikes, cancel and order steps count the combined messages as one turn.
+* The **playground** does the same in the browser: it waits 3 s ("waiting for more messages…"), you can keep typing while the bot is "typing…", and messages sent meanwhile get their own answer after it.
+* The wait timers are in memory, like the per-customer chain: a restart during the wait drops that answer (see "Durable queue" in the roadmap).
 
 ### Why the AI returns JSON instead of calling tools
 
@@ -174,6 +190,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 |---|---|---|
 | `GEMINI_API_KEY` | yes | Google AI Studio key (already used by `/api/gemini`) |
 | `PAGEBOT_GEMINI_MODEL` | no | Default `gemini-flash-lite-latest`: about 1 s per reply. `gemini-flash-latest` is smarter but took 40–60 s per reply on the free tier in our test (Dec 2026), too slow for chat |
+| `PAGEBOT_COMBINE_MS` | no | Default `3000`. How long the bot waits for more messages before answering (capped at 10 s from the first message). `0` answers at once (the unit tests use this) |
 | `PAGEBOT_GEMINI_FALLBACK_MODEL` | no | Default `gemini-flash-latest`. Tried once after the main model fails 3 times with overload/rate-limit errors (the free tier often answers 503 "high demand"). `none` disables it |
 | `FB_APP_SECRET` | for Messenger | Meta app → App settings → Basic → App secret. Webhooks are rejected without it |
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
@@ -271,7 +288,6 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, COD fraud check.
 * **Usage limits & billing** per shop (AI replies per month), plus a per-shop daily AI cap and per-customer rate limits against quota abuse from many accounts.
 * **Owner alerts**: push / email / Messenger alert when a chat needs the owner (handoff or AI error). Today the only signal is the Inbox badge.
-* **Combine quick messages**: wait ~3 s and answer several messages in one AI call.
 * **Privacy policy + data deletion callback** pages, required for App Review.
 * **Realtime inbox** (socket.io is already in the backend) instead of polling.
 * Playground orders are real orders (marked "test") and reserve stock: cancel them to return the stock.

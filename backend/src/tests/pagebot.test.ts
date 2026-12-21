@@ -72,6 +72,7 @@ beforeAll(async () => {
   process.env.JWT_SECRET = process.env.JWT_SECRET || "test-jwt";
   process.env.FB_APP_SECRET = APP_SECRET;
   process.env.PAGEBOT_VERIFY_TOKEN = "verify-me";
+  process.env.PAGEBOT_COMBINE_MS = "0"; // answer at once; the combining test sets its own wait
   const uri = new URL(BASE_URI);
   uri.pathname = "/pagebot-test";
   await mongoose.connect(uri.toString());
@@ -352,6 +353,38 @@ describe("conversation flow", () => {
     const conversation = await PagebotConversation.findOne({ shopId, psid: "psid-5" });
     expect(conversation).toMatchObject({ botPaused: true, needsHuman: true });
     expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-5", expect.stringContaining("টিমের একজন"), "page-token");
+  });
+
+  it("answers several quick messages with one reply", async () => {
+    process.env.PAGEBOT_COMBINE_MS = "80";
+    try {
+      mockedAi.generateReply.mockResolvedValueOnce({ reply: "Red Kurti ৳850, M আর L আছে 😊", handoff: false });
+      const done = [
+        enqueueMessagingEvent(PAGE_ID, customerEvent("psid-burst", "hi") as any),
+        enqueueMessagingEvent(PAGE_ID, customerEvent("psid-burst", "red kurti") as any),
+        enqueueMessagingEvent(PAGE_ID, customerEvent("psid-burst", "price koto?") as any),
+      ];
+      await Promise.all(done);
+      expect(mockedAi.generateReply).toHaveBeenCalledTimes(1);
+      const history = mockedAi.generateReply.mock.calls[0][2] as { role: string; text: string }[];
+      expect(history.map((t) => t.text)).toEqual(["hi", "red kurti", "price koto?"]);
+      expect(mockedGraph.sendText.mock.calls.filter((c) => c[0] === "psid-burst")).toHaveLength(1);
+    } finally {
+      process.env.PAGEBOT_COMBINE_MS = "0";
+    }
+  });
+
+  it("does not answer if the owner replies by hand during the wait", async () => {
+    process.env.PAGEBOT_COMBINE_MS = "80";
+    try {
+      const customer = enqueueMessagingEvent(PAGE_ID, customerEvent("psid-wait", "delivery charge koto?") as any);
+      const echo = { sender: { id: PAGE_ID }, recipient: { id: "psid-wait" }, message: { mid: "owner_wait", text: "60 taka apu", is_echo: true } };
+      await enqueueMessagingEvent(PAGE_ID, echo as any);
+      await customer;
+      expect(mockedAi.generateReply).not.toHaveBeenCalled();
+    } finally {
+      process.env.PAGEBOT_COMBINE_MS = "0";
+    }
   });
 
   it("tells the customer once when the AI is down, then recovers on its own", async () => {

@@ -30,27 +30,48 @@ function readAsDataUrl(file: File): Promise<string> {
  * Chat with the bot exactly as a customer would, without Facebook. Same prompt, same order logic
  * (orders made here are real but marked "test" on the Orders page).
  */
+/** Like Messenger: the bot waits until the customer has been quiet this long, then answers everything at once. */
+const COMBINE_MS = 3000;
+
 export default function Playground() {
   const { shopId } = useParams<{ shopId: string }>();
   const [turns, setTurns] = useState<Turn[]>([]);
   const [text, setText] = useState("");
   const [image, setImage] = useState<string | undefined>();
+  const [waiting, setWaiting] = useState(false);
   const [thinking, setThinking] = useState(false);
   const [error, setError] = useState("");
-  // The order the bot last showed for review (📋). The backend places it when the customer confirms.
-  const [pendingOrder, setPendingOrder] = useState<unknown>(null);
-  // The order the bot just asked "cancel this?" about (❌), and every order placed in this test chat:
-  // the playground has no conversation in the database, so the browser remembers which orders are "mine"
-  const [pendingCancel, setPendingCancel] = useState<string | null>(null);
-  const [orderIds, setOrderIds] = useState<string[]>([]);
-  // Off-topic messages in a row; at 3 the bot stops for this customer (Messenger: until the owner resumes it)
-  const [offTopicStrikes, setOffTopicStrikes] = useState(0);
   const [botStopped, setBotStopped] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
+  // Kept in refs (not state) because the answer runs from a timer, after several messages.
+  const turnsRef = useRef<Turn[]>([]);
+  // What the backend remembers on the conversation for Messenger; the playground has no conversation
+  // in the database, so the browser keeps it and sends it back each time:
+  // the order last shown for review (📋), the order last asked "cancel this?" about (❌), every order
+  // placed in this test chat (the only ones this "customer" may cancel) and the off-topic count.
+  const chatState = useRef({
+    pendingOrder: null as unknown,
+    pendingCancel: null as string | null,
+    orderIds: [] as string[],
+    offTopicStrikes: 0,
+  });
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlight = useRef(false);
+  const chatId = useRef(0); // bumped by "New chat" so a late answer for the old chat is dropped
+
+  const updateTurns = (change: (cur: Turn[]) => Turn[]) => {
+    turnsRef.current = change(turnsRef.current);
+    setTurns(turnsRef.current);
+  };
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: "end" });
-  }, [turns.length, thinking]);
+  }, [turns.length, thinking, waiting]);
+
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
 
   const pickImage = async (file: File | undefined) => {
     if (!file) return;
@@ -61,20 +82,31 @@ export default function Playground() {
     setImage(await readAsDataUrl(file));
   };
 
-  const send = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!text.trim() && !image) return;
-    const next: Turn[] = [...turns, { role: "customer", text: text.trim(), imageDataUrl: image }];
-    setTurns(next);
-    setText("");
-    setImage(undefined);
+  const answerWhenQuiet = () => {
+    if (timer.current) clearTimeout(timer.current);
+    setWaiting(true);
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      setWaiting(false);
+      answer();
+    }, COMBINE_MS);
+  };
+
+  // Answers every customer message since the bot's last reply, in one request
+  const answer = async () => {
+    if (inFlight.current) return; // the running request re-checks for new messages when it ends
+    const snapshot = turnsRef.current;
+    if (snapshot[snapshot.length - 1]?.role !== "customer") return;
+    const chat = chatId.current;
+    inFlight.current = true;
     setThinking(true);
     setError("");
+    let added = 0;
     try {
       // Only the latest customer photo is sent again; older ones become a placeholder to keep requests small
-      const lastImageIndex = next.map((t) => Boolean(t.imageDataUrl)).lastIndexOf(true);
-      const history = next.slice(-30).map((t, i, list) => {
-        const absolute = next.length - list.length + i;
+      const lastImageIndex = snapshot.map((t) => Boolean(t.imageDataUrl)).lastIndexOf(true);
+      const history = snapshot.slice(-30).map((t, i, list) => {
+        const absolute = snapshot.length - list.length + i;
         const keepImage = t.imageDataUrl && absolute === lastImageIndex;
         return {
           role: t.role,
@@ -84,33 +116,62 @@ export default function Playground() {
       });
       const res = await apiClient.post(`/api/pagebot/shops/${shopId}/playground`, {
         history,
-        pendingOrder,
-        pendingCancel,
-        orderIds,
-        offTopicStrikes,
+        ...chatState.current,
       });
+      if (chat !== chatId.current) return;
       const messages: string[] = res.data.messages || [];
-      setPendingOrder(res.data.pendingOrder ?? null);
-      setPendingCancel(res.data.pendingCancel ?? null);
-      setOffTopicStrikes(res.data.offTopicStrikes ?? 0);
-      setBotStopped(Boolean(res.data.botStopped));
       const placedId: string | undefined = res.data.order?._id;
-      if (placedId) setOrderIds((ids) => (ids.includes(placedId) ? ids : [...ids, placedId]));
-      setTurns((cur) => [
-        ...cur,
-        ...messages.map((m, i) => ({
-          role: "bot" as const,
-          text: m,
-          orderCode: i === messages.length - 1 ? res.data.order?.code : undefined,
-          cancelledCode: i === messages.length - 1 ? res.data.cancelledOrder?.code : undefined,
-          handoff: i === messages.length - 1 ? res.data.handoff : undefined,
-        })),
-      ]);
+      const { orderIds } = chatState.current;
+      chatState.current = {
+        pendingOrder: res.data.pendingOrder ?? null,
+        pendingCancel: res.data.pendingCancel ?? null,
+        orderIds: placedId && !orderIds.includes(placedId) ? [...orderIds, placedId] : orderIds,
+        offTopicStrikes: res.data.offTopicStrikes ?? 0,
+      };
+      setBotStopped(Boolean(res.data.botStopped));
+      const replies: Turn[] = messages.map((m, i) => ({
+        role: "bot" as const,
+        text: m,
+        orderCode: i === messages.length - 1 ? res.data.order?.code : undefined,
+        cancelledCode: i === messages.length - 1 ? res.data.cancelledOrder?.code : undefined,
+        handoff: i === messages.length - 1 ? res.data.handoff : undefined,
+      }));
+      added = replies.length;
+      // Messages typed while the bot was thinking stay after its reply
+      updateTurns((cur) => [...cur.slice(0, snapshot.length), ...replies, ...cur.slice(snapshot.length)]);
     } catch (err) {
-      setError(errorMessage(err));
+      if (chat === chatId.current) setError(errorMessage(err));
     } finally {
-      setThinking(false);
+      if (chat === chatId.current) {
+        inFlight.current = false;
+        setThinking(false);
+        const typedMeanwhile = turnsRef.current.length - snapshot.length - added;
+        if (typedMeanwhile > 0 && !timer.current) answerWhenQuiet();
+      }
     }
+  };
+
+  const send = (e: FormEvent) => {
+    e.preventDefault();
+    if (!text.trim() && !image) return;
+    updateTurns((cur) => [...cur, { role: "customer", text: text.trim(), imageDataUrl: image }]);
+    setText("");
+    setImage(undefined);
+    setError("");
+    answerWhenQuiet();
+  };
+
+  const newChat = () => {
+    chatId.current += 1;
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
+    inFlight.current = false;
+    chatState.current = { pendingOrder: null, pendingCancel: null, orderIds: [], offTopicStrikes: 0 };
+    updateTurns(() => []);
+    setWaiting(false);
+    setThinking(false);
+    setBotStopped(false);
+    setError("");
   };
 
   return (
@@ -119,21 +180,11 @@ export default function Playground() {
         <div>
           <h1 className="text-2xl font-bold">Test Playground</h1>
           <p className="text-sm text-gray-600">
-            Pretend to be a customer. Try Banglish, send a product screenshot, haggle, place an order.
+            Pretend to be a customer. Try Banglish, send a product screenshot, haggle, place an order. Like on
+            Messenger, the bot waits about 3 s after your last message, so several quick messages get one answer.
           </p>
         </div>
-        <button
-          className={secondaryButton}
-          onClick={() => {
-            setTurns([]);
-            setPendingOrder(null);
-            setPendingCancel(null);
-            setOrderIds([]);
-            setOffTopicStrikes(0);
-            setBotStopped(false);
-          }}
-          disabled={!turns.length || thinking}
-        >
+        <button className={secondaryButton} onClick={newChat} disabled={!turns.length}>
           New chat
         </button>
       </div>
@@ -173,7 +224,11 @@ export default function Playground() {
             {t.handoff ? <div className="mt-1 text-xs text-red-700">⚑ Bot handed this conversation to a human</div> : null}
           </div>
         ))}
-        {thinking ? <div className="self-start rounded-lg bg-gray-100 px-3 py-2 text-sm text-gray-500">typing…</div> : null}
+        {thinking ? (
+          <div className="self-start rounded-lg bg-gray-100 px-3 py-2 text-sm text-gray-500">typing…</div>
+        ) : waiting ? (
+          <div className="self-start px-1 text-xs text-gray-400">waiting for more messages…</div>
+        ) : null}
         {botStopped ? (
           <div className="self-center rounded bg-gray-100 px-3 py-2 text-center text-xs text-gray-600">
             ⛔ The bot stopped for this customer after 3 off-topic messages in a row and won&apos;t call the AI again.
@@ -199,8 +254,8 @@ export default function Playground() {
             }}
           />
         </label>
-        <input className={inputClass} value={text} onChange={(e) => setText(e.target.value)} placeholder="Write as a customer…" disabled={thinking} />
-        <button className={primaryButton} disabled={thinking || (!text.trim() && !image)}>
+        <input className={inputClass} value={text} onChange={(e) => setText(e.target.value)} placeholder="Write as a customer…" />
+        <button className={primaryButton} disabled={!text.trim() && !image}>
           Send
         </button>
       </form>
