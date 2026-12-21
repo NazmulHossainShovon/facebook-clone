@@ -53,6 +53,8 @@ export type AiResult = {
   cancelOrderCode?: string;
   /** The customer said yes to the latest ❌ cancel question: the system cancels that order. */
   confirmsCancel?: boolean;
+  /** The customer's latest message is clearly unrelated to shopping here (spam, poems, homework…). */
+  offTopic?: boolean;
 };
 
 /** An order this customer already placed, as the AI sees it. */
@@ -107,6 +109,11 @@ const RESPONSE_SCHEMA = {
       description:
         "true only when the customer's latest message clearly confirms the latest order review (the bot message starting with 📋) without changing anything. The system then places exactly the reviewed order.",
     },
+    offTopic: {
+      type: "BOOLEAN",
+      description:
+        "true only when the customer's latest message is clearly unrelated to this shop (e.g. poems, jokes, homework, politics, general knowledge, random spam). Greetings, small talk, thanks, complaints and anything about products, photos, prices, orders, delivery, payment, exchange or the shop are NOT off-topic.",
+    },
     // One small object instead of three fields: with more top-level fields the fast model
     // started leaving out orderDraft (found by the eval, 2026-12-21)
     cancel: {
@@ -121,12 +128,12 @@ const RESPONSE_SCHEMA = {
       required: ["action"],
     },
   },
-  // orderDraft and cancel are required but nullable: the model must decide on them every turn.
+  // offTopic, orderDraft and cancel are required (the last two nullable): the model must decide on them every turn.
   // When they were optional the fast model sometimes left orderDraft out (found by the eval, 2026-12-21)
-  required: ["reply", "handoff", "orderDraft", "confirmsOrder", "cancel"],
+  required: ["reply", "handoff", "orderDraft", "confirmsOrder", "cancel", "offTopic"],
   // Decide the actions first and write the reply last, so the reply matches them (when the reply
   // came first, the model sometimes wrote "here is your review" and then left orderDraft empty)
-  propertyOrdering: ["orderDraft", "confirmsOrder", "cancel", "handoff", "handoffReason", "reply"],
+  propertyOrdering: ["orderDraft", "confirmsOrder", "cancel", "offTopic", "handoff", "handoffReason", "reply"],
 };
 
 /**
@@ -181,7 +188,8 @@ RULES:
 5. Set "confirmsOrder" to true ONLY in the turn where the customer clearly confirms the latest 📋 review (e.g. "yes", "confirm", "ji", "ok order koren"); the system then places exactly the reviewed order. In all other turns it must be false. In "orderDraft" use the exact product ids from the catalog. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
 6. Payment is cash on delivery unless the business information says otherwise.
 7. Cancelling: when the customer asks to cancel an order, set "cancel" to {"action": "request"} (add "orderCode" if they named one, including when they answer which order to cancel). The system then checks the order and asks the customer to confirm (a message starting with ❌), or passes it to the team. When the customer says yes to that ❌ question, set "cancel" to {"action": "confirm"}; the system cancels the order itself. If they say they do not want to cancel, leave "cancel" null. Never say an order is cancelled yourself, and never ask for the cancel confirmation yourself.
-${placedOrders.length ? `8. Orders already placed in this conversation: ${placedOrders.map((o) => `${o.code} (${o.status})`).join(", ")}. Do not place them again; only create a new order if the customer asks for something new.` : ""}
+8. Off-topic: set "offTopic" to true only when the customer's latest message is clearly unrelated to this shop (poems, jokes, homework, politics, general knowledge, random spam). The system then sends its own short reply. Greetings, small talk ("kemon achen"), thanks, complaints, and anything about products, photos, prices, orders, delivery, payment, exchange or the shop are never off-topic. When unsure, it is not off-topic.
+${placedOrders.length ? `9. Orders already placed in this conversation: ${placedOrders.map((o) => `${o.code} (${o.status})`).join(", ")}. Do not place them again; only create a new order if the customer asks for something new.` : ""}
 
 Messages marked [Shop owner] were written by a human from the shop. Stay consistent with them.`;
 }
@@ -317,6 +325,7 @@ export async function generateReply(
     wantsCancel: parsed.cancel?.action === "request",
     cancelOrderCode: typeof parsed.cancel?.orderCode === "string" ? parsed.cancel.orderCode.trim() : undefined,
     confirmsCancel: parsed.cancel?.action === "confirm",
+    offTopic: parsed.offTopic === true,
   };
 }
 

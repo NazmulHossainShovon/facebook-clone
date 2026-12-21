@@ -30,6 +30,8 @@ export type Conversation = {
   customerName?: string;
   botPaused: boolean;
   needsHuman: boolean;
+  /** The bot stopped itself after 3 off-topic messages in a row. */
+  botStoppedOffTopic?: boolean;
   lastMessageAt: string;
   lastMessagePreview: string;
 };

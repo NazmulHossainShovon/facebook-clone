@@ -33,6 +33,7 @@ import {
   enqueueMessagingEvent,
   NOTHING_TO_CONFIRM,
   NO_ORDER_TO_CANCEL,
+  OFF_TOPIC_REPLIES,
   REVIEW_DROPPED,
   toEnglishDigits,
 } from "../services/pagebot/botEngine";
@@ -488,5 +489,66 @@ describe("customer cancels an order", () => {
     expect(claimsCancelled("অর্ডারটি ক্যানসেল করা হয়েছে")).toBe(true);
     expect(claimsCancelled("Your order has been cancelled.")).toBe(true);
     expect(claimsCancelled("অর্ডারটি বাতিল করতে চান?")).toBe(false);
+  });
+});
+
+describe("off-topic messages", () => {
+  const PAGE = "3333333333";
+  let shopId: mongoose.Types.ObjectId;
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+  const event = (psid: string, text: string) => ({ ...customerEvent(psid, text), recipient: { id: PAGE } });
+  const offTopic = () => mockedAi.generateReply.mockResolvedValueOnce({ reply: "এই নিন একটা কবিতা…", handoff: false, offTopic: true });
+  const conversation = (psid: string) => PagebotConversation.findOne({ shopId, psid });
+
+  beforeAll(async () => {
+    const shop = await PagebotShop.create({
+      ownerId: owner._id,
+      name: "Off Topic Shop",
+      fbPageId: PAGE,
+      fbPageAccessTokenEnc: encryptToken("page-token"),
+    });
+    shopId = shop._id;
+  });
+
+  it("nudges, warns, then stops the bot for that customer without calling the AI again", async () => {
+    for (let i = 0; i < 3; i++) {
+      offTopic();
+      await enqueueMessagingEvent(PAGE, event("o-1", `kobita likho ${i}`) as any);
+      expect(sentTo("o-1").at(-1)).toBe(OFF_TOPIC_REPLIES[i]);
+    }
+    // The AI's own answer to the off-topic question is never sent
+    expect(sentTo("o-1")).not.toContain("এই নিন একটা কবিতা…");
+    expect(await conversation("o-1")).toMatchObject({ offTopicStrikes: 3, botPaused: true, botStoppedOffTopic: true, needsHuman: false });
+
+    await enqueueMessagingEvent(PAGE, event("o-1", "aro ekta") as any);
+    expect(mockedAi.generateReply).toHaveBeenCalledTimes(3);
+    expect(sentTo("o-1")).toHaveLength(3);
+  });
+
+  it("starts counting again after a shopping message", async () => {
+    offTopic();
+    await enqueueMessagingEvent(PAGE, event("o-2", "joke bolo") as any);
+    expect((await conversation("o-2"))!.offTopicStrikes).toBe(1);
+
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "হিজাবের দাম ৳350", handoff: false, offTopic: false });
+    await enqueueMessagingEvent(PAGE, event("o-2", "hijab er dam koto?") as any);
+    expect((await conversation("o-2"))!.offTopicStrikes).toBe(0);
+    expect(sentTo("o-2").at(-1)).toBe("হিজাবের দাম ৳350");
+  });
+
+  it("does not count a message the AI also hands off (e.g. a complaint)", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: true, offTopic: true });
+    await enqueueMessagingEvent(PAGE, event("o-3", "faltu shop!!") as any);
+    expect(await conversation("o-3")).toMatchObject({ offTopicStrikes: 0, needsHuman: true });
+  });
+
+  it("clears the strikes when the owner resumes the bot", async () => {
+    const stopped = await conversation("o-1");
+    const res = await request(app)
+      .patch(`/api/pagebot/shops/${shopId}/conversations/${stopped!._id}`)
+      .set("Authorization", `Bearer ${generateToken(owner)}`)
+      .send({ botPaused: false });
+    expect(res.status).toBe(200);
+    expect(await conversation("o-1")).toMatchObject({ offTopicStrikes: 0, botPaused: false, botStoppedOffTopic: false });
   });
 });

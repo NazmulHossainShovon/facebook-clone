@@ -341,8 +341,10 @@ shops.patch(
     }
     const conversation = await PagebotConversation.findOneAndUpdate(
       { _id: req.params.conversationId, shopId: req.shop!._id },
-      // Resuming the bot also clears the "needs a human" flag
-      body.botPaused ? { botPaused: true } : { botPaused: false, needsHuman: false },
+      // Resuming the bot also clears the "needs a human" flag and the off-topic strikes
+      body.botPaused
+        ? { botPaused: true }
+        : { botPaused: false, needsHuman: false, offTopicStrikes: 0, botStoppedOffTopic: false },
       { new: true }
     );
     if (!conversation) {
@@ -461,6 +463,8 @@ const playgroundBody = z.object({
   pendingCancel: z.string().max(40).nullable().optional(),
   /** Orders placed in this test chat: the only ones the playground customer may cancel. */
   orderIds: z.array(z.string().max(40)).max(50).optional(),
+  /** Off-topic messages in a row so far in this test chat. */
+  offTopicStrikes: z.number().int().min(0).max(10).optional(),
 });
 
 shops.post(
@@ -483,6 +487,7 @@ shops.post(
           pendingOrder: body.pendingOrder ?? null,
           pendingCancel: body.pendingCancel ?? null,
           orderIds: body.orderIds ?? [],
+          offTopicStrikes: body.offTopicStrikes ?? 0,
         }));
     } catch (error: any) {
       res.status(502).json({ message: error?.response?.data?.error?.message || error.message });

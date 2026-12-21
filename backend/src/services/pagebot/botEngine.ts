@@ -73,6 +73,17 @@ function dropSentences(text: string, pattern: RegExp): string {
     .trim();
 }
 
+/**
+ * Fixed replies to off-topic messages in a row: a nudge, a warning, then the bot stops for this
+ * customer (no more AI calls) until the owner resumes it. Code, not the AI, so they can't be argued with.
+ */
+export const OFF_TOPIC_REPLIES = [
+  "আমি শুধু এই শপের প্রোডাক্ট, দাম, অর্ডার আর ডেলিভারি নিয়ে সাহায্য করতে পারি 😊 কী জানতে চান?",
+  "অনুগ্রহ করে কেনাকাটা নিয়েই প্রশ্ন করুন। আবার কেনাকাটার বাইরের প্রশ্ন করলে এই চ্যাটে বট আর উত্তর দেবে না।",
+  "এই চ্যাটে বট বন্ধ করা হলো। দরকার হলে শপের টিম আপনার সাথে যোগাযোগ করবে।",
+];
+export const OFF_TOPIC_LIMIT = OFF_TOPIC_REPLIES.length;
+
 /** Sent when the customer asks to cancel but has no order in this chat. */
 export const NO_ORDER_TO_CANCEL =
   "এই চ্যাটে আপনার কোনো অর্ডার পাচ্ছি না। অন্য কোথাও অর্ডার করে থাকলে অর্ডার নং দিন, আমাদের টিম দেখে নেবে।";
@@ -92,6 +103,10 @@ export type TurnResult = {
   cancelledOrder?: IPagebotOrder;
   /** Id of the order the bot just asked "cancel this?" about (null = none). Lasts one turn. */
   pendingCancel: string | null;
+  /** Off-topic messages in a row after this turn (0 once the customer talks about shopping). */
+  offTopicStrikes: number;
+  /** The bot stops for this customer now: too many off-topic messages. */
+  botStopped: boolean;
 };
 
 /**
@@ -111,8 +126,16 @@ export async function runAiTurn(
     pendingCancel?: string | null;
     /** Playground only: the orders placed in this test chat (it has no conversation in the database). */
     orderIds?: string[];
+    /** Off-topic messages in a row before this one. */
+    offTopicStrikes?: number;
   }
 ): Promise<TurnResult> {
+  const strikesBefore = opts.offTopicStrikes ?? 0;
+  if (strikesBefore >= OFF_TOPIC_LIMIT) {
+    // Already stopped (the playground keeps sending): no AI call at all
+    return { messages: [], handoff: false, pendingOrder: opts.pendingOrder ?? null, pendingCancel: null, offTopicStrikes: strikesBefore, botStopped: true };
+  }
+
   const products = await PagebotProduct.find({ shopId: shop._id, active: true }).sort({ name: 1 }).limit(300);
   // This customer's own orders: the only ones the bot may talk about or cancel
   const placed = await PagebotOrder.find(customerOrders(shop, opts)).sort({ createdAt: -1 }).limit(10);
@@ -130,7 +153,26 @@ export async function runAiTurn(
     handoffReason: ai.handoffReason,
     pendingOrder: opts.pendingOrder ?? null,
     pendingCancel: null,
+    offTopicStrikes: 0,
+    botStopped: false,
   };
+
+  // Off-topic only counts when the AI found nothing shop-related to do with the message
+  const offTopic =
+    ai.offTopic &&
+    !ai.handoff &&
+    !ai.orderDraft &&
+    !ai.confirmsOrder &&
+    !ai.wantsCancel &&
+    !ai.confirmsCancel &&
+    !claimsCancelled(ai.reply);
+  if (offTopic) {
+    result.offTopicStrikes = strikesBefore + 1;
+    result.pendingCancel = opts.pendingCancel ?? null; // a stray message doesn't cancel a cancel question
+    result.messages.push(OFF_TOPIC_REPLIES[result.offTopicStrikes - 1]);
+    result.botStopped = result.offTopicStrikes >= OFF_TOPIC_LIMIT;
+    return result;
+  }
 
   // The AI often repeats the reviewed details along with the confirmation: that still counts as a confirm
   const changedDraft = ai.orderDraft && !(opts.pendingOrder && sameOrder(ai.orderDraft, opts.pendingOrder));
@@ -353,6 +395,7 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
       source: "messenger",
       pendingOrder: conversation.pendingOrder ?? null,
       pendingCancel: conversation.pendingCancel ? String(conversation.pendingCancel) : null,
+      offTopicStrikes: conversation.offTopicStrikes ?? 0,
     });
   } catch (error: any) {
     // Say nothing rather than something wrong; flag the thread for the owner
@@ -383,6 +426,9 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
       ...(last ? { lastMessagePreview: last.slice(0, 120) } : {}),
       pendingOrder: turn.pendingOrder,
       pendingCancel: turn.pendingCancel,
+      offTopicStrikes: turn.offTopicStrikes,
+      // Off-topic limit reached: the bot goes quiet for this customer until the owner resumes it
+      ...(turn.botStopped ? { botPaused: true, botStoppedOffTopic: true } : {}),
       ...(turn.handoff ? { botPaused: true, needsHuman: true } : {}),
     }
   );

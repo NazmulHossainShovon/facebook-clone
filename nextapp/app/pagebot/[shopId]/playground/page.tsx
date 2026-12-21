@@ -43,6 +43,9 @@ export default function Playground() {
   // the playground has no conversation in the database, so the browser remembers which orders are "mine"
   const [pendingCancel, setPendingCancel] = useState<string | null>(null);
   const [orderIds, setOrderIds] = useState<string[]>([]);
+  // Off-topic messages in a row; at 3 the bot stops for this customer (Messenger: until the owner resumes it)
+  const [offTopicStrikes, setOffTopicStrikes] = useState(0);
+  const [botStopped, setBotStopped] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -84,10 +87,13 @@ export default function Playground() {
         pendingOrder,
         pendingCancel,
         orderIds,
+        offTopicStrikes,
       });
       const messages: string[] = res.data.messages || [];
       setPendingOrder(res.data.pendingOrder ?? null);
       setPendingCancel(res.data.pendingCancel ?? null);
+      setOffTopicStrikes(res.data.offTopicStrikes ?? 0);
+      setBotStopped(Boolean(res.data.botStopped));
       const placedId: string | undefined = res.data.order?._id;
       if (placedId) setOrderIds((ids) => (ids.includes(placedId) ? ids : [...ids, placedId]));
       setTurns((cur) => [
@@ -123,6 +129,8 @@ export default function Playground() {
             setPendingOrder(null);
             setPendingCancel(null);
             setOrderIds([]);
+            setOffTopicStrikes(0);
+            setBotStopped(false);
           }}
           disabled={!turns.length || thinking}
         >
@@ -166,6 +174,13 @@ export default function Playground() {
           </div>
         ))}
         {thinking ? <div className="self-start rounded-lg bg-gray-100 px-3 py-2 text-sm text-gray-500">typing…</div> : null}
+        {botStopped ? (
+          <div className="self-center rounded bg-gray-100 px-3 py-2 text-center text-xs text-gray-600">
+            ⛔ The bot stopped for this customer after 3 off-topic messages in a row and won&apos;t call the AI again.
+            On Messenger the chat shows &quot;bot stopped: off-topic&quot; in the Inbox, where you can resume it. Press
+            New chat to reset.
+          </div>
+        ) : null}
         <div ref={bottomRef} />
       </div>
 

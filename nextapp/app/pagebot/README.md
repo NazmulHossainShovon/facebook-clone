@@ -12,6 +12,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
 * **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order.
 * **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
+* **Off-topic limit**: Messages clearly unrelated to the shop (poems, homework, spam) get fixed replies from code: a nudge, then a warning, and on the 3rd in a row the bot stops for that customer and never calls the AI for them again, so nobody can burn the shop's AI quota. The owner sees "bot stopped: off-topic" in the Inbox and can resume it (see "Off-topic messages").
 * **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox.
@@ -92,6 +93,20 @@ The AI only spots the wish to cancel (`cancel.action = "request"`); code does th
 * The AI may never say an order is cancelled: if its reply claims it (`claimsCancelled`), the code starts the flow above instead of sending that text.
 * Owner and customer cancels share `cancelOrder` (orderService.ts), so two cancels at once can't return the stock twice. A customer who cancels and orders the same thing again gets a new order (the 10-minute repeat check skips cancelled orders).
 
+### Off-topic messages
+
+Goal: someone with no intention to buy can't keep the AI busy and use up the shop's quota (decided 2026-12-21).
+
+* The AI adds one yes/no to its answer, `offTopic`: true only for messages clearly unrelated to the shop. Greetings, small talk, thanks, complaints and anything about products, photos, prices, orders, delivery, payment or exchange are never off-topic; when unsure, not off-topic.
+* It only counts when the AI found nothing shop-related to do (no order draft, confirm, cancel or handoff), so a complaint is handed off, not counted.
+* Code counts them **in a row** (`offTopicStrikes` on the conversation; any shopping message resets it to 0) and sends fixed replies (`OFF_TOPIC_REPLIES`), never the AI's answer to the off-topic question:
+  1. a nudge: "আমি শুধু এই শপের প্রোডাক্ট, দাম, অর্ডার আর ডেলিভারি নিয়ে সাহায্য করতে পারি 😊 কী জানতে চান?"
+  2. a warning that the bot will stop
+  3. "এই চ্যাটে বট বন্ধ করা হলো…", then the bot is paused for that customer (`botStoppedOffTopic`) and no AI call is made for their messages.
+* The **bot** stops, the customer is not blocked: the owner can still reply by hand, and "Resume bot" in the Inbox clears the strikes. A real buyer judged wrongly can be rescued.
+* This stops one person. Someone with many accounts still gets about 3 AI calls per account; a per-shop daily cap (roadmap) is the safety net for that.
+* Playground: the browser keeps the count (`offTopicStrikes`); New chat resets it.
+
 ### Why the AI does not retype the order on "confirm"
 
 First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
@@ -109,7 +124,7 @@ Code lives in `backend/src`:
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, off-topic limit |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -135,11 +150,11 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product |
 | GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations |
 | GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation |
-| PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you" |
+| PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you" and the off-topic strikes |
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
 | GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders |
 | PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final (409 if it was cancelled meanwhile, e.g. by the customer) |
-| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder?, pendingCancel?, orderIds? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel }` |
+| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
 
 ### Environment Variables (backend `.env`)
 
@@ -221,15 +236,15 @@ Two kinds of tests, on purpose:
 ```bash
 cd backend
 npm run eval:pagebot -- --list          # cases and request counts, calls nothing
-npm run eval:pagebot                    # all 24 cases once (~47 requests)
-npm run eval:pagebot -- orders          # one group: language | facts | handoff | orders | cancel
+npm run eval:pagebot                    # all 28 cases once (~56 requests)
+npm run eval:pagebot -- orders          # one group: language | facts | handoff | orders | cancel | offtopic
 npm run eval:pagebot -- order-two-items # one case by id
 npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky behaviour
 ```
 
 * Files: `backend/src/evals/pagebot/` (`cases.ts` the conversations, `checks.ts` the checks, `run.ts` the runner).
 * Each conversation runs through the same `runAiTurn` as Messenger and the playground, against a fresh demo shop in a throwaway database (`pagebot_eval` on the `MONGODB_URI` server, dropped at the end; the runner refuses any database whose name doesn't start with `pagebot_eval`).
-* Every check is plain code, no AI judging the AI: Bangla letters, English digits, no markdown, every ৳ amount exists in the shop data, handoff yes/no, review shown, the saved order's total/phone/items, the AI never saying "order confirmed", the ❌ cancel question and whether the order ended up cancelled.
+* Every check is plain code, no AI judging the AI: Bangla letters, English digits, no markdown, every ৳ amount exists in the shop data, handoff yes/no, review shown, the saved order's total/phone/items, the AI never saying "order confirmed", the ❌ cancel question and whether the order ended up cancelled, the off-topic count and the bot stopping.
 * Quota: it prints the request count first, runs one request at a time with a 4 s pause (`--delay` to change) to stay under the free tier's per-minute limit, and reports how many requests it really made (retries included). Set `PAGEBOT_EVAL_GEMINI_API_KEY` to a key from a separate Google project to keep evals off the live bot's daily quota.
 * A JSON report with every transcript goes to `backend/eval-results/` (git-ignored), to compare runs before and after a change.
 * Exit code is 1 if any run failed, 2 if the runner itself broke.
@@ -242,7 +257,8 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Durable queue**: processing is in-process. A restart during an AI call drops that reply, and the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.
 * **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses the first 10 products with photos. Beyond that: search / embeddings.
 * **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, COD fraud check.
-* **Usage limits & billing** per shop (AI replies per month).
+* **Usage limits & billing** per shop (AI replies per month), plus a per-shop daily AI cap and per-customer rate limits against quota abuse from many accounts.
+* **Combine quick messages**: wait ~3 s and answer several messages in one AI call.
 * **Privacy policy + data deletion callback** pages, required for App Review.
 * **Realtime inbox** (socket.io is already in the backend) instead of polling.
 * Playground orders are real orders (marked "test") and reserve stock: cancel them to return the stock.

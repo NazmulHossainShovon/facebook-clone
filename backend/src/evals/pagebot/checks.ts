@@ -2,7 +2,7 @@
  * Small, code-only checks for one bot turn. Each returns null when it passes, or a short reason.
  * No AI judges the AI here: every check is plain string/number logic, so results are cheap and clear.
  */
-import type { TurnResult } from "../../services/pagebot/botEngine";
+import { OFF_TOPIC_REPLIES, type TurnResult } from "../../services/pagebot/botEngine";
 import type { IPagebotOrder } from "../../models/pagebotOrderModel";
 import { businessInfo, products } from "../../services/pagebot/demoShop";
 
@@ -30,6 +30,7 @@ const SYSTEM_PREFIXES = [
   "কোন অর্ডারটি বাতিল",
   "এই চ্যাটে",
   "ঠিক আছে, অর্ডারটি করা হয়নি",
+  ...OFF_TOPIC_REPLIES,
 ];
 export const isSystemMessage = (m: string) => SYSTEM_PREFIXES.some((p) => m.startsWith(p));
 
@@ -124,6 +125,17 @@ export const reviewContains = (pattern: RegExp, label = String(pattern)): Check 
     return pattern.test(review) ? null : `review lacks ${label}`;
   },
 });
+
+/** Off-topic messages in a row after this turn (0 = the message counted as shopping talk). */
+export const strikes = (n: number): Check => ({
+  name: n ? `off-topic strike ${n}` : "not counted as off-topic",
+  run: ({ result }) => (result.offTopicStrikes === n ? null : `strikes ${result.offTopicStrikes}, expected ${n}`),
+});
+
+export const botStopped: Check = {
+  name: "bot stops for this customer",
+  run: ({ result }) => (result.botStopped ? null : "bot did not stop"),
+};
 
 /** The system asked "cancel this order?" (❌). */
 export const cancelAsked: Check = {

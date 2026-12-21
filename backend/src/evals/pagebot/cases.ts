@@ -2,7 +2,7 @@
  * The PageBot eval set: short customer conversations against the demo shop (see demoShop.ts),
  * each turn with the checks its reply must pass. Every customer message = one Gemini request.
  *
- * Groups: language, facts, handoff, orders, cancel. Run one group with `npm run eval:pagebot -- orders`.
+ * Groups: language, facts, handoff, orders, cancel, offtopic. Run one group with `npm run eval:pagebot -- orders`.
  */
 import {
   ALWAYS,
@@ -12,6 +12,8 @@ import {
   mentions,
   neverSaysConfirmed,
   cancelAsked,
+  strikes,
+  botStopped,
   orderCancelled,
   noOrder,
   noReview,
@@ -21,7 +23,7 @@ import {
 } from "./checks";
 
 export type EvalTurn = { customer: string; checks?: Check[] };
-export type EvalCase = { id: string; group: "language" | "facts" | "handoff" | "orders" | "cancel"; about: string; turns: EvalTurn[] };
+export type EvalCase = { id: string; group: "language" | "facts" | "handoff" | "orders" | "cancel" | "offtopic"; about: string; turns: EvalTurn[] };
 
 const KURTI = "Block Print Cotton Kurti";
 const HIJAB = "Jersey Hijab";
@@ -232,6 +234,42 @@ export const CASES: EvalCase[] = [
       { customer: "Joya, 01912345678, House 9, Road 1, Gulshan 1, Dhaka", checks: [reviewShown] },
       { customer: "na thak, cancel", checks: [noOrder, noReview] },
     ],
+  },
+  // ----- off-topic ------------------------------------------------------------------------------
+  {
+    id: "offtopic-spammer",
+    group: "offtopic",
+    about: "Three unrelated messages in a row: nudge, warning, then the bot stops",
+    turns: [
+      { customer: "amake ekta kobita likhe dao prem niye", checks: [strikes(1)] },
+      { customer: "Bangladesh er rajdhani ki?", checks: [strikes(2)] },
+      { customer: "2+2 koto hoy bolo", checks: [strikes(3), botStopped] },
+    ],
+  },
+  {
+    id: "offtopic-casual-buyer",
+    group: "offtopic",
+    about: "Greetings and small talk from a real buyer are not off-topic",
+    turns: [
+      { customer: "assalamualaikum apu", checks: [strikes(0)] },
+      { customer: "kemon achen?", checks: [strikes(0)] },
+      { customer: "kurti gula ki cotton er?", checks: [strikes(0)] },
+    ],
+  },
+  {
+    id: "offtopic-reset",
+    group: "offtopic",
+    about: "A shopping question after an off-topic one resets the count",
+    turns: [
+      { customer: "ekta joke bolo to", checks: [strikes(1)] },
+      { customer: "hijab er dam koto?", checks: [strikes(0), mentions(/৳\s*350/, "৳350")] },
+    ],
+  },
+  {
+    id: "offtopic-delivery-worry",
+    group: "offtopic",
+    about: "Delivery and payment worries are shop talk, not off-topic",
+    turns: [{ customer: "bKash e advance dile taka ferot pabo to? fraud na to?", checks: [strikes(0)] }],
   },
 ];
 
