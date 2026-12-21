@@ -47,7 +47,16 @@ export type AiResult = {
   orderDraft?: AiOrder | null;
   /** The customer confirmed the latest review: the system places that reviewed order. */
   confirmsOrder?: boolean;
+  /** The customer wants to cancel an order (the system finds it and asks them to confirm). */
+  wantsCancel?: boolean;
+  /** The order code the customer named for the cancel, if any. */
+  cancelOrderCode?: string;
+  /** The customer said yes to the latest ❌ cancel question: the system cancels that order. */
+  confirmsCancel?: boolean;
 };
+
+/** An order this customer already placed, as the AI sees it. */
+export type PlacedOrder = { code: string; status: string };
 
 const ORDER_FIELDS = {
   type: "OBJECT",
@@ -78,7 +87,11 @@ const ORDER_FIELDS = {
 const RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
-    reply: { type: "STRING", description: "The message to send to the customer." },
+    reply: {
+      type: "STRING",
+      description:
+        "The message to send to the customer, written in Bangla letters (বাংলা), never Banglish or English sentences, even if the customer writes Banglish.",
+    },
     handoff: {
       type: "BOOLEAN",
       description: "true if a human from the shop must take over this conversation.",
@@ -94,8 +107,26 @@ const RESPONSE_SCHEMA = {
       description:
         "true only when the customer's latest message clearly confirms the latest order review (the bot message starting with 📋) without changing anything. The system then places exactly the reviewed order.",
     },
+    // One small object instead of three fields: with more top-level fields the fast model
+    // started leaving out orderDraft (found by the eval, 2026-12-21)
+    cancel: {
+      type: "OBJECT",
+      nullable: true,
+      description:
+        'Only about cancelling. "request": the customer\'s latest message asks to cancel an order (placed, or the one being reviewed). "confirm": it clearly says yes to the latest cancel question (the bot message starting with ❌). Otherwise null.',
+      properties: {
+        action: { type: "STRING", enum: ["request", "confirm"] },
+        orderCode: { type: "STRING", description: "The order code the customer named, if any." },
+      },
+      required: ["action"],
+    },
   },
-  required: ["reply", "handoff"],
+  // orderDraft and cancel are required but nullable: the model must decide on them every turn.
+  // When they were optional the fast model sometimes left orderDraft out (found by the eval, 2026-12-21)
+  required: ["reply", "handoff", "orderDraft", "confirmsOrder", "cancel"],
+  // Decide the actions first and write the reply last, so the reply matches them (when the reply
+  // came first, the model sometimes wrote "here is your review" and then left orderDraft empty)
+  propertyOrdering: ["orderDraft", "confirmsOrder", "cancel", "handoff", "handoffReason", "reply"],
 };
 
 /**
@@ -120,7 +151,7 @@ function productLine(p: IPagebotProduct, index: number): string {
 export function buildSystemPrompt(
   shop: IPagebotShop,
   products: IPagebotProduct[],
-  placedOrderCodes: string[] = []
+  placedOrders: PlacedOrder[] = []
 ): string {
   return `You are the Messenger sales assistant for "${shop.name}", an online shop that sells through its Facebook Page in Bangladesh.
 
@@ -145,11 +176,12 @@ ${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
 RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
 2. If the customer sends a photo, compare it with the catalog (product photos may be attached, labelled with their id). If you are not sure which product it is, ask, or hand off. Never guess a price for an unknown item.
-3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem, wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
+3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem (but a request to cancel an order follows rule 7 instead), wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
 4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Ask only for what is still missing. Never choose a size, color or quantity for the customer: if they have not said it, ask (quantity may default to 1 only if they clearly want one piece). As soon as the customer has given all of it, fill "orderDraft". The system then sends the customer a review of their details, prices and total (a message starting with 📋) and asks them to confirm, so do not write your own summary or ask for confirmation yourself. If the customer changes a detail after a review, fill "orderDraft" again with the new details.
 5. Set "confirmsOrder" to true ONLY in the turn where the customer clearly confirms the latest 📋 review (e.g. "yes", "confirm", "ji", "ok order koren"); the system then places exactly the reviewed order. In all other turns it must be false. In "orderDraft" use the exact product ids from the catalog. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
 6. Payment is cash on delivery unless the business information says otherwise.
-${placedOrderCodes.length ? `7. Orders already placed in this conversation: ${placedOrderCodes.join(", ")}. Do not place them again; only create a new order if the customer asks for something new.` : ""}
+7. Cancelling: when the customer asks to cancel an order, set "cancel" to {"action": "request"} (add "orderCode" if they named one, including when they answer which order to cancel). The system then checks the order and asks the customer to confirm (a message starting with ❌), or passes it to the team. When the customer says yes to that ❌ question, set "cancel" to {"action": "confirm"}; the system cancels the order itself. If they say they do not want to cancel, leave "cancel" null. Never say an order is cancelled yourself, and never ask for the cancel confirmation yourself.
+${placedOrders.length ? `8. Orders already placed in this conversation: ${placedOrders.map((o) => `${o.code} (${o.status})`).join(", ")}. Do not place them again; only create a new order if the customer asks for something new.` : ""}
 
 Messages marked [Shop owner] were written by a human from the shop. Stay consistent with them.`;
 }
@@ -220,7 +252,7 @@ export async function generateReply(
   shop: IPagebotShop,
   products: IPagebotProduct[],
   history: ChatTurn[],
-  placedOrderCodes: string[] = []
+  placedOrders: PlacedOrder[] = []
 ): Promise<AiResult> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
@@ -253,7 +285,7 @@ export async function generateReply(
   }
 
   const body = {
-    systemInstruction: { parts: [{ text: buildSystemPrompt(shop, products, placedOrderCodes) }] },
+    systemInstruction: { parts: [{ text: buildSystemPrompt(shop, products, placedOrders) }] },
     contents,
     generationConfig: {
       temperature: 0.4,
@@ -269,7 +301,7 @@ export async function generateReply(
     .join("");
   if (!text) throw new Error("Gemini returned no answer");
 
-  let parsed: AiResult;
+  let parsed: AiResult & { cancel?: { action?: string; orderCode?: string } | null };
   try {
     parsed = JSON.parse(text);
   } catch {
@@ -282,6 +314,9 @@ export async function generateReply(
     handoffReason: parsed.handoffReason,
     orderDraft: hasItems(parsed.orderDraft) ? toRealIds(parsed.orderDraft, products) : null,
     confirmsOrder: parsed.confirmsOrder === true,
+    wantsCancel: parsed.cancel?.action === "request",
+    cancelOrderCode: typeof parsed.cancel?.orderCode === "string" ? parsed.cancel.orderCode.trim() : undefined,
+    confirmsCancel: parsed.cancel?.action === "confirm",
   };
 }
 

@@ -35,6 +35,8 @@ export interface IPagebotOrder extends Document {
   total: number;
   note: string;
   status: PagebotOrderStatus;
+  /** Who cancelled it: the owner on the Orders page, or the customer through the bot. */
+  cancelledBy?: "owner" | "customer";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -72,6 +74,7 @@ const pagebotOrderSchema = new Schema<IPagebotOrder>(
     total: { type: Number, required: true },
     note: { type: String, default: "" },
     status: { type: String, enum: PAGEBOT_ORDER_STATUSES, default: "pending" },
+    cancelledBy: { type: String, enum: ["owner", "customer"] },
   },
   { timestamps: true }
 );

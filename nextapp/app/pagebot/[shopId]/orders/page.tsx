@@ -73,7 +73,9 @@ export default function Orders() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="font-mono font-semibold">#{o.code}</span>
-                <span className={`rounded px-2 py-0.5 text-xs ${statusStyle[o.status]}`}>{o.status}</span>
+                <span className={`rounded px-2 py-0.5 text-xs ${statusStyle[o.status]}`}>
+                  {o.status === "cancelled" && o.cancelledBy === "customer" ? "cancelled by customer" : o.status}
+                </span>
                 {o.source === "playground" ? <span className="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">test</span> : null}
               </div>
               <div className="text-xs text-gray-500">{new Date(o.createdAt).toLocaleString()}</div>

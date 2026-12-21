@@ -11,6 +11,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
 * **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
 * **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order.
+* **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
 * **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox.
@@ -65,7 +66,9 @@ Messages from the same customer are processed one at a time, in order (an in-mem
 
 ### Why the AI returns JSON instead of calling tools
 
-For the MVP the whole catalog fits in the prompt ("level 1" knowledge), and Gemini's structured output (`responseSchema`) gives one predictable answer per turn: the reply, a handoff flag, an order draft once all details are known, and a yes/no "the customer confirmed the review".
+For the MVP the whole catalog fits in the prompt ("level 1" knowledge), and Gemini's structured output (`responseSchema`) gives one predictable answer per turn: the reply, a handoff flag, an order draft once all details are known, a yes/no "the customer confirmed the review", and a `cancel` object (`request` or `confirm`, with an optional order code).
+
+Two schema settings keep the fast model reliable (found by the eval, 2026-12-21, when adding cancel): `orderDraft`, `confirmsOrder` and `cancel` are **required but nullable**, so the model decides on them every turn instead of leaving them out, and `propertyOrdering` makes it fill the actions **before** writing `reply`. With the reply first, it sometimes wrote "here is your review" and then left `orderDraft` empty (no review, no order). Adding three separate top-level cancel fields made that much worse, so cancel is one small object.
 
 ### Code guards on the AI's text (found by the eval, 2026-12-20)
 
@@ -76,6 +79,18 @@ Rules in the prompt were not enough for the fast model, so code enforces these:
 * **Bangla text is normalized before matching** (`normalizeBangla`, Unicode NFC): letters like য় can be stored as one character or as য + ়, which look the same but are different text. Gemini sometimes sends the one-character form, so the "confirmed" filter missed "কনফার্ম করা হয়েছে" (found in playground testing, 2026-12-21). The AI's reply and the eval's text are normalized first.
 * **No false "order taken"**: if the AI says the customer confirmed but no review is waiting, a fixed message (`NOTHING_TO_CONFIRM`) asks for the details again instead of the AI's text.
 * **Short product ids**: the prompt lists products as `P1`, `P2`, … and `toRealIds` maps them back (exact product names also work). The 24-character database ids differ only in the last characters, and a two-product order failed when one was mistyped.
+
+### How cancelling works
+
+The AI only spots the wish to cancel (`cancel.action = "request"`); code does the rest, in `botEngine.ts`:
+
+* Only this customer's orders count: the conversation's orders on Messenger, and the orders placed in that test chat on the playground (the browser sends their ids, `orderIds`, because the playground has no conversation in the database).
+* Which order: the code the customer named, else their only pending order. With several pending orders the bot asks for the order number. With none, it says so and asks for a number if they ordered elsewhere; an unknown number goes to a human.
+* Pending → a ❌ question showing the order, remembered for **one** message (`pendingCancel`: on the conversation for Messenger, in the browser for the playground). On "yes" (`cancel.action = "confirm"`) `cancelOrder` cancels it in one database step (only if still pending) and returns the stock. If the owner confirmed it meanwhile, nothing is cancelled and it goes to a human.
+* Confirmed, shipped or delivered → handed to a human ("…এর মধ্যে কনফার্ম হয়ে গেছে, তাই এখান থেকে বাতিল করা যাচ্ছে না"). Already cancelled → says so.
+* Still reviewing (📋 shown, nothing placed) → the review is dropped ("ঠিক আছে, অর্ডারটি করা হয়নি").
+* The AI may never say an order is cancelled: if its reply claims it (`claimsCancelled`), the code starts the flow above instead of sending that text.
+* Owner and customer cancels share `cancelOrder` (orderService.ts), so two cancels at once can't return the stock twice. A customer who cancels and orders the same thing again gets a new order (the 10-minute repeat check skips cancelled orders).
 
 ### Why the AI does not retype the order on "confirm"
 
@@ -94,7 +109,7 @@ Code lives in `backend/src`:
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -123,8 +138,8 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you" |
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
 | GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders |
-| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final |
-| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder? }` → `{ messages, handoff, order, pendingOrder }` |
+| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final (409 if it was cancelled meanwhile, e.g. by the customer) |
+| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder?, pendingCancel?, orderIds? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel }` |
 
 ### Environment Variables (backend `.env`)
 
@@ -206,15 +221,15 @@ Two kinds of tests, on purpose:
 ```bash
 cd backend
 npm run eval:pagebot -- --list          # cases and request counts, calls nothing
-npm run eval:pagebot                    # all 21 cases once (~34 requests)
-npm run eval:pagebot -- orders          # one group: language | facts | handoff | orders
+npm run eval:pagebot                    # all 24 cases once (~47 requests)
+npm run eval:pagebot -- orders          # one group: language | facts | handoff | orders | cancel
 npm run eval:pagebot -- order-two-items # one case by id
 npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky behaviour
 ```
 
 * Files: `backend/src/evals/pagebot/` (`cases.ts` the conversations, `checks.ts` the checks, `run.ts` the runner).
 * Each conversation runs through the same `runAiTurn` as Messenger and the playground, against a fresh demo shop in a throwaway database (`pagebot_eval` on the `MONGODB_URI` server, dropped at the end; the runner refuses any database whose name doesn't start with `pagebot_eval`).
-* Every check is plain code, no AI judging the AI: Bangla letters, English digits, no markdown, every ৳ amount exists in the shop data, handoff yes/no, review shown, the saved order's total/phone/items, the AI never saying "order confirmed".
+* Every check is plain code, no AI judging the AI: Bangla letters, English digits, no markdown, every ৳ amount exists in the shop data, handoff yes/no, review shown, the saved order's total/phone/items, the AI never saying "order confirmed", the ❌ cancel question and whether the order ended up cancelled.
 * Quota: it prints the request count first, runs one request at a time with a 4 s pause (`--delay` to change) to stay under the free tier's per-minute limit, and reports how many requests it really made (retries included). Set `PAGEBOT_EVAL_GEMINI_API_KEY` to a key from a separate Google project to keep evals off the live bot's daily quota.
 * A JSON report with every transcript goes to `backend/eval-results/` (git-ignored), to compare runs before and after a change.
 * Exit code is 1 if any run failed, 2 if the runner itself broke.
@@ -231,3 +246,4 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Privacy policy + data deletion callback** pages, required for App Review.
 * **Realtime inbox** (socket.io is already in the backend) instead of polling.
 * Playground orders are real orders (marked "test") and reserve stock: cancel them to return the stock.
+* **Occasional Banglish replies**: after the cancel change the eval caught about 1 Banglish reply (Bangla in English letters) in 30 runs. Possible fix: if a reply has almost no Bangla letters, ask the model once more.

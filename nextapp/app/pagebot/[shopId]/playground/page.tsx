@@ -6,7 +6,14 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import apiClient from "../../../lib/api-client";
 import { errorMessage, inputClass, primaryButton, secondaryButton } from "components/pagebot/types";
 
-type Turn = { role: "customer" | "bot"; text: string; imageDataUrl?: string; orderCode?: string; handoff?: boolean };
+type Turn = {
+  role: "customer" | "bot";
+  text: string;
+  imageDataUrl?: string;
+  orderCode?: string;
+  cancelledCode?: string;
+  handoff?: boolean;
+};
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
@@ -32,6 +39,10 @@ export default function Playground() {
   const [error, setError] = useState("");
   // The order the bot last showed for review (📋). The backend places it when the customer confirms.
   const [pendingOrder, setPendingOrder] = useState<unknown>(null);
+  // The order the bot just asked "cancel this?" about (❌), and every order placed in this test chat:
+  // the playground has no conversation in the database, so the browser remembers which orders are "mine"
+  const [pendingCancel, setPendingCancel] = useState<string | null>(null);
+  const [orderIds, setOrderIds] = useState<string[]>([]);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -68,15 +79,24 @@ export default function Playground() {
           imageDataUrl: keepImage ? t.imageDataUrl : undefined,
         };
       });
-      const res = await apiClient.post(`/api/pagebot/shops/${shopId}/playground`, { history, pendingOrder });
+      const res = await apiClient.post(`/api/pagebot/shops/${shopId}/playground`, {
+        history,
+        pendingOrder,
+        pendingCancel,
+        orderIds,
+      });
       const messages: string[] = res.data.messages || [];
       setPendingOrder(res.data.pendingOrder ?? null);
+      setPendingCancel(res.data.pendingCancel ?? null);
+      const placedId: string | undefined = res.data.order?._id;
+      if (placedId) setOrderIds((ids) => (ids.includes(placedId) ? ids : [...ids, placedId]));
       setTurns((cur) => [
         ...cur,
         ...messages.map((m, i) => ({
           role: "bot" as const,
           text: m,
           orderCode: i === messages.length - 1 ? res.data.order?.code : undefined,
+          cancelledCode: i === messages.length - 1 ? res.data.cancelledOrder?.code : undefined,
           handoff: i === messages.length - 1 ? res.data.handoff : undefined,
         })),
       ]);
@@ -101,6 +121,8 @@ export default function Playground() {
           onClick={() => {
             setTurns([]);
             setPendingOrder(null);
+            setPendingCancel(null);
+            setOrderIds([]);
           }}
           disabled={!turns.length || thinking}
         >
@@ -130,6 +152,13 @@ export default function Playground() {
               <div className="mt-1 text-xs">
                 <Link href={`/pagebot/${shopId}/orders`} className="underline">
                   Order #{t.orderCode} created → Orders
+                </Link>
+              </div>
+            ) : null}
+            {t.cancelledCode ? (
+              <div className="mt-1 text-xs">
+                <Link href={`/pagebot/${shopId}/orders`} className="underline">
+                  Order #{t.cancelledCode} cancelled by customer → Orders
                 </Link>
               </div>
             ) : null}

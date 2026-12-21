@@ -7,8 +7,17 @@ import {
   PagebotConversation,
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
-import { AiOrder, ChatTurn, fetchMedia, generateReply } from "./aiResponder";
-import { checkOrder, createOrderFromAi, orderSummary, reviewMessage, sameOrder } from "./orderService";
+import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply } from "./aiResponder";
+import {
+  cancelledMessage,
+  cancelOrder,
+  cancelQuestion,
+  checkOrder,
+  createOrderFromAi,
+  orderSummary,
+  reviewMessage,
+  sameOrder,
+} from "./orderService";
 import { decryptToken } from "./tokenCrypto";
 import { getCustomerName, sendText, sendTyping } from "./metaGraph";
 
@@ -42,12 +51,34 @@ const CONFIRMED_CLAIM = new RegExp(
  * (e.g. bKash payment instructions).
  */
 export function dropConfirmedClaims(text: string): string {
+  return dropSentences(text, CONFIRMED_CLAIM);
+}
+
+/** "The order is cancelled": only code cancels orders, so the AI must never say it. */
+const CANCELLED_CLAIM = new RegExp(
+  normalizeBangla(
+    String.raw`(বাতিল|ক্যানসেল|ক্যান্সেল)\s*(করা\s*)?(হয়েছে|হয়ে গেছে|হলো|করে দিয়েছি|করে দেওয়া হয়েছে|করেছি)|\bcancell?ed\b`
+  ),
+  "i"
+);
+export function claimsCancelled(text: string): boolean {
+  return CANCELLED_CLAIM.test(normalizeBangla(text));
+}
+
+function dropSentences(text: string, pattern: RegExp): string {
   return normalizeBangla(text)
     .split(/(?<=[।!?])\s*|(?<=\.)\s+/)
-    .filter((sentence) => !CONFIRMED_CLAIM.test(sentence))
+    .filter((sentence) => !pattern.test(sentence))
     .join(" ")
     .trim();
 }
+
+/** Sent when the customer asks to cancel but has no order in this chat. */
+export const NO_ORDER_TO_CANCEL =
+  "এই চ্যাটে আপনার কোনো অর্ডার পাচ্ছি না। অন্য কোথাও অর্ডার করে থাকলে অর্ডার নং দিন, আমাদের টিম দেখে নেবে।";
+/** Sent when the customer drops the order they were reviewing (nothing was placed yet). */
+export const REVIEW_DROPPED = "ঠিক আছে, অর্ডারটি করা হয়নি। আর কিছু লাগলে জানাবেন।";
+const STATUS_BN: Record<string, string> = { confirmed: "কনফার্ম", shipped: "শিপ", delivered: "ডেলিভারি" };
 
 export type TurnResult = {
   /** Messages to send to the customer, in order. */
@@ -57,6 +88,10 @@ export type TurnResult = {
   order?: IPagebotOrder;
   /** The reviewed order to remember for the next turn (null = nothing pending). */
   pendingOrder: AiOrder | null;
+  /** The order cancelled by the customer this turn, if any. */
+  cancelledOrder?: IPagebotOrder;
+  /** Id of the order the bot just asked "cancel this?" about (null = none). Lasts one turn. */
+  pendingCancel: string | null;
 };
 
 /**
@@ -72,29 +107,50 @@ export async function runAiTurn(
     source: "messenger" | "playground";
     /** The order shown for review in an earlier turn, if any. */
     pendingOrder?: AiOrder | null;
+    /** The order the bot asked "cancel this?" about last turn, if any. */
+    pendingCancel?: string | null;
+    /** Playground only: the orders placed in this test chat (it has no conversation in the database). */
+    orderIds?: string[];
   }
 ): Promise<TurnResult> {
   const products = await PagebotProduct.find({ shopId: shop._id, active: true }).sort({ name: 1 }).limit(300);
-  const placed = opts.conversationId
-    ? await PagebotOrder.find({ shopId: shop._id, conversationId: opts.conversationId })
-        .sort({ createdAt: -1 })
-        .limit(5)
-        .select("code")
-    : [];
+  // This customer's own orders: the only ones the bot may talk about or cancel
+  const placed = await PagebotOrder.find(customerOrders(shop, opts)).sort({ createdAt: -1 }).limit(10);
 
-  const ai = await generateReply(shop, products, history, placed.map((o) => o.code));
+  const ai = await generateReply(
+    shop,
+    products,
+    history,
+    placed.slice(0, 5).map((o) => ({ code: o.code, status: o.status }))
+  );
   ai.reply = normalizeBangla(toEnglishDigits(ai.reply));
   const result: TurnResult = {
     messages: [],
     handoff: ai.handoff,
     handoffReason: ai.handoffReason,
     pendingOrder: opts.pendingOrder ?? null,
+    pendingCancel: null,
   };
 
   // The AI often repeats the reviewed details along with the confirmation: that still counts as a confirm
   const changedDraft = ai.orderDraft && !(opts.pendingOrder && sameOrder(ai.orderDraft, opts.pendingOrder));
+  const askedToCancel = opts.pendingCancel ? placed.find((o) => String(o._id) === String(opts.pendingCancel)) : undefined;
 
-  if (ai.confirmsOrder && opts.pendingOrder && !changedDraft) {
+  if (ai.confirmsCancel && askedToCancel) {
+    // Code cancels, and only if the shop has not started on the order in the meantime
+    const cancelled = await cancelOrder(shop._id, askedToCancel._id, "customer");
+    if (cancelled) {
+      result.cancelledOrder = cancelled;
+      result.messages.push(cancelledMessage(cancelled));
+    } else {
+      const now = await PagebotOrder.findById(askedToCancel._id);
+      cannotCancel(now ?? askedToCancel, result);
+    }
+  } else if (ai.wantsCancel || ai.confirmsCancel || claimsCancelled(ai.reply)) {
+    // A cancel request, a "yes" to a question we no longer remember, or the AI claiming a cancel
+    // it can't do: start from the top, so the customer sees exactly which order and confirms it
+    startCancel(ai, placed, opts, result);
+  } else if (ai.confirmsOrder && opts.pendingOrder && !changedDraft) {
     // Place exactly what the customer reviewed, not whatever the AI would retype now
     const outcome = await createOrderFromAi(shop, opts.pendingOrder, opts);
     if (outcome.ok) {
@@ -130,6 +186,76 @@ export async function runAiTurn(
 
   if (result.handoff && !result.messages.length) result.messages.push(HANDOFF_FALLBACK);
   return result;
+}
+
+/** Messenger: the orders of this conversation. Playground: the orders created in this test chat. */
+function customerOrders(
+  shop: IPagebotShop,
+  opts: { conversationId?: mongoose.Types.ObjectId; orderIds?: string[] }
+) {
+  if (opts.conversationId) return { shopId: shop._id, conversationId: opts.conversationId };
+  const ids = (opts.orderIds || []).filter((id) => mongoose.isValidObjectId(id));
+  return { shopId: shop._id, source: "playground", _id: { $in: ids } };
+}
+
+/** Finds which of the customer's orders they mean and asks them to confirm, or explains why not. */
+function startCancel(
+  ai: AiResult,
+  placed: IPagebotOrder[],
+  opts: { pendingOrder?: AiOrder | null },
+  result: TurnResult
+) {
+  const code = (ai.cancelOrderCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  if (opts.pendingOrder && !code) {
+    // They were still reviewing: nothing was placed, so there is nothing to cancel
+    result.pendingOrder = null;
+    result.messages.push(REVIEW_DROPPED);
+    return;
+  }
+
+  let target: IPagebotOrder | undefined;
+  if (code) {
+    target = placed.find((o) => o.code === code);
+    if (!target) return handOff(result, `অর্ডার নং ${code} এই চ্যাটে খুঁজে পাচ্ছি না।`, "cancel: unknown order code");
+  } else {
+    const pending = placed.filter((o) => o.status === "pending");
+    if (pending.length > 1) {
+      result.messages.push(`কোন অর্ডারটি বাতিল করতে চান? অর্ডার নং লিখুন: ${pending.map((o) => o.code).join(", ")}`);
+      return;
+    }
+    target = pending[0] ?? placed.find((o) => o.status !== "cancelled") ?? placed[0];
+  }
+  if (!target) {
+    // Often "never mind" while still giving details; if they ordered some other way, a code gets them to the team
+    result.messages.push(NO_ORDER_TO_CANCEL);
+    return;
+  }
+
+  if (target.status === "pending") {
+    result.messages.push(cancelQuestion(target));
+    result.pendingCancel = String(target._id);
+  } else {
+    cannotCancel(target, result);
+  }
+}
+
+/** The order is past "pending": the shop decides, so pass it to a human. */
+function cannotCancel(order: IPagebotOrder, result: TurnResult) {
+  if (order.status === "cancelled") {
+    result.messages.push(`অর্ডার নং ${order.code} আগেই বাতিল করা হয়েছে।`);
+    return;
+  }
+  handOff(
+    result,
+    `অর্ডার নং ${order.code} এর মধ্যে ${STATUS_BN[order.status] ?? order.status} হয়ে গেছে, তাই এখান থেকে বাতিল করা যাচ্ছে না।`,
+    `customer wants to cancel ${order.status} order ${order.code}`
+  );
+}
+
+function handOff(result: TurnResult, text: string, reason: string) {
+  result.handoff = true;
+  result.handoffReason = reason;
+  result.messages.push(`${text} ${HANDOFF_FALLBACK}`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -226,6 +352,7 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
       conversationId: conversation._id,
       source: "messenger",
       pendingOrder: conversation.pendingOrder ?? null,
+      pendingCancel: conversation.pendingCancel ? String(conversation.pendingCancel) : null,
     });
   } catch (error: any) {
     // Say nothing rather than something wrong; flag the thread for the owner
@@ -255,6 +382,7 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
       lastMessageAt: new Date(),
       ...(last ? { lastMessagePreview: last.slice(0, 120) } : {}),
       pendingOrder: turn.pendingOrder,
+      pendingCancel: turn.pendingCancel,
       ...(turn.handoff ? { botPaused: true, needsHuman: true } : {}),
     }
   );

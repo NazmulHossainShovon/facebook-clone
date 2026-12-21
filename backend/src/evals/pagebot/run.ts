@@ -3,7 +3,7 @@
  * runAiTurn the Messenger webhook and playground use, and prints a pass rate per case.
  *
  *   npm run eval:pagebot                    all cases, once (~32 Gemini requests)
- *   npm run eval:pagebot -- orders          one group (language | facts | handoff | orders)
+ *   npm run eval:pagebot -- orders          one group (language | facts | handoff | orders | cancel)
  *   npm run eval:pagebot -- order-two-items one case by id (several names allowed)
  *   npm run eval:pagebot -- --repeat 3      run each case 3 times, for flaky behaviour
  *   npm run eval:pagebot -- --list          list cases and request counts, call nothing
@@ -71,14 +71,18 @@ async function runCase(c: EvalCase, run: number, delay: number): Promise<RunReco
   const shop = await createDemoShop("000000000000000000000e7a");
   const history: ChatTurn[] = [];
   let pendingOrder: AiOrder | null = null;
+  let pendingCancel: string | null = null;
+  const orderIds: string[] = [];
 
   try {
     for (let t = 0; t < c.turns.length; t++) {
       const turn = c.turns[t];
       if (t > 0 || run > 1) await sleep(delay);
       history.push({ role: "customer", text: turn.customer });
-      const result: TurnResult = await runAiTurn(shop, history, { source: "playground", pendingOrder });
+      const result: TurnResult = await runAiTurn(shop, history, { source: "playground", pendingOrder, pendingCancel, orderIds });
       pendingOrder = result.pendingOrder;
+      pendingCancel = result.pendingCancel;
+      if (result.order && !orderIds.includes(String(result.order._id))) orderIds.push(String(result.order._id));
       for (const m of result.messages) history.push({ role: "bot", text: m });
 
       const orders = await PagebotOrder.find({ shopId: shop._id });

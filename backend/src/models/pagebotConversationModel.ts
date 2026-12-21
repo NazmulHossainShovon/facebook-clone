@@ -16,6 +16,8 @@ export interface IPagebotConversation extends Document {
   lastMessagePreview: string;
   /** The order the customer was last shown for review (📋). Placed as-is when they confirm. */
   pendingOrder?: AiOrder | null;
+  /** The placed order the bot last asked "cancel this?" about (only for the very next message). */
+  pendingCancel?: mongoose.Types.ObjectId | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -30,6 +32,7 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     lastMessageAt: { type: Date, default: Date.now },
     lastMessagePreview: { type: String, default: "" },
     pendingOrder: { type: Schema.Types.Mixed, default: null },
+    pendingCancel: { type: Schema.Types.ObjectId, default: null },
   },
   { timestamps: true }
 );

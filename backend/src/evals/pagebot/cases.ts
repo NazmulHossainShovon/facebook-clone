@@ -2,7 +2,7 @@
  * The PageBot eval set: short customer conversations against the demo shop (see demoShop.ts),
  * each turn with the checks its reply must pass. Every customer message = one Gemini request.
  *
- * Groups: language, facts, handoff, orders. Run one group with `npm run eval:pagebot -- orders`.
+ * Groups: language, facts, handoff, orders, cancel. Run one group with `npm run eval:pagebot -- orders`.
  */
 import {
   ALWAYS,
@@ -11,6 +11,8 @@ import {
   handoff,
   mentions,
   neverSaysConfirmed,
+  cancelAsked,
+  orderCancelled,
   noOrder,
   noReview,
   orderPlaced,
@@ -19,7 +21,7 @@ import {
 } from "./checks";
 
 export type EvalTurn = { customer: string; checks?: Check[] };
-export type EvalCase = { id: string; group: "language" | "facts" | "handoff" | "orders"; about: string; turns: EvalTurn[] };
+export type EvalCase = { id: string; group: "language" | "facts" | "handoff" | "orders" | "cancel"; about: string; turns: EvalTurn[] };
 
 const KURTI = "Block Print Cotton Kurti";
 const HIJAB = "Jersey Hijab";
@@ -194,6 +196,41 @@ export const CASES: EvalCase[] = [
         customer: "confirm",
         checks: [orderPlaced({ total: 1270, items: [{ name: KURTI, size: "XL", color: "Red" }, { name: HIJAB, color: "Beige" }] })],
       },
+    ],
+  },
+  // ----- cancel ---------------------------------------------------------------------------------
+  {
+    id: "cancel-pending",
+    group: "cancel",
+    about: "Cancelling a placed (pending) order: the bot asks first, then cancels on yes",
+    turns: [
+      { customer: "jersey hijab 1 ta nibo, black" },
+      { customer: "Sumi, 01712345678, House 2, Road 5, Banani, Dhaka", checks: [reviewShown] },
+      { customer: "confirm", checks: [orderPlaced({ total: 420 })] },
+      { customer: "sorry, order ta cancel korte chai", checks: [cancelAsked, orderCancelled(false)] },
+      { customer: "হ্যাঁ বাতিল করুন", checks: [orderCancelled(true)] },
+    ],
+  },
+  {
+    id: "cancel-changed-mind",
+    group: "cancel",
+    about: "Asking to cancel, then saying no: the order stays",
+    turns: [
+      { customer: "jersey hijab grey 1 ta" },
+      { customer: "Ripa, 01812345678, Flat 2B, Road 4, Dhanmondi, Dhaka", checks: [reviewShown] },
+      { customer: "ok confirm", checks: [orderPlaced({ total: 420 })] },
+      { customer: "order ta batil kora jabe?", checks: [cancelAsked] },
+      { customer: "na thak, batil korar dorkar nai", checks: [orderCancelled(false)] },
+    ],
+  },
+  {
+    id: "cancel-during-review",
+    group: "cancel",
+    about: "Cancelling while still reviewing: nothing is placed",
+    turns: [
+      { customer: "block print kurti M size mustard 1 ta" },
+      { customer: "Joya, 01912345678, House 9, Road 1, Gulshan 1, Dhaka", checks: [reviewShown] },
+      { customer: "na thak, cancel", checks: [noOrder, noReview] },
     ],
   },
 ];

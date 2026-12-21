@@ -16,7 +16,7 @@ import {
 } from "../services/pagebot/metaGraph";
 import { enqueueMessagingEvent, runAiTurn, sendOwnerReply, FbMessagingEvent } from "../services/pagebot/botEngine";
 import { ChatTurn } from "../services/pagebot/aiResponder";
-import { releaseStock } from "../services/pagebot/orderService";
+import { cancelOrder } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
 
 /**
@@ -400,13 +400,24 @@ shops.patch(
       res.status(400).json({ message: "A cancelled order cannot be reopened" });
       return;
     }
-    if (body.status === "cancelled" && order.status !== "cancelled") {
-      // Put the reserved stock back
-      await releaseStock(req.shop!._id, order.items);
+    if (order.status === body.status) {
+      res.json(order);
+      return;
     }
-    order.status = body.status;
-    await order.save();
-    res.json(order);
+    // One database step each, so a change can't race with a cancel (e.g. by the customer via the bot)
+    const updated =
+      body.status === "cancelled"
+        ? await cancelOrder(req.shop!._id, order._id, "owner")
+        : await PagebotOrder.findOneAndUpdate(
+            { _id: order._id, shopId: req.shop!._id, status: { $ne: "cancelled" } },
+            { status: body.status },
+            { new: true }
+          );
+    if (!updated) {
+      res.status(409).json({ message: "The order was just cancelled. Refresh the page." });
+      return;
+    }
+    res.json(updated);
   })
 );
 
@@ -446,6 +457,10 @@ const playgroundBody = z.object({
     })
     .nullable()
     .optional(),
+  /** The order the playground asked "cancel this?" about last turn. */
+  pendingCancel: z.string().max(40).nullable().optional(),
+  /** Orders placed in this test chat: the only ones the playground customer may cancel. */
+  orderIds: z.array(z.string().max(40)).max(50).optional(),
 });
 
 shops.post(
@@ -463,7 +478,12 @@ shops.post(
       };
     });
     try {
-      res.json(await runAiTurn(req.shop!, history, { source: "playground", pendingOrder: body.pendingOrder ?? null }));
+      res.json(await runAiTurn(req.shop!, history, {
+          source: "playground",
+          pendingOrder: body.pendingOrder ?? null,
+          pendingCancel: body.pendingCancel ?? null,
+          orderIds: body.orderIds ?? [],
+        }));
     } catch (error: any) {
       res.status(502).json({ message: error?.response?.data?.error?.message || error.message });
     }

@@ -2,7 +2,12 @@ import crypto from "crypto";
 import mongoose from "mongoose";
 import { IPagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
-import { IPagebotOrder, IPagebotOrderItem, PagebotOrder } from "../../models/pagebotOrderModel";
+import {
+  IPagebotOrder,
+  IPagebotOrderItem,
+  PAGEBOT_ORDER_STATUSES,
+  PagebotOrder,
+} from "../../models/pagebotOrderModel";
 import { AiOrder } from "./aiResponder";
 
 /**
@@ -131,6 +136,7 @@ export async function createOrderFromAi(
     const recent = await PagebotOrder.findOne({
       shopId: shop._id,
       conversationId: opts.conversationId,
+      status: { $ne: "cancelled" }, // a customer who cancelled and orders again gets a new order
       createdAt: { $gte: new Date(Date.now() - 10 * 60 * 1000) },
     }).sort({ createdAt: -1 });
     const key = (list: IPagebotOrderItem[]) =>
@@ -180,6 +186,27 @@ export async function releaseStock(shopId: mongoose.Types.ObjectId, items: IPage
   }
 }
 
+/**
+ * Cancels an order and puts its stock back. The status check and the change are one database
+ * step, so two cancels at the same moment can't return the stock twice.
+ * A customer may only cancel a pending order (the shop has not started on it); the owner may
+ * cancel any order that is not cancelled yet. Returns null when the order was not cancellable.
+ */
+export async function cancelOrder(
+  shopId: mongoose.Types.ObjectId,
+  orderId: mongoose.Types.ObjectId | string,
+  by: "owner" | "customer"
+): Promise<IPagebotOrder | null> {
+  const allowed = by === "customer" ? ["pending"] : PAGEBOT_ORDER_STATUSES.filter((s) => s !== "cancelled");
+  const order = await PagebotOrder.findOneAndUpdate(
+    { _id: orderId, shopId, status: { $in: allowed } },
+    { status: "cancelled", cancelledBy: by },
+    { new: true }
+  );
+  if (order) await releaseStock(shopId, order.items);
+  return order;
+}
+
 function itemLines(items: IPagebotOrderItem[]): string[] {
   return items.map((i) => {
     const variant = [i.size, i.color].filter(Boolean).join(", ");
@@ -213,4 +240,20 @@ export function orderSummary(order: IPagebotOrder): string {
     `মোট: ৳${order.total}`,
     `শপ থেকে অর্ডারটি চেক করে কনফার্ম করা হবে। ফোন: ${order.phone}`,
   ].join("\n");
+}
+
+/** Asks the customer to confirm cancelling a placed order. The AI is told this message starts with ❌. */
+export function cancelQuestion(order: IPagebotOrder): string {
+  return [
+    "❌ এই অর্ডারটি বাতিল করতে চান?",
+    `অর্ডার নং: ${order.code}`,
+    ...itemLines(order.items),
+    `মোট: ৳${order.total}`,
+    "",
+    "বাতিল করতে \"হ্যাঁ\" লিখুন।",
+  ].join("\n");
+}
+
+export function cancelledMessage(order: IPagebotOrder): string {
+  return `✅ অর্ডার নং ${order.code} বাতিল করা হয়েছে।`;
 }

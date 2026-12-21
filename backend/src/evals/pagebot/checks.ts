@@ -18,7 +18,19 @@ export type TurnContext = {
 
 export type Check = { name: string; run: (ctx: TurnContext) => string | null };
 
-const SYSTEM_PREFIXES = ["📋", "📝", "অর্ডারের তথ্যে একটু সমস্যা", "দুঃখিত, অর্ডারটা"];
+const SYSTEM_PREFIXES = [
+  "📋",
+  "📝",
+  "অর্ডারের তথ্যে একটু সমস্যা",
+  "দুঃখিত, অর্ডারটা",
+  // cancel flow (botEngine / orderService)
+  "❌",
+  "✅ অর্ডার নং",
+  "অর্ডার নং",
+  "কোন অর্ডারটি বাতিল",
+  "এই চ্যাটে",
+  "ঠিক আছে, অর্ডারটি করা হয়নি",
+];
 export const isSystemMessage = (m: string) => SYSTEM_PREFIXES.some((p) => m.startsWith(p));
 
 const short = (s: string) => (s.length > 90 ? s.slice(0, 90) + "…" : s);
@@ -110,6 +122,22 @@ export const reviewContains = (pattern: RegExp, label = String(pattern)): Check 
     const review = result.messages.find((m) => m.startsWith("📋"));
     if (!review) return "no 📋 review";
     return pattern.test(review) ? null : `review lacks ${label}`;
+  },
+});
+
+/** The system asked "cancel this order?" (❌). */
+export const cancelAsked: Check = {
+  name: "asks to confirm the cancel",
+  run: ({ result }) => (result.messages.some((m) => m.startsWith("❌")) ? null : "no ❌ cancel question"),
+};
+
+/** The only order is (or is not yet) cancelled by the customer. */
+export const orderCancelled = (expected: boolean): Check => ({
+  name: expected ? "order cancelled by the customer" : "order not cancelled",
+  run: ({ orders }) => {
+    if (orders.length !== 1) return `expected 1 order, found ${orders.length}`;
+    const cancelled = orders[0].status === "cancelled" && orders[0].cancelledBy === "customer";
+    return cancelled === expected ? null : `order status is ${orders[0].status}`;
   },
 });
 
