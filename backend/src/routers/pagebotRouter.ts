@@ -14,7 +14,13 @@ import {
   subscribePageToApp,
   unsubscribePageFromApp,
 } from "../services/pagebot/metaGraph";
-import { enqueueMessagingEvent, runAiTurn, sendOwnerReply, FbMessagingEvent } from "../services/pagebot/botEngine";
+import {
+  enqueueMessagingEvent,
+  notifyOrderStatus,
+  runAiTurn,
+  sendOwnerReply,
+  FbMessagingEvent,
+} from "../services/pagebot/botEngine";
 import { ChatTurn } from "../services/pagebot/aiResponder";
 import { cancelOrder } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
@@ -418,6 +424,13 @@ shops.patch(
     if (!updated) {
       res.status(409).json({ message: "The order was just cancelled. Refresh the page." });
       return;
+    }
+    // Tell the customer on Messenger (confirmed / shipped / delivered). A failure never blocks the status change.
+    try {
+      const notice = await notifyOrderStatus(req.shop!._id, updated);
+      if (notice) updated.customerNotice = notice;
+    } catch (error: any) {
+      console.error("[pagebot] order notice failed:", error?.message);
     }
     res.json(updated);
   })

@@ -65,6 +65,8 @@ export type Order = {
   /** Who cancelled it, when cancelled. */
   cancelledBy?: "owner" | "customer";
   customerEditedAt?: string;
+  /** The last status update sent (or not) to the customer on Messenger. */
+  customerNotice?: { status: OrderStatus; at: string; sent: boolean; reason?: string };
   createdAt: string;
 };
 

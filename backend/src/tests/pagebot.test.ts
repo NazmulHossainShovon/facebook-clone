@@ -726,3 +726,92 @@ describe("customer changes an order", () => {
     expect(await PagebotConversation.findOne({ shopId, psid: "e-3" })).toMatchObject({ needsHuman: true, botPaused: true });
   });
 });
+
+describe("order status updates to the customer", () => {
+  const PAGE = "5555555555";
+  let shopId: mongoose.Types.ObjectId;
+  let productId: mongoose.Types.ObjectId;
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+  const event = (psid: string, text: string) => ({ ...customerEvent(psid, text), recipient: { id: PAGE } });
+  const setStatus = (orderId: mongoose.Types.ObjectId, status: string) =>
+    request(app)
+      .patch(`/api/pagebot/shops/${shopId}/orders/${orderId}`)
+      .set("Authorization", `Bearer ${generateToken(owner)}`)
+      .send({ status });
+
+  async function placeOrder(psid: string) {
+    mockedAi.generateReply.mockResolvedValueOnce({
+      reply: "",
+      handoff: false,
+      orderDraft: {
+        customerName: psid,
+        phone: "01712345678",
+        address: "House 1, Road 1, Banani, Dhaka",
+        deliveryArea: "inside_dhaka",
+        items: [{ productId: String(productId), quantity: 1 }],
+      },
+    });
+    await enqueueMessagingEvent(PAGE, event(psid, "details") as any);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, confirmsOrder: true });
+    await enqueueMessagingEvent(PAGE, event(psid, "confirm") as any);
+    const conversation = await PagebotConversation.findOne({ shopId, psid });
+    return (await PagebotOrder.findOne({ shopId, conversationId: conversation!._id }))!;
+  }
+
+  beforeAll(async () => {
+    const shop = await PagebotShop.create({
+      ownerId: owner._id,
+      name: "Notice Shop",
+      fbPageId: PAGE,
+      fbPageAccessTokenEnc: encryptToken("page-token"),
+      deliveryChargeInsideDhaka: 60,
+      deliveryChargeOutsideDhaka: 120,
+    });
+    shopId = shop._id;
+    productId = (await PagebotProduct.create({ shopId, name: "Tote Bag", price: 500, stock: 10 }))._id;
+  });
+
+  it("tells the customer when the owner confirms and ships, and its echo does not pause the bot", async () => {
+    const order = await placeOrder("n-1");
+
+    const confirmed = await setStatus(order._id, "confirmed");
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.body.customerNotice).toMatchObject({ status: "confirmed", sent: true });
+    expect(sentTo("n-1").at(-1)).toContain(`অর্ডার নং ${order.code} কনফার্ম করা হয়েছে`);
+
+    // Facebook echoes the message back: it is ours, so it must not count as the owner taking over
+    const saved = (await PagebotMessage.findOne({ text: sentTo("n-1").at(-1) }))!;
+    expect(saved.role).toBe("bot");
+    const echo = { sender: { id: PAGE }, recipient: { id: "n-1" }, message: { mid: saved.mid, text: saved.text, is_echo: true } };
+    await enqueueMessagingEvent(PAGE, echo as any);
+    expect((await PagebotConversation.findOne({ shopId, psid: "n-1" }))!.botPaused).toBe(false);
+
+    await setStatus(order._id, "shipped");
+    expect(sentTo("n-1").at(-1)).toContain("পাঠিয়ে দেওয়া হয়েছে");
+    expect((await PagebotOrder.findById(order._id))!.customerNotice).toMatchObject({ status: "shipped", sent: true });
+  });
+
+  it("does not message a customer whose last message is over 24 hours old, and says why", async () => {
+    const order = await placeOrder("n-2");
+    const conversation = (await PagebotConversation.findOne({ shopId, psid: "n-2" }))!;
+    await PagebotMessage.collection.updateMany(
+      { conversationId: conversation._id },
+      { $set: { createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000) } }
+    );
+    const before = sentTo("n-2").length;
+    const res = await setStatus(order._id, "confirmed");
+    expect(res.body.status).toBe("confirmed");
+    expect(res.body.customerNotice).toMatchObject({ sent: false });
+    expect(res.body.customerNotice.reason).toContain("24 hours");
+    expect(sentTo("n-2")).toHaveLength(before);
+  });
+
+  it("sends nothing automatically when the owner cancels", async () => {
+    const order = await placeOrder("n-3");
+    const before = sentTo("n-3").length;
+    const res = await setStatus(order._id, "cancelled");
+    expect(res.body.status).toBe("cancelled");
+    expect(res.body.customerNotice).toBeUndefined();
+    expect(sentTo("n-3")).toHaveLength(before);
+  });
+});

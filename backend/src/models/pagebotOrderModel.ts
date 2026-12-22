@@ -39,6 +39,8 @@ export interface IPagebotOrder extends Document {
   cancelledBy?: "owner" | "customer";
   /** Last time the customer changed this order through the bot (while it was pending). */
   customerEditedAt?: Date;
+  /** The last status update sent (or not) to the customer on Messenger. */
+  customerNotice?: { status: PagebotOrderStatus; at: Date; sent: boolean; reason?: string };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -78,6 +80,10 @@ const pagebotOrderSchema = new Schema<IPagebotOrder>(
     status: { type: String, enum: PAGEBOT_ORDER_STATUSES, default: "pending" },
     cancelledBy: { type: String, enum: ["owner", "customer"] },
     customerEditedAt: { type: Date },
+    customerNotice: {
+      type: { status: String, at: Date, sent: Boolean, reason: String, _id: false },
+      default: undefined,
+    },
   },
   { timestamps: true }
 );

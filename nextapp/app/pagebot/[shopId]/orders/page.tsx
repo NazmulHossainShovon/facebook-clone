@@ -120,6 +120,16 @@ export default function Orders() {
               </div>
             </div>
 
+            {o.customerNotice && o.customerNotice.status === o.status ? (
+              o.customerNotice.sent ? (
+                <div className="mt-3 text-xs text-green-700">✓ Customer told on Messenger that the order is {o.status}.</div>
+              ) : (
+                <div className="mt-3 rounded bg-amber-50 p-2 text-xs text-amber-800">
+                  Customer not told that the order is {o.status}: {o.customerNotice.reason}
+                </div>
+              )
+            ) : null}
+
             {o.status !== "cancelled" ? (
               <div className="mt-3 flex flex-wrap gap-2">
                 {ORDER_STATUSES.filter((s) => s !== o.status).map((s) => (

@@ -582,6 +582,59 @@ async function answerConversation(pageId: string, psid: string) {
   );
 }
 
+// ---------------------------------------------------------------------------------------------
+// Order status updates to the customer
+// ---------------------------------------------------------------------------------------------
+
+/** Fixed messages sent when the owner moves an order on. Owner cancels are left to the owner to explain. */
+const STATUS_NOTICES: Partial<Record<string, (code: string) => string>> = {
+  confirmed: (code) => `✅ আপনার অর্ডার নং ${code} কনফার্ম করা হয়েছে। প্রোডাক্ট পাঠানো হলে জানিয়ে দেবো। ধন্যবাদ!`,
+  shipped: (code) => `🚚 আপনার অর্ডার নং ${code} পাঠিয়ে দেওয়া হয়েছে। ডেলিভারির সময় ফোনটা খোলা রাখবেন।`,
+  delivered: (code) => `📦 অর্ডার নং ${code} ডেলিভারি হয়েছে। আমাদের থেকে কেনার জন্য ধন্যবাদ! 😊`,
+};
+/** Facebook lets a Page message a customer freely only within 24 h of the customer's last message. */
+const MESSAGING_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Tells the customer on Messenger that the owner confirmed / shipped / delivered their order, and
+ * records on the order whether that worked. Returns null when there is nothing to send
+ * (playground order, a status without a notice, or an order not from Messenger).
+ */
+export async function notifyOrderStatus(
+  shopId: mongoose.Types.ObjectId,
+  order: IPagebotOrder
+): Promise<IPagebotOrder["customerNotice"] | null> {
+  const notice = STATUS_NOTICES[order.status];
+  if (!notice || order.source !== "messenger" || !order.conversationId) return null;
+
+  const record = async (sent: boolean, reason?: string) => {
+    const customerNotice = { status: order.status, at: new Date(), sent, ...(reason ? { reason } : {}) };
+    await PagebotOrder.updateOne({ _id: order._id }, { customerNotice });
+    return customerNotice;
+  };
+
+  const shop = await PagebotShop.findById(shopId).select("+fbPageAccessTokenEnc");
+  if (!shop?.fbPageAccessTokenEnc || !shop.fbPageId) return record(false, "No Facebook Page is connected");
+  const conversation = await PagebotConversation.findOne({ _id: order.conversationId, shopId });
+  if (!conversation) return record(false, "The chat for this order was not found");
+  const lastFromCustomer = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" })
+    .sort({ createdAt: -1 })
+    .select("createdAt");
+  if (!lastFromCustomer || Date.now() - lastFromCustomer.createdAt.getTime() > MESSAGING_WINDOW_MS) {
+    return record(false, "More than 24 hours since the customer's last message, so Facebook doesn't allow it. Please call them.");
+  }
+
+  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  const text = notice(order.code);
+  // In the customer's chain, so the echo of this message is recognised as ours, not as an owner reply
+  const ok = await inChain(`${shop.fbPageId}:${conversation.psid}`, async () => {
+    await sendBotMessage(shop._id, conversation._id, conversation.psid, text, token);
+    await PagebotConversation.updateOne({ _id: conversation._id }, { lastMessageAt: new Date(), lastMessagePreview: text.slice(0, 120) });
+    return true;
+  });
+  return ok ? record(true) : record(false, "Facebook did not accept the message");
+}
+
 /** Sends one bot message on Messenger and saves it (and the ids of any extra parts). */
 async function sendBotMessage(
   shopId: mongoose.Types.ObjectId,

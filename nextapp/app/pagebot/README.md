@@ -19,6 +19,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox.
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
 * **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered, or cancelled).
+* **Status messages to the customer**: When the owner marks a Messenger order confirmed, shipped or delivered, the bot sends the customer a short fixed message (✅ / 🚚 / 📦 with the order number). The Orders page shows whether it was sent, or why not (see "Order status messages").
 * **Test Playground**: Chat with the bot as a customer (including photos) without Facebook. It uses exactly the same prompt and order logic as Messenger.
 * **Encrypted Page tokens**: Facebook Page access tokens are stored AES-256-GCM encrypted and never returned by the API.
 
@@ -122,6 +123,16 @@ Added 2026-12-22. Customers often write "address change korbo" or "M er bodle L 
 * On the customer's confirm, `applyOrderEdit` (`orderService.ts`) takes only the extra stock needed, changes the order in one database step **only if it is still pending**, then gives back stock no longer needed. If the owner confirmed it in the meantime, nothing changes, the stock is put back, and the chat goes to a human. The customer gets "✏️ অর্ডার নং X আপডেট করা হয়েছে" with the new details and total; the order gets `customerEditedAt`.
 * Not handled yet: if the AI forgets `replacesOrder`, the change looks like a new order (the customer still sees a normal 📋 review first). The `change` eval group watches for this.
 
+### Order status messages
+
+Added 2026-12-22. Before this, the customer never heard back after "📝 আপনার অর্ডারটি নেওয়া হয়েছে".
+
+* `PATCH …/orders/:orderId` calls `notifyOrderStatus` (`botEngine.ts`) after the status change. Fixed texts, no AI: confirmed "✅ আপনার অর্ডার নং X কনফার্ম করা হয়েছে…", shipped "🚚 … পাঠিয়ে দেওয়া হয়েছে…", delivered "📦 … ডেলিভারি হয়েছে…".
+* Nothing is sent for owner cancels (the owner should explain those personally), for playground orders, or for orders without a chat.
+* **24-hour rule**: Facebook lets a Page send normal messages only within 24 hours of the customer's last message. If the customer's last message is older, nothing is sent and the Orders page says "Customer not told … Please call them". Sending later updates needs Facebook's message tags / utility messages, which need checking against a real Page and App Review (roadmap).
+* The result is stored on the order (`customerNotice: { status, at, sent, reason }`) and shown under it. A failed send never blocks the status change.
+* The message goes through the same per-customer chain as incoming events and is saved with its message id, so Facebook's echo of it is recognised as the bot's and does not pause the bot like an owner reply would. It also appears in the Inbox and in the history the AI sees.
+
 ### Off-topic messages
 
 Goal: someone with no intention to buy can't keep the AI busy and use up the shop's quota (decided 2026-12-21).
@@ -163,7 +174,7 @@ Code lives in `backend/src`:
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -192,7 +203,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you", the AI-error flag and the off-topic strikes |
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
 | GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders |
-| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final (409 if it was cancelled meanwhile, e.g. by the customer) |
+| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final (409 if it was cancelled meanwhile, e.g. by the customer). Confirmed / shipped / delivered also message the customer on Messenger when allowed; the order's `customerNotice` says whether it was sent |
 | POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
 
 ### Environment Variables (backend `.env`)
@@ -298,6 +309,7 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses the first 10 products with photos. Beyond that: search / embeddings.
 * **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, COD fraud check.
 * **Usage limits & billing** per shop (AI replies per month), plus a per-shop daily AI cap and per-customer rate limits against quota abuse from many accounts.
+* **Status updates after 24 hours**: use Facebook's allowed message tags / utility templates so "shipped" can reach a customer who last wrote days ago. Needs checking against current Meta rules and App Review.
 * **Owner alerts**: push / email / Messenger alert when a chat needs the owner (handoff or AI error). Today the only signal is the Inbox badge.
 * **Privacy policy + data deletion callback** pages, required for App Review.
 * **Realtime inbox** (socket.io is already in the backend) instead of polling.
