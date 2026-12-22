@@ -18,7 +18,8 @@ This file is the running record of the product: what it does, how it works, how 
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox.
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
-* **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered, or cancelled).
+* **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered; or cancelled; or **returned** when the customer refused the parcel).
+* **Fake order guards**: at most 2 pending orders per chat (a third goes to the owner), a "returned" status that puts the stock back, and a phone history badge on every order ("new customer", or "⚠️ 2 other orders · 1 returned") so the owner can spot fake cash-on-delivery orders (see "Fake order guards").
 * **Status messages to the customer**: When the owner marks a Messenger order confirmed, shipped or delivered, the bot sends the customer a short fixed message (✅ / 🚚 / 📦 with the order number). The Orders page shows whether it was sent, or why not (see "Order status messages").
 * **Test Playground**: Chat with the bot as a customer (including photos) without Facebook. It uses exactly the same prompt and order logic as Messenger.
 * **Encrypted Page tokens**: Facebook Page access tokens are stored AES-256-GCM encrypted and never returned by the API.
@@ -123,6 +124,15 @@ Added 2026-12-22. Customers often write "address change korbo" or "M er bodle L 
 * On the customer's confirm, `applyOrderEdit` (`orderService.ts`) takes only the extra stock needed, changes the order in one database step **only if it is still pending**, then gives back stock no longer needed. If the owner confirmed it in the meantime, nothing changes, the stock is put back, and the chat goes to a human. The customer gets "✏️ অর্ডার নং X আপডেট করা হয়েছে" with the new details and total; the order gets `customerEditedAt`.
 * Not handled yet: if the AI forgets `replacesOrder`, the change looks like a new order (the customer still sees a normal 📋 review first). The `change` eval group watches for this.
 
+### Fake order guards
+
+Added 2026-12-22. Fake cash-on-delivery orders (the parcel is refused at the door) cost the shop the courier charge both ways, and a bot that takes orders makes them easier. The guards help the owner decide; the bot never accuses or blocks anyone.
+
+* **Pending limit**: a chat may have `MAX_PENDING_ORDERS` (2) orders waiting. A third new order is not reviewed or placed: the customer is told their orders (by code) are waiting for the shop, and the chat is handed to the owner. Changing or cancelling a waiting order still works.
+* **"returned" status**: the owner can mark a **shipped or delivered** order returned (the customer refused it or sent it back). One database step (`returnOrder`), the stock goes back, and like "cancelled" it is final (it can't be cancelled afterwards, so stock is never returned twice). Pending/confirmed orders are cancelled instead.
+* **Phone history**: the orders API adds `phoneHistory: { orders, delivered, cancelled, returned }` to each order, counting this shop's **other** orders from the same phone number (playground orders only against playground orders). The Orders page shows "new customer", or e.g. "2 other orders · 1 delivered", in red with ⚠️ when the number has a return or 2+ cancels.
+* Not built (decided 2026-12-22): blocking numbers, cross-shop/courier fraud checks, forcing advance payment. The shop's own business info decides advance payment.
+
 ### Order status messages
 
 Added 2026-12-22. Before this, the customer never heard back after "📝 আপনার অর্ডারটি নেওয়া হয়েছে".
@@ -182,7 +192,7 @@ Code lives in `backend/src`:
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -210,8 +220,8 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation |
 | PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you", the AI-error flag and the off-topic strikes |
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
-| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders |
-| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final (409 if it was cancelled meanwhile, e.g. by the customer). Confirmed / shipped / delivered also message the customer on Messenger when allowed; the order's `customerNotice` says whether it was sent |
+| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders, each with `phoneHistory` (the shop's other orders from that phone) |
+| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock, and so does `returned` (only from shipped/delivered); cancelled and returned are final (409 if it was cancelled meanwhile, e.g. by the customer). Confirmed / shipped / delivered also message the customer on Messenger when allowed; the order's `customerNotice` says whether it was sent |
 | POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
 
 ### Environment Variables (backend `.env`)
@@ -315,7 +325,7 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Send product photos** back to customers (needs publicly reachable image URLs).
 * **Durable queue**: processing is in-process. A restart during an AI call drops that reply, and the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.
 * **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses the first 10 products with photos. Beyond that: search / embeddings.
-* **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, COD fraud check.
+* **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, a cross-shop COD fraud check (our phone history only covers this shop).
 * **Usage limits & billing** per shop (AI replies per month), plus a per-shop daily AI cap and per-customer rate limits against quota abuse from many accounts.
 * **Status updates after 24 hours**: use Facebook's allowed message tags / utility templates so "shipped" can reach a customer who last wrote days ago. Needs checking against current Meta rules and App Review.
 * **Owner alerts**: push / email / Messenger alert when a chat needs the owner (handoff or AI error). Today the only signal is the Inbox badge.

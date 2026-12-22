@@ -5,6 +5,7 @@ import { PagebotProduct } from "../../models/pagebotProductModel";
 import {
   IPagebotOrder,
   IPagebotOrderItem,
+  FINAL_ORDER_STATUSES,
   PAGEBOT_ORDER_STATUSES,
   PagebotOrder,
 } from "../../models/pagebotOrderModel";
@@ -141,7 +142,7 @@ export async function createOrderFromAi(
     const recent = await PagebotOrder.findOne({
       shopId: shop._id,
       conversationId: opts.conversationId,
-      status: { $ne: "cancelled" }, // a customer who cancelled and orders again gets a new order
+      status: { $nin: FINAL_ORDER_STATUSES }, // a customer who cancelled and orders again gets a new order
       createdAt: { $gte: new Date(Date.now() - 10 * 60 * 1000) },
     }).sort({ createdAt: -1 });
     const key = (list: IPagebotOrderItem[]) =>
@@ -257,7 +258,7 @@ export async function cancelOrder(
   orderId: mongoose.Types.ObjectId | string,
   by: "owner" | "customer"
 ): Promise<IPagebotOrder | null> {
-  const allowed = by === "customer" ? ["pending"] : PAGEBOT_ORDER_STATUSES.filter((s) => s !== "cancelled");
+  const allowed = by === "customer" ? ["pending"] : PAGEBOT_ORDER_STATUSES.filter((s) => !FINAL_ORDER_STATUSES.includes(s));
   const order = await PagebotOrder.findOneAndUpdate(
     { _id: orderId, shopId, status: { $in: allowed } },
     { status: "cancelled", cancelledBy: by },
@@ -265,6 +266,55 @@ export async function cancelOrder(
   );
   if (order) await releaseStock(shopId, order.items);
   return order;
+}
+
+/**
+ * The owner marks a shipped (or delivered) order as returned: the customer refused it or sent it
+ * back. One database step, like cancelling, and the stock goes back. Returns null if not allowed.
+ */
+export async function returnOrder(
+  shopId: mongoose.Types.ObjectId,
+  orderId: mongoose.Types.ObjectId | string
+): Promise<IPagebotOrder | null> {
+  const order = await PagebotOrder.findOneAndUpdate(
+    { _id: orderId, shopId, status: { $in: ["shipped", "delivered"] } },
+    { status: "returned" },
+    { new: true }
+  );
+  if (order) await releaseStock(shopId, order.items);
+  return order;
+}
+
+/** This shop's other orders from the same phone number (test orders only count against test orders). */
+export type PhoneHistory = { orders: number; delivered: number; cancelled: number; returned: number };
+
+/**
+ * Adds `phoneHistory` to each order: what the shop's OTHER orders with the same phone number did.
+ * Many returned or cancelled orders from one number is the usual sign of fake orders; a new
+ * number has { orders: 0 }. The owner decides what to do; the bot never acts on it.
+ */
+export async function withPhoneHistory(shopId: mongoose.Types.ObjectId, orders: IPagebotOrder[]) {
+  const phones = [...new Set(orders.map((o) => o.phone).filter(Boolean))];
+  const groups: { _id: { phone: string; source: string; status: string }; n: number }[] = phones.length
+    ? await PagebotOrder.aggregate([
+        { $match: { shopId, phone: { $in: phones } } },
+        { $group: { _id: { phone: "$phone", source: "$source", status: "$status" }, n: { $sum: 1 } } },
+      ])
+    : [];
+  const count = (phone: string, source: string, status?: string) =>
+    groups
+      .filter((g) => g._id.phone === phone && g._id.source === source && (!status || g._id.status === status))
+      .reduce((sum, g) => sum + g.n, 0);
+  return orders.map((o) => {
+    const self = (status: string) => (o.status === status ? 1 : 0);
+    const phoneHistory: PhoneHistory = {
+      orders: count(o.phone, o.source) - 1,
+      delivered: count(o.phone, o.source, "delivered") - self("delivered"),
+      cancelled: count(o.phone, o.source, "cancelled") - self("cancelled"),
+      returned: count(o.phone, o.source, "returned") - self("returned"),
+    };
+    return { ...o.toObject(), phoneHistory };
+  });
 }
 
 function itemLines(items: IPagebotOrderItem[]): string[] {

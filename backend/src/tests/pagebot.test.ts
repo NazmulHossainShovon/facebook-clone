@@ -35,6 +35,7 @@ import {
   NO_ORDER_TO_CANCEL,
   OFF_TOPIC_REPLIES,
   AI_DOWN_REPLY,
+  MAX_PENDING_ORDERS,
   REVIEW_DROPPED,
   toEnglishDigits,
 } from "../services/pagebot/botEngine";
@@ -883,5 +884,83 @@ describe("price changes between the review and the confirm", () => {
     await confirm("p-2");
     expect(sentTo("p-2").at(-1)).toContain("মোট ছিল ৳560, এখন ৳580");
     expect(await ordersOf("p-2")).toHaveLength(0);
+  });
+});
+
+describe("fake order guards", () => {
+  const PAGE = "7777777777";
+  let shopId: mongoose.Types.ObjectId;
+  let productId: mongoose.Types.ObjectId;
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+  const event = (psid: string, text: string) => ({ ...customerEvent(psid, text), recipient: { id: PAGE } });
+  const auth = () => `Bearer ${generateToken(owner)}`;
+  const setStatus = (orderId: mongoose.Types.ObjectId, status: string) =>
+    request(app).patch(`/api/pagebot/shops/${shopId}/orders/${orderId}`).set("Authorization", auth()).send({ status });
+  const stock = async () => (await PagebotProduct.findById(productId))!.stock;
+  const draft = (psid: string, phone: string, quantity: number) => ({
+    customerName: psid,
+    phone,
+    address: "House 1, Road 1, Banani, Dhaka",
+    deliveryArea: "inside_dhaka" as const,
+    items: [{ productId: String(productId), quantity }],
+  });
+
+  async function placeOrder(psid: string, phone: string, quantity = 1) {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft(psid, phone, quantity) });
+    await enqueueMessagingEvent(PAGE, event(psid, "details") as any);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, confirmsOrder: true });
+    await enqueueMessagingEvent(PAGE, event(psid, "confirm") as any);
+    const conversation = await PagebotConversation.findOne({ shopId, psid });
+    return (await PagebotOrder.findOne({ shopId, conversationId: conversation!._id }).sort({ createdAt: -1 }))!;
+  }
+
+  beforeAll(async () => {
+    const shop = await PagebotShop.create({
+      ownerId: owner._id,
+      name: "Guard Shop",
+      fbPageId: PAGE,
+      fbPageAccessTokenEnc: encryptToken("page-token"),
+      deliveryChargeInsideDhaka: 60,
+      deliveryChargeOutsideDhaka: 120,
+    });
+    shopId = shop._id;
+    productId = (await PagebotProduct.create({ shopId, name: "Cap", price: 250, stock: 50 }))._id;
+  });
+
+  it(`takes no third order while ${MAX_PENDING_ORDERS} are pending in the chat, and hands it to the shop`, async () => {
+    await placeOrder("g-1", "01811111111", 1);
+    await placeOrder("g-1", "01811111111", 2);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft("g-1", "01811111111", 3) });
+    await enqueueMessagingEvent(PAGE, event("g-1", "ar ekta order") as any);
+    const reply = sentTo("g-1").at(-1)!;
+    expect(reply).toContain("2টি অর্ডার এখনো অপেক্ষায়");
+    expect(reply.startsWith("📋")).toBe(false);
+    const conversation = (await PagebotConversation.findOne({ shopId, psid: "g-1" }))!;
+    expect(conversation).toMatchObject({ needsHuman: true, botPaused: true, pendingOrder: null });
+    expect(await PagebotOrder.countDocuments({ shopId, conversationId: conversation._id })).toBe(2);
+  });
+
+  it("marks a shipped order returned, puts the stock back, and keeps it final", async () => {
+    const order = await placeOrder("g-2", "01822222222");
+    const before = await stock();
+    expect((await setStatus(order._id, "returned")).status).toBe(400); // pending: cancel instead
+    expect((await setStatus(order._id, "shipped")).status).toBe(200);
+    const returned = await setStatus(order._id, "returned");
+    expect(returned.status).toBe(200);
+    expect(returned.body.status).toBe("returned");
+    expect(await stock()).toBe(before + 1);
+    expect((await setStatus(order._id, "cancelled")).status).toBe(400); // no second stock return
+    expect((await setStatus(order._id, "delivered")).status).toBe(400);
+    expect(await stock()).toBe(before + 1);
+  });
+
+  it("shows each order what the shop's other orders from the same phone did", async () => {
+    await placeOrder("g-3", "01822222222"); // same phone as the returned order above
+    await placeOrder("g-4", "01833333333");
+    const res = await request(app).get(`/api/pagebot/shops/${shopId}/orders`).set("Authorization", auth());
+    const byName = (name: string) => res.body.find((o: any) => o.customerName === name);
+    expect(byName("g-3").phoneHistory).toEqual({ orders: 1, delivered: 0, cancelled: 0, returned: 1 });
+    expect(byName("g-2").phoneHistory).toEqual({ orders: 1, delivered: 0, cancelled: 0, returned: 0 });
+    expect(byName("g-4").phoneHistory).toEqual({ orders: 0, delivered: 0, cancelled: 0, returned: 0 });
   });
 });

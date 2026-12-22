@@ -45,8 +45,10 @@ export type Message = {
   createdAt: string;
 };
 
-export type OrderStatus = "pending" | "confirmed" | "shipped" | "delivered" | "cancelled";
-export const ORDER_STATUSES: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered", "cancelled"];
+export type OrderStatus = "pending" | "confirmed" | "shipped" | "delivered" | "returned" | "cancelled";
+export const ORDER_STATUSES: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered", "returned", "cancelled"];
+/** What the shop's other orders with the same phone number did (sent with each order by the API). */
+export type PhoneHistory = { orders: number; delivered: number; cancelled: number; returned: number };
 
 export type Order = {
   _id: string;
@@ -65,6 +67,7 @@ export type Order = {
   /** Who cancelled it, when cancelled. */
   cancelledBy?: "owner" | "customer";
   customerEditedAt?: string;
+  phoneHistory?: PhoneHistory;
   /** The last status update sent (or not) to the customer on Messenger. */
   customerNotice?: { status: OrderStatus; at: string; sent: boolean; reason?: string };
   createdAt: string;

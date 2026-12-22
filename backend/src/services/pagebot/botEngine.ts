@@ -94,7 +94,7 @@ export const NO_ORDER_TO_CANCEL =
   "এই চ্যাটে আপনার কোনো অর্ডার পাচ্ছি না। অন্য কোথাও অর্ডার করে থাকলে অর্ডার নং দিন, আমাদের টিম দেখে নেবে।";
 /** Sent when the customer drops the order they were reviewing (nothing was placed yet). */
 export const REVIEW_DROPPED = "ঠিক আছে, অর্ডারটি করা হয়নি। আর কিছু লাগলে জানাবেন।";
-const STATUS_BN: Record<string, string> = { confirmed: "কনফার্ম", shipped: "শিপ", delivered: "ডেলিভারি" };
+const STATUS_BN: Record<string, string> = { confirmed: "কনফার্ম", shipped: "শিপ", delivered: "ডেলিভারি", returned: "ফেরত" };
 
 export type TurnResult = {
   /** Messages to send to the customer, in order. */
@@ -225,6 +225,10 @@ export async function runAiTurn(
     await confirmEdit(shop, opts.pendingOrder, placed, result);
   } else if (ai.confirmsOrder && opts.pendingOrder && !changedDraft) {
     // Place exactly what the customer reviewed, not whatever the AI would retype now
+    if (tooManyPending(placed, result)) {
+      result.pendingOrder = null;
+      return result;
+    }
     const outcome = await createOrderFromAi(shop, opts.pendingOrder, opts);
     if (outcome.ok) {
       result.order = outcome.order;
@@ -240,6 +244,9 @@ export async function runAiTurn(
     }
   } else if (ai.orderDraft?.replacesOrder && changedDraft) {
     await reviewEdit(shop, ai.orderDraft, placed, result);
+  } else if (ai.orderDraft && changedDraft && tooManyPending(placed, result)) {
+    // A new order while this chat already has the maximum waiting: the shop looks first
+    result.pendingOrder = null;
   } else if (ai.orderDraft && changedDraft) {
     // All details collected: show them back from our own data and ask the customer to confirm.
     // The AI's text is dropped so it can't contradict the review.
@@ -261,6 +268,21 @@ export async function runAiTurn(
 
   if (result.handoff && !result.messages.length) result.messages.push(HANDOFF_FALLBACK);
   return result;
+}
+
+/** New orders a chat may have waiting at once. Stops someone using the bot to pile up fake orders. */
+export const MAX_PENDING_ORDERS = 2;
+
+/** True (and hands the chat to the shop) when the customer already has the maximum orders waiting. */
+function tooManyPending(placed: IPagebotOrder[], result: TurnResult): boolean {
+  const pending = placed.filter((o) => o.status === "pending");
+  if (pending.length < MAX_PENDING_ORDERS) return false;
+  handOff(
+    result,
+    `আপনার ${pending.length}টি অর্ডার এখনো অপেক্ষায় আছে (${pending.map((o) => o.code).join(", ")})। শপ থেকে আগে ওগুলো দেখে নেওয়া হবে, তারপর নতুন অর্ডার নেওয়া যাবে।`,
+    `new order refused: ${pending.length} orders already pending`
+  );
+  return true;
 }
 
 const cleanCode = (raw?: string) => (raw || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();

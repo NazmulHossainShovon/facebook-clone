@@ -6,7 +6,7 @@ import { isAuth } from "../utils";
 import { IPagebotShop, PagebotShop } from "../models/pagebotShopModel";
 import { PagebotProduct } from "../models/pagebotProductModel";
 import { PagebotConversation, PagebotMessage } from "../models/pagebotConversationModel";
-import { PAGEBOT_ORDER_STATUSES, PagebotOrder } from "../models/pagebotOrderModel";
+import { FINAL_ORDER_STATUSES, PAGEBOT_ORDER_STATUSES, PagebotOrder } from "../models/pagebotOrderModel";
 import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import {
   getPageInfo,
@@ -22,7 +22,7 @@ import {
   FbMessagingEvent,
 } from "../services/pagebot/botEngine";
 import { ChatTurn } from "../services/pagebot/aiResponder";
-import { cancelOrder } from "../services/pagebot/orderService";
+import { cancelOrder, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
 
 /**
@@ -385,7 +385,8 @@ shops.get(
   "/:shopId/orders",
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
-    res.json(await PagebotOrder.find({ shopId: req.shop!._id }).sort({ createdAt: -1 }).limit(200));
+    const orders = await PagebotOrder.find({ shopId: req.shop!._id }).sort({ createdAt: -1 }).limit(200);
+    res.json(await withPhoneHistory(req.shop!._id, orders));
   })
 );
 
@@ -404,25 +405,31 @@ shops.patch(
       res.status(404).json({ message: "Order not found" });
       return;
     }
-    if (order.status === "cancelled" && body.status !== "cancelled") {
-      res.status(400).json({ message: "A cancelled order cannot be reopened" });
-      return;
-    }
     if (order.status === body.status) {
       res.json(order);
+      return;
+    }
+    if (FINAL_ORDER_STATUSES.includes(order.status)) {
+      res.status(400).json({ message: `A ${order.status} order cannot be reopened` });
+      return;
+    }
+    if (body.status === "returned" && !["shipped", "delivered"].includes(order.status)) {
+      res.status(400).json({ message: "Only a shipped or delivered order can be marked returned. Cancel it instead." });
       return;
     }
     // One database step each, so a change can't race with a cancel (e.g. by the customer via the bot)
     const updated =
       body.status === "cancelled"
         ? await cancelOrder(req.shop!._id, order._id, "owner")
-        : await PagebotOrder.findOneAndUpdate(
-            { _id: order._id, shopId: req.shop!._id, status: { $ne: "cancelled" } },
-            { status: body.status },
-            { new: true }
-          );
+        : body.status === "returned"
+          ? await returnOrder(req.shop!._id, order._id)
+          : await PagebotOrder.findOneAndUpdate(
+              { _id: order._id, shopId: req.shop!._id, status: { $nin: FINAL_ORDER_STATUSES } },
+              { status: body.status },
+              { new: true }
+            );
     if (!updated) {
-      res.status(409).json({ message: "The order was just cancelled. Refresh the page." });
+      res.status(409).json({ message: "The order was just cancelled or changed. Refresh the page." });
       return;
     }
     // Tell the customer on Messenger (confirmed / shipped / delivered). A failure never blocks the status change.
@@ -432,7 +439,7 @@ shops.patch(
     } catch (error: any) {
       console.error("[pagebot] order notice failed:", error?.message);
     }
-    res.json(updated);
+    res.json((await withPhoneHistory(req.shop!._id, [updated]))[0]);
   })
 );
 

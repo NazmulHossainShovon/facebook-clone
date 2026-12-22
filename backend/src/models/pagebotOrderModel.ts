@@ -5,9 +5,13 @@ export const PAGEBOT_ORDER_STATUSES = [
   "confirmed",
   "shipped",
   "delivered",
+  /** The customer refused the parcel at the door (or sent it back): the usual sign of a fake order. */
+  "returned",
   "cancelled",
 ] as const;
 export type PagebotOrderStatus = (typeof PAGEBOT_ORDER_STATUSES)[number];
+/** Statuses an order never leaves (its stock is already back on the shelf). */
+export const FINAL_ORDER_STATUSES: PagebotOrderStatus[] = ["cancelled", "returned"];
 
 export interface IPagebotOrderItem {
   productId: mongoose.Types.ObjectId;
@@ -89,5 +93,6 @@ const pagebotOrderSchema = new Schema<IPagebotOrder>(
 );
 pagebotOrderSchema.index({ shopId: 1, createdAt: -1 });
 pagebotOrderSchema.index({ shopId: 1, code: 1 }, { unique: true });
+pagebotOrderSchema.index({ shopId: 1, phone: 1 }); // phone history on the Orders page
 
 export const PagebotOrder = mongoose.model<IPagebotOrder>("PagebotOrder", pagebotOrderSchema);
