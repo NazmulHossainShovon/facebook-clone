@@ -3,7 +3,7 @@
  * runAiTurn the Messenger webhook and playground use, and prints a pass rate per case.
  *
  *   npm run eval:pagebot                    all cases, once (~32 Gemini requests)
- *   npm run eval:pagebot -- orders          one group (language | facts | handoff | orders | cancel | offtopic)
+ *   npm run eval:pagebot -- orders          one group (language | facts | handoff | orders | cancel | change | offtopic)
  *   npm run eval:pagebot -- order-two-items one case by id (several names allowed)
  *   npm run eval:pagebot -- --repeat 3      run each case 3 times, for flaky behaviour
  *   npm run eval:pagebot -- --list          list cases and request counts, call nothing

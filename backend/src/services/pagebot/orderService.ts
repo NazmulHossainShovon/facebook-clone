@@ -75,7 +75,9 @@ export type CheckedOrder = {
  */
 export async function checkOrder(
   shop: IPagebotShop,
-  input: AiOrder
+  input: AiOrder,
+  /** When changing a placed order: its items, whose reserved stock counts as available again. */
+  freedItems: IPagebotOrderItem[] = []
 ): Promise<{ ok: true; order: CheckedOrder } | { ok: false; reason: string }> {
   const customerName = (input.customerName || "").trim();
   if (!customerName) return { ok: false, reason: "আপনার নামটা বলুন" };
@@ -97,7 +99,10 @@ export async function checkOrder(
     if (size === false) return { ok: false, reason: `${product.name} এর সাইজ বলুন (${product.sizes.join(", ")})` };
     const color = pick(item.color, product.colors);
     if (color === false) return { ok: false, reason: `${product.name} এর কালার বলুন (${product.colors.join(", ")})` };
-    if (product.stock < quantity) return { ok: false, reason: `${product.name} এই পরিমাণে স্টকে নেই` };
+    const freed = freedItems
+      .filter((i) => String(i.productId) === String(product._id))
+      .reduce((sum, i) => sum + i.quantity, 0);
+    if (product.stock + freed < quantity) return { ok: false, reason: `${product.name} এই পরিমাণে স্টকে নেই` };
     items.push({ productId: product._id, name: product.name, size, color, quantity, unitPrice: product.price });
   }
   if (!items.length) return { ok: false, reason: "অর্ডারে কোনো প্রোডাক্ট নেই" };
@@ -180,6 +185,61 @@ export async function createOrderFromAi(
   throw new Error("Could not allocate an order code");
 }
 
+export type EditOutcome =
+  | { ok: true; order: IPagebotOrder }
+  | { ok: false; reason: string; notPending?: boolean };
+
+/**
+ * Changes a pending order to what the customer reviewed. Stock moves only by the difference
+ * (e.g. M → L gives one M back and takes one L). The status check and the change are one database
+ * step, so if the shop confirmed the order in the meantime nothing changes and the stock is put back.
+ */
+export async function applyOrderEdit(
+  shop: IPagebotShop,
+  current: IPagebotOrder,
+  input: AiOrder
+): Promise<EditOutcome> {
+  const checked = await checkOrder(shop, input, current.items);
+  if (!checked.ok) return checked;
+
+  // Net stock change per product: positive = we need more, negative = we give some back
+  const need = new Map<string, number>();
+  for (const i of checked.order.items) need.set(String(i.productId), (need.get(String(i.productId)) ?? 0) + i.quantity);
+  for (const i of current.items) need.set(String(i.productId), (need.get(String(i.productId)) ?? 0) - i.quantity);
+
+  const taken: [string, number][] = [];
+  const undo = async () => {
+    for (const [id, qty] of taken) await PagebotProduct.updateOne({ _id: id, shopId: shop._id }, { $inc: { stock: qty } });
+  };
+  for (const [id, qty] of need) {
+    if (qty <= 0) continue;
+    const updated = await PagebotProduct.findOneAndUpdate(
+      { _id: id, shopId: shop._id, stock: { $gte: qty } },
+      { $inc: { stock: -qty } }
+    );
+    if (!updated) {
+      await undo();
+      const name = checked.order.items.find((i) => String(i.productId) === id)?.name ?? "একটা প্রোডাক্ট";
+      return { ok: false, reason: `${name} এই পরিমাণে স্টকে নেই` };
+    }
+    taken.push([id, qty]);
+  }
+
+  const order = await PagebotOrder.findOneAndUpdate(
+    { _id: current._id, shopId: shop._id, status: "pending" },
+    { ...checked.order, customerEditedAt: new Date() },
+    { new: true }
+  );
+  if (!order) {
+    await undo();
+    return { ok: false, reason: "অর্ডারটি এর মধ্যে শপ থেকে প্রসেস করা শুরু হয়েছে", notPending: true };
+  }
+  for (const [id, qty] of need) {
+    if (qty < 0) await PagebotProduct.updateOne({ _id: id, shopId: shop._id }, { $inc: { stock: -qty } });
+  }
+  return { ok: true, order };
+}
+
 export async function releaseStock(shopId: mongoose.Types.ObjectId, items: IPagebotOrderItem[]) {
   for (const item of items) {
     await PagebotProduct.updateOne({ _id: item.productId, shopId }, { $inc: { stock: item.quantity } });
@@ -214,10 +274,13 @@ function itemLines(items: IPagebotOrderItem[]): string[] {
   });
 }
 
-/** Shown before the order is placed. The AI is told this message starts with 📋. */
-export function reviewMessage(order: CheckedOrder): string {
+/**
+ * Shown before the order is placed (or, with editingCode, before a placed order is changed).
+ * The AI is told this message starts with 📋.
+ */
+export function reviewMessage(order: CheckedOrder, editingCode?: string): string {
   return [
-    "📋 অর্ডারের তথ্যগুলো একবার মিলিয়ে নিন:",
+    editingCode ? `📋 অর্ডার নং ${editingCode} বদলে এরকম হবে, একবার মিলিয়ে নিন:` : "📋 অর্ডারের তথ্যগুলো একবার মিলিয়ে নিন:",
     `নাম: ${order.customerName}`,
     `ফোন: ${order.phone}`,
     `ঠিকানা: ${order.address}`,
@@ -239,6 +302,17 @@ export function orderSummary(order: IPagebotOrder): string {
     `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
     `মোট: ৳${order.total}`,
     `শপ থেকে অর্ডারটি চেক করে কনফার্ম করা হবে। ফোন: ${order.phone}`,
+  ].join("\n");
+}
+
+export function editedMessage(order: IPagebotOrder): string {
+  return [
+    `✏️ অর্ডার নং ${order.code} আপডেট করা হয়েছে।`,
+    `নাম: ${order.customerName}, ফোন: ${order.phone}`,
+    `ঠিকানা: ${order.address}`,
+    ...itemLines(order.items),
+    `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
+    `মোট: ৳${order.total}`,
   ].join("\n");
 }
 

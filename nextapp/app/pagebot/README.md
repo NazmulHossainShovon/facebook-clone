@@ -12,6 +12,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
 * **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order.
 * **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
+* **Customer changes**: While an order is still **pending**, the customer can change it in the chat (address, phone, name, size, color, quantity, add or remove a product). The bot shows the new version for review (📋 "অর্ডার নং X বদলে এরকম হবে") and code changes the order on "কনফার্ম", moving stock only by the difference; the Orders page shows "changed by customer". Confirmed/shipped orders go to a human (see "How order changes work").
 * **Off-topic limit**: Messages clearly unrelated to the shop (poems, homework, spam) get fixed replies from code: a nudge, then a warning, and on the 3rd in a row the bot stops for that customer and never calls the AI for them again, so nobody can burn the shop's AI quota. The owner sees "bot stopped: off-topic" in the Inbox and can resume it (see "Off-topic messages").
 * **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
@@ -111,6 +112,16 @@ The AI only spots the wish to cancel (`cancel.action = "request"`); code does th
 * The AI may never say an order is cancelled: if its reply claims it (`claimsCancelled`), the code starts the flow above instead of sending that text.
 * Owner and customer cancels share `cancelOrder` (orderService.ts), so two cancels at once can't return the stock twice. A customer who cancels and orders the same thing again gets a new order (the 10-minute repeat check skips cancelled orders).
 
+### How order changes work
+
+Added 2026-12-22. Customers often write "address change korbo" or "M er bodle L diben" after ordering.
+
+* The AI sees the full details of this customer's **pending** orders (items with the same `P1` ids as the catalog, name, phone, address, area) in rule 10 of the prompt; other orders only by code and status.
+* To change one, the AI fills the normal `orderDraft` with the **complete new order** and sets `orderDraft.replacesOrder` to the order's code. There is no new top-level schema field, because adding top-level fields made the fast model drop `orderDraft` before (see above).
+* Code (`reviewEdit` in `botEngine.ts`) finds the order in this chat: unknown code or not pending → handed to a human ("এর মধ্যে কনফার্ম হয়ে গেছে…"), cancelled → says so. Otherwise it checks the new version like a new order, counting the stock this order already holds as available (so changing the address of an order holding the last piece works), and sends a 📋 review headed "অর্ডার নং X বদলে এরকম হবে". The draft (with `replacesOrder`) is remembered as `pendingOrder`, exactly like a new order's review.
+* On the customer's confirm, `applyOrderEdit` (`orderService.ts`) takes only the extra stock needed, changes the order in one database step **only if it is still pending**, then gives back stock no longer needed. If the owner confirmed it in the meantime, nothing changes, the stock is put back, and the chat goes to a human. The customer gets "✏️ অর্ডার নং X আপডেট করা হয়েছে" with the new details and total; the order gets `customerEditedAt`.
+* Not handled yet: if the AI forgets `replacesOrder`, the change looks like a new order (the customer still sees a normal 📋 review first). The `change` eval group watches for this.
+
 ### Off-topic messages
 
 Goal: someone with no intention to buy can't keep the AI busy and use up the shop's quota (decided 2026-12-21).
@@ -152,7 +163,7 @@ Code lives in `backend/src`:
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, off-topic limit |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -265,15 +276,15 @@ Two kinds of tests, on purpose:
 ```bash
 cd backend
 npm run eval:pagebot -- --list          # cases and request counts, calls nothing
-npm run eval:pagebot                    # all 28 cases once (~56 requests)
-npm run eval:pagebot -- orders          # one group: language | facts | handoff | orders | cancel | offtopic
+npm run eval:pagebot                    # all 31 cases once (~71 requests)
+npm run eval:pagebot -- orders          # one group: language | facts | handoff | orders | cancel | change | offtopic
 npm run eval:pagebot -- order-two-items # one case by id
 npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky behaviour
 ```
 
 * Files: `backend/src/evals/pagebot/` (`cases.ts` the conversations, `checks.ts` the checks, `run.ts` the runner).
 * Each conversation runs through the same `runAiTurn` as Messenger and the playground, against a fresh demo shop in a throwaway database (`pagebot_eval` on the `MONGODB_URI` server, dropped at the end; the runner refuses any database whose name doesn't start with `pagebot_eval`).
-* Every check is plain code, no AI judging the AI: Bangla letters, English digits, no markdown, every ৳ amount exists in the shop data, handoff yes/no, review shown, the saved order's total/phone/items, the AI never saying "order confirmed", the ❌ cancel question and whether the order ended up cancelled, the off-topic count and the bot stopping.
+* Every check is plain code, no AI judging the AI: Bangla letters, English digits, no markdown, every ৳ amount exists in the shop data, handoff yes/no, review shown, the saved order's total/phone/items, the AI never saying "order confirmed", the ❌ cancel question and whether the order ended up cancelled, the change review and whether the one order was changed (not a second one made), the off-topic count and the bot stopping.
 * Quota: it prints the request count first, runs one request at a time with a 4 s pause (`--delay` to change) to stay under the free tier's per-minute limit, and reports how many requests it really made (retries included). Set `PAGEBOT_EVAL_GEMINI_API_KEY` to a key from a separate Google project to keep evals off the live bot's daily quota.
 * A JSON report with every transcript goes to `backend/eval-results/` (git-ignored), to compare runs before and after a change.
 * Exit code is 1 if any run failed, 2 if the runner itself broke.

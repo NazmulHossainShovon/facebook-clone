@@ -30,6 +30,8 @@ const SYSTEM_PREFIXES = [
   "কোন অর্ডারটি বাতিল",
   "এই চ্যাটে",
   "ঠিক আছে, অর্ডারটি করা হয়নি",
+  // change flow
+  "✏️",
   ...OFF_TOPIC_REPLIES,
 ];
 export const isSystemMessage = (m: string) => SYSTEM_PREFIXES.some((p) => m.startsWith(p));
@@ -150,6 +152,35 @@ export const orderCancelled = (expected: boolean): Check => ({
     if (orders.length !== 1) return `expected 1 order, found ${orders.length}`;
     const cancelled = orders[0].status === "cancelled" && orders[0].cancelledBy === "customer";
     return cancelled === expected ? null : `order status is ${orders[0].status}`;
+  },
+});
+
+/** The system showed a review of a change to a placed order ("📋 অর্ডার নং X বদলে …"). */
+export const changeReviewShown: Check = {
+  name: "shows the change for review",
+  run: ({ result }) => (result.messages.some((m) => m.startsWith("📋 অর্ডার নং")) ? null : "no 📋 change review"),
+};
+
+/** The only order was changed by the customer (no second order made) and now matches. */
+export const orderChanged = (expect: {
+  total?: number;
+  address?: RegExp;
+  items?: { name: string; size?: string; quantity?: number }[];
+}): Check => ({
+  name: "changes the placed order",
+  run: ({ orders }) => {
+    if (orders.length !== 1) return `expected 1 order, found ${orders.length}`;
+    const o = orders[0];
+    if (!o.customerEditedAt) return "order was not changed";
+    if (expect.total !== undefined && o.total !== expect.total) return `total ৳${o.total}, expected ৳${expect.total}`;
+    if (expect.address && !expect.address.test(o.address)) return `address "${o.address}"`;
+    for (const want of expect.items || []) {
+      const got = o.items.find((i) => i.name === want.name);
+      if (!got) return `missing item ${want.name}`;
+      if (want.size && got.size !== want.size) return `${want.name} size ${got.size}, expected ${want.size}`;
+      if (want.quantity && got.quantity !== want.quantity) return `${want.name} qty ${got.quantity}, expected ${want.quantity}`;
+    }
+    return null;
   },
 });
 

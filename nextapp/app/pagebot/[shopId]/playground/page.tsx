@@ -12,6 +12,7 @@ type Turn = {
   imageDataUrl?: string;
   orderCode?: string;
   cancelledCode?: string;
+  editedCode?: string;
   handoff?: boolean;
 };
 
@@ -134,6 +135,7 @@ export default function Playground() {
         text: m,
         orderCode: i === messages.length - 1 ? res.data.order?.code : undefined,
         cancelledCode: i === messages.length - 1 ? res.data.cancelledOrder?.code : undefined,
+        editedCode: i === messages.length - 1 ? res.data.editedOrder?.code : undefined,
         handoff: i === messages.length - 1 ? res.data.handoff : undefined,
       }));
       added = replies.length;
@@ -218,6 +220,13 @@ export default function Playground() {
               <div className="mt-1 text-xs">
                 <Link href={`/pagebot/${shopId}/orders`} className="underline">
                   Order #{t.cancelledCode} cancelled by customer → Orders
+                </Link>
+              </div>
+            ) : null}
+            {t.editedCode ? (
+              <div className="mt-1 text-xs">
+                <Link href={`/pagebot/${shopId}/orders`} className="underline">
+                  Order #{t.editedCode} changed by customer → Orders
                 </Link>
               </div>
             ) : null}

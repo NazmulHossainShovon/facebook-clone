@@ -77,6 +77,14 @@ export default function Orders() {
                   {o.status === "cancelled" && o.cancelledBy === "customer" ? "cancelled by customer" : o.status}
                 </span>
                 {o.source === "playground" ? <span className="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">test</span> : null}
+                {o.customerEditedAt ? (
+                  <span
+                    className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800"
+                    title={`Changed by the customer in the chat on ${new Date(o.customerEditedAt).toLocaleString()}`}
+                  >
+                    changed by customer
+                  </span>
+                ) : null}
               </div>
               <div className="text-xs text-gray-500">{new Date(o.createdAt).toLocaleString()}</div>
             </div>

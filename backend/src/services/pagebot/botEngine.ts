@@ -9,11 +9,13 @@ import {
 } from "../../models/pagebotConversationModel";
 import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply } from "./aiResponder";
 import {
+  applyOrderEdit,
   cancelledMessage,
   cancelOrder,
   cancelQuestion,
   checkOrder,
   createOrderFromAi,
+  editedMessage,
   orderSummary,
   reviewMessage,
   sameOrder,
@@ -104,6 +106,8 @@ export type TurnResult = {
   pendingOrder: AiOrder | null;
   /** The order cancelled by the customer this turn, if any. */
   cancelledOrder?: IPagebotOrder;
+  /** The placed order the customer changed this turn, if any. */
+  editedOrder?: IPagebotOrder;
   /** Id of the order the bot just asked "cancel this?" about (null = none). Lasts one turn. */
   pendingCancel: string | null;
   /** Off-topic messages in a row after this turn (0 once the customer talks about shopping). */
@@ -147,8 +151,27 @@ export async function runAiTurn(
     shop,
     products,
     history,
-    placed.slice(0, 5).map((o) => ({ code: o.code, status: o.status }))
+    placed.slice(0, 5).map((o) => ({
+      code: o.code,
+      status: o.status,
+      // Full details only for orders the customer may still change
+      details:
+        o.status === "pending"
+          ? {
+              customerName: o.customerName,
+              phone: o.phone,
+              address: o.address,
+              deliveryArea: o.deliveryArea,
+              note: o.note,
+              items: o.items.map((i) => ({ productId: String(i.productId), size: i.size, color: i.color, quantity: i.quantity })),
+            }
+          : undefined,
+    }))
   );
+  if (ai.orderDraft) {
+    const code = cleanCode(ai.orderDraft.replacesOrder);
+    ai.orderDraft = { ...ai.orderDraft, replacesOrder: code || undefined };
+  }
   ai.reply = normalizeBangla(toEnglishDigits(ai.reply));
   const result: TurnResult = {
     messages: [],
@@ -195,6 +218,9 @@ export async function runAiTurn(
     // A cancel request, a "yes" to a question we no longer remember, or the AI claiming a cancel
     // it can't do: start from the top, so the customer sees exactly which order and confirms it
     startCancel(ai, placed, opts, result);
+  } else if (ai.confirmsOrder && opts.pendingOrder?.replacesOrder && !changedDraft) {
+    // The customer confirmed a change to a placed order: code applies exactly what was reviewed
+    await confirmEdit(shop, opts.pendingOrder, placed, result);
   } else if (ai.confirmsOrder && opts.pendingOrder && !changedDraft) {
     // Place exactly what the customer reviewed, not whatever the AI would retype now
     const outcome = await createOrderFromAi(shop, opts.pendingOrder, opts);
@@ -210,6 +236,8 @@ export async function runAiTurn(
       // The AI's own text probably says "order placed": don't send it
       result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
     }
+  } else if (ai.orderDraft?.replacesOrder && changedDraft) {
+    await reviewEdit(shop, ai.orderDraft, placed, result);
   } else if (ai.orderDraft && changedDraft) {
     // All details collected: show them back from our own data and ask the customer to confirm.
     // The AI's text is dropped so it can't contradict the review.
@@ -231,6 +259,60 @@ export async function runAiTurn(
 
   if (result.handoff && !result.messages.length) result.messages.push(HANDOFF_FALLBACK);
   return result;
+}
+
+const cleanCode = (raw?: string) => (raw || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+
+/** Finds the placed order a change is about. Hands off when it can't be changed here. */
+function editTarget(code: string, placed: IPagebotOrder[], result: TurnResult): IPagebotOrder | undefined {
+  const target = placed.find((o) => o.code === code);
+  if (!target) {
+    handOff(result, `অর্ডার নং ${code} এই চ্যাটে খুঁজে পাচ্ছি না।`, "change: unknown order code");
+    return undefined;
+  }
+  if (target.status === "cancelled") {
+    result.messages.push(`অর্ডার নং ${code} আগেই বাতিল করা হয়েছে। নতুন করে অর্ডার করতে চাইলে জানান।`);
+    return undefined;
+  }
+  if (target.status !== "pending") {
+    handOff(
+      result,
+      `অর্ডার নং ${code} এর মধ্যে ${STATUS_BN[target.status] ?? target.status} হয়ে গেছে, তাই এখান থেকে বদলানো যাচ্ছে না।`,
+      `customer wants to change ${target.status} order ${code}`
+    );
+    return undefined;
+  }
+  return target;
+}
+
+/** The customer asked to change a placed order: show the new version for review. */
+async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
+  result.pendingOrder = null;
+  const target = editTarget(draft.replacesOrder!, placed, result);
+  if (!target) return;
+  const checked = await checkOrder(shop, draft, target.items);
+  if (!checked.ok) {
+    result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+    return;
+  }
+  result.messages.push(reviewMessage(checked.order, target.code));
+  result.pendingOrder = draft;
+}
+
+/** The customer confirmed the reviewed change: apply it if the order is still pending. */
+async function confirmEdit(shop: IPagebotShop, reviewed: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
+  result.pendingOrder = null;
+  const target = editTarget(reviewed.replacesOrder!, placed, result);
+  if (!target) return;
+  const outcome = await applyOrderEdit(shop, target, reviewed);
+  if (outcome.ok) {
+    result.editedOrder = outcome.order;
+    result.messages.push(editedMessage(outcome.order));
+  } else if (outcome.notPending) {
+    handOff(result, `দুঃখিত, অর্ডার নং ${target.code} এর মধ্যে শপ থেকে প্রসেস করা শুরু হয়েছে, তাই বদলানো যায়নি।`, `change came too late for ${target.code}`);
+  } else {
+    result.messages.push(`দুঃখিত, অর্ডারটা বদলানো যায়নি: ${outcome.reason}।`);
+  }
 }
 
 /** Messenger: the orders of this conversation. Playground: the orders created in this test chat. */

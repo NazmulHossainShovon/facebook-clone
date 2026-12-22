@@ -64,6 +64,7 @@ export type Order = {
   status: OrderStatus;
   /** Who cancelled it, when cancelled. */
   cancelledBy?: "owner" | "customer";
+  customerEditedAt?: string;
   createdAt: string;
 };
 

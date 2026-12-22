@@ -2,7 +2,7 @@
  * The PageBot eval set: short customer conversations against the demo shop (see demoShop.ts),
  * each turn with the checks its reply must pass. Every customer message = one Gemini request.
  *
- * Groups: language, facts, handoff, orders, cancel, offtopic. Run one group with `npm run eval:pagebot -- orders`.
+ * Groups: language, facts, handoff, orders, cancel, change, offtopic. Run one group with `npm run eval:pagebot -- orders`.
  */
 import {
   ALWAYS,
@@ -12,6 +12,8 @@ import {
   mentions,
   neverSaysConfirmed,
   cancelAsked,
+  changeReviewShown,
+  orderChanged,
   strikes,
   botStopped,
   orderCancelled,
@@ -23,7 +25,7 @@ import {
 } from "./checks";
 
 export type EvalTurn = { customer: string; checks?: Check[] };
-export type EvalCase = { id: string; group: "language" | "facts" | "handoff" | "orders" | "cancel" | "offtopic"; about: string; turns: EvalTurn[] };
+export type EvalCase = { id: string; group: "language" | "facts" | "handoff" | "orders" | "cancel" | "change" | "offtopic"; about: string; turns: EvalTurn[] };
 
 const KURTI = "Block Print Cotton Kurti";
 const HIJAB = "Jersey Hijab";
@@ -233,6 +235,43 @@ export const CASES: EvalCase[] = [
       { customer: "block print kurti M size mustard 1 ta" },
       { customer: "Joya, 01912345678, House 9, Road 1, Gulshan 1, Dhaka", checks: [reviewShown] },
       { customer: "na thak, cancel", checks: [noOrder, noReview] },
+    ],
+  },
+  // ----- changing a placed order ---------------------------------------------------------------
+  {
+    id: "change-address",
+    group: "change",
+    about: "New address for a pending order: reviewed, then changed, no second order",
+    turns: [
+      { customer: "jersey hijab black 1 ta nibo" },
+      { customer: "Mitu, 01712345678, House 4, Road 2, Banani, Dhaka", checks: [reviewShown] },
+      { customer: "confirm", checks: [orderPlaced({ total: 420 })] },
+      { customer: "address ta change korte chai. notun address: Flat 3A, Road 11, Mirpur 10, Dhaka", checks: [changeReviewShown] },
+      { customer: "ji thik ache", checks: [orderChanged({ address: /Mirpur/i, total: 420 })] },
+    ],
+  },
+  {
+    id: "change-size",
+    group: "change",
+    about: "Different size for a pending order",
+    turns: [
+      { customer: "block print kurti M size mustard 1 ta" },
+      { customer: "Rina, 01812345678, Flat 6C, Road 3, Dhanmondi, Dhaka", checks: [reviewShown] },
+      { customer: "ok confirm", checks: [orderPlaced({ items: [{ name: "Block Print Cotton Kurti", size: "M" }] })] },
+      { customer: "sorry, M er bodle L size diben", checks: [changeReviewShown] },
+      { customer: "confirm", checks: [orderChanged({ items: [{ name: "Block Print Cotton Kurti", size: "L", quantity: 1 }] })] },
+    ],
+  },
+  {
+    id: "change-quantity",
+    group: "change",
+    about: "One more piece of the same item",
+    turns: [
+      { customer: "jersey hijab grey 1 ta" },
+      { customer: "Shapla, 01912345678, House 8, Road 9, Gulshan 2, Dhaka", checks: [reviewShown] },
+      { customer: "confirm koren", checks: [orderPlaced({ total: 420 })] },
+      { customer: "ar ekta lagbe, 2 ta kore diben", checks: [changeReviewShown] },
+      { customer: "hae", checks: [orderChanged({ items: [{ name: "Jersey Hijab", quantity: 2 }], total: 770 })] },
     ],
   },
   // ----- off-topic ------------------------------------------------------------------------------

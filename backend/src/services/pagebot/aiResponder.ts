@@ -37,6 +37,8 @@ export type AiOrder = {
   deliveryArea: "inside_dhaka" | "outside_dhaka";
   note?: string;
   items: AiOrderItem[];
+  /** Set when this is a change to an order already placed: that order's code. */
+  replacesOrder?: string;
 };
 
 export type AiResult = {
@@ -57,8 +59,8 @@ export type AiResult = {
   offTopic?: boolean;
 };
 
-/** An order this customer already placed, as the AI sees it. */
-export type PlacedOrder = { code: string; status: string };
+/** An order this customer already placed, as the AI sees it (full details only while it is pending). */
+export type PlacedOrder = { code: string; status: string; details?: Omit<AiOrder, "replacesOrder"> };
 
 const ORDER_FIELDS = {
   type: "OBJECT",
@@ -69,6 +71,10 @@ const ORDER_FIELDS = {
     address: { type: "STRING" },
     deliveryArea: { type: "STRING", enum: ["inside_dhaka", "outside_dhaka"] },
     note: { type: "STRING" },
+    replacesOrder: {
+      type: "STRING",
+      description: "Only when this draft changes an order already placed: that order's code. Otherwise leave it out.",
+    },
     items: {
       type: "ARRAY",
       items: {
@@ -155,6 +161,17 @@ function productLine(p: IPagebotProduct, index: number): string {
   return "- " + bits.filter(Boolean).join(" | ");
 }
 
+/** A pending order's details for rule 10, with the same short product ids as the catalog. */
+function placedOrderLine(o: PlacedOrder, products: IPagebotProduct[]): string {
+  const d = o.details!;
+  const items = d.items.map((i) => {
+    const index = products.findIndex((p) => String(p._id) === String(i.productId));
+    const variant = [i.size && `size=${i.size}`, i.color && `color=${i.color}`].filter(Boolean).join(" ");
+    return `${index >= 0 ? shortId(index) : "?"}${variant ? ` ${variant}` : ""} ×${i.quantity}`;
+  });
+  return `- ${o.code}: items ${items.join(", ")} | name ${d.customerName} | phone ${d.phone} | address ${d.address} | ${d.deliveryArea}${d.note ? ` | note ${d.note}` : ""}`;
+}
+
 export function buildSystemPrompt(
   shop: IPagebotShop,
   products: IPagebotProduct[],
@@ -183,13 +200,15 @@ ${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
 RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
 2. If the customer sends a photo, compare it with the catalog (product photos may be attached, labelled with their id). If you are not sure which product it is, ask, or hand off. Never guess a price for an unknown item.
-3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem (but a request to cancel an order follows rule 7 instead), wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
+3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem (but a request to cancel an order follows rule 7, and a change to an order follows rule 10), wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
 4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Ask only for what is still missing. Never choose a size, color or quantity for the customer: if they have not said it, ask (quantity may default to 1 only if they clearly want one piece). As soon as the customer has given all of it, fill "orderDraft". The system then sends the customer a review of their details, prices and total (a message starting with 📋) and asks them to confirm, so do not write your own summary or ask for confirmation yourself. If the customer changes a detail after a review, fill "orderDraft" again with the new details.
 5. Set "confirmsOrder" to true ONLY in the turn where the customer clearly confirms the latest 📋 review (e.g. "yes", "confirm", "ji", "ok order koren"); the system then places exactly the reviewed order. In all other turns it must be false. In "orderDraft" use the exact product ids from the catalog. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
 6. Payment is cash on delivery unless the business information says otherwise.
 7. Cancelling: when the customer asks to cancel an order, set "cancel" to {"action": "request"} (add "orderCode" if they named one, including when they answer which order to cancel). The system then checks the order and asks the customer to confirm (a message starting with ❌), or passes it to the team. When the customer says yes to that ❌ question, set "cancel" to {"action": "confirm"}; the system cancels the order itself. If they say they do not want to cancel, leave "cancel" null. Never say an order is cancelled yourself, and never ask for the cancel confirmation yourself.
 8. Off-topic: set "offTopic" to true only when the customer's latest message is clearly unrelated to this shop (poems, jokes, homework, politics, general knowledge, random spam). The system then sends its own short reply. Greetings, small talk ("kemon achen"), thanks, complaints, and anything about products, photos, prices, orders, delivery, payment, exchange or the shop are never off-topic. When unsure, it is not off-topic.
-${placedOrders.length ? `9. Orders already placed in this conversation: ${placedOrders.map((o) => `${o.code} (${o.status})`).join(", ")}. Do not place them again; only create a new order if the customer asks for something new.` : ""}
+${placedOrders.length ? `9. Orders already placed in this conversation: ${placedOrders.map((o) => `${o.code} (${o.status})`).join(", ")}. Do not place them again; only create a new order if the customer asks for something new.
+10. Changing a placed order: when the customer wants to change an order above (address, phone, name, size, color, quantity, or add/remove a product), fill "orderDraft" with the COMPLETE new order: start from that order's details below, apply only the change, and set "replacesOrder" to its code. The system checks it, shows a review (📋) and changes the order after the customer confirms (the confirm works like rule 5). Only pending orders can be changed here, and their details are listed below; for any other order set handoff=true and say the team will help. Never say an order was changed yourself.
+${placedOrders.filter((o) => o.details).map((o) => placedOrderLine(o, products)).join("\n")}` : ""}
 
 Messages marked [Shop owner] were written by a human from the shop. Stay consistent with them.`;
 }
