@@ -218,6 +218,8 @@ export async function runAiTurn(
     // A cancel request, a "yes" to a question we no longer remember, or the AI claiming a cancel
     // it can't do: start from the top, so the customer sees exactly which order and confirms it
     startCancel(ai, placed, opts, result);
+  } else if (ai.confirmsOrder && opts.pendingOrder && !changedDraft && (await priceChanged(shop, opts.pendingOrder, placed, result))) {
+    // The price or delivery charge changed since the review: a fresh review was sent instead
   } else if (ai.confirmsOrder && opts.pendingOrder?.replacesOrder && !changedDraft) {
     // The customer confirmed a change to a placed order: code applies exactly what was reviewed
     await confirmEdit(shop, opts.pendingOrder, placed, result);
@@ -244,7 +246,7 @@ export async function runAiTurn(
     const checked = await checkOrder(shop, ai.orderDraft);
     if (checked.ok) {
       result.messages.push(reviewMessage(checked.order));
-      result.pendingOrder = ai.orderDraft;
+      result.pendingOrder = { ...ai.orderDraft, reviewedTotal: checked.order.total };
     } else {
       // The customer was changing something: the old review no longer stands
       result.pendingOrder = null;
@@ -296,7 +298,22 @@ async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOr
     return;
   }
   result.messages.push(reviewMessage(checked.order, target.code));
-  result.pendingOrder = draft;
+  result.pendingOrder = { ...draft, reviewedTotal: checked.order.total };
+}
+
+/**
+ * The customer said yes to a review, but the shop changed a price or the delivery charge since.
+ * Then nothing is placed: a fresh review shows the new total and asks again. Returns true if so.
+ * (Failed checks, e.g. stock, are left to the normal confirm path, which explains them.)
+ */
+async function priceChanged(shop: IPagebotShop, reviewed: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
+  if (reviewed.reviewedTotal === undefined) return false; // remembered before this check existed
+  const editing = reviewed.replacesOrder ? placed.find((o) => o.code === reviewed.replacesOrder) : undefined;
+  const checked = await checkOrder(shop, reviewed, editing?.items ?? []);
+  if (!checked.ok || checked.order.total === reviewed.reviewedTotal) return false;
+  result.messages.push(reviewMessage(checked.order, editing?.code, reviewed.reviewedTotal));
+  result.pendingOrder = { ...reviewed, reviewedTotal: checked.order.total };
+  return true;
 }
 
 /** The customer confirmed the reviewed change: apply it if the order is still pending. */

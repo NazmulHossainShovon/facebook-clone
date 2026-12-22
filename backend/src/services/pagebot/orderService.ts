@@ -278,9 +278,12 @@ function itemLines(items: IPagebotOrderItem[]): string[] {
  * Shown before the order is placed (or, with editingCode, before a placed order is changed).
  * The AI is told this message starts with 📋.
  */
-export function reviewMessage(order: CheckedOrder, editingCode?: string): string {
+export function reviewMessage(order: CheckedOrder, editingCode?: string, previousTotal?: number): string {
   return [
     editingCode ? `📋 অর্ডার নং ${editingCode} বদলে এরকম হবে, একবার মিলিয়ে নিন:` : "📋 অর্ডারের তথ্যগুলো একবার মিলিয়ে নিন:",
+    ...(previousTotal !== undefined
+      ? [`⚠️ আগের রিভিউয়ের পর দাম বা ডেলিভারি চার্জ বদলেছে: মোট ছিল ৳${previousTotal}, এখন ৳${order.total}।`]
+      : []),
     `নাম: ${order.customerName}`,
     `ফোন: ${order.phone}`,
     `ঠিকানা: ${order.address}`,

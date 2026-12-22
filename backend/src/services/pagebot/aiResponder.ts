@@ -39,6 +39,8 @@ export type AiOrder = {
   items: AiOrderItem[];
   /** Set when this is a change to an order already placed: that order's code. */
   replacesOrder?: string;
+  /** Set by code, not the AI: the total the customer saw in the 📋 review. */
+  reviewedTotal?: number;
 };
 
 export type AiResult = {

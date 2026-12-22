@@ -10,7 +10,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
 * **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
 * **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
-* **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order.
+* **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order. If a price or the delivery charge changed between the review and the "yes", nothing is placed: a fresh review shows the new total ("⚠️ … মোট ছিল ৳560, এখন ৳610") and the customer confirms again.
 * **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
 * **Customer changes**: While an order is still **pending**, the customer can change it in the chat (address, phone, name, size, color, quantity, add or remove a product). The bot shows the new version for review (📋 "অর্ডার নং X বদলে এরকম হবে") and code changes the order on "কনফার্ম", moving stock only by the difference; the Orders page shows "changed by customer". Confirmed/shipped orders go to a human (see "How order changes work").
 * **Off-topic limit**: Messages clearly unrelated to the shop (poems, homework, spam) get fixed replies from code: a nudge, then a warning, and on the 3rd in a row the bot stops for that customer and never calls the AI for them again, so nobody can burn the shop's AI quota. The owner sees "bot stopped: off-topic" in the Inbox and can resume it (see "Off-topic messages").
@@ -147,6 +147,14 @@ Goal: someone with no intention to buy can't keep the AI busy and use up the sho
 * This stops one person. Someone with many accounts still gets about 3 AI calls per account; a per-shop daily cap (roadmap) is the safety net for that.
 * Playground: the browser keeps the count (`offTopicStrikes`); New chat resets it.
 
+### Price changes after the review
+
+Added 2026-12-22. The review is remembered as the AI's draft (no prices), and the order is priced from the database when it is placed. So if the owner changed a price between the review and a late "yes", the customer used to be charged the new price without seeing it.
+
+* With every review, code stores the total the customer saw (`pendingOrder.reviewedTotal`; set by code, never by the AI).
+* On confirm, `priceChanged` (`botEngine.ts`) re-checks the order. If the total differs, nothing is placed or changed: the customer gets a fresh 📋 review with a "⚠️ … মোট ছিল ৳X, এখন ৳Y" line, and the new total becomes the reviewed one. The next "yes" places it.
+* This covers new orders and changes to placed orders, product prices and the delivery charge. Reviews remembered before this existed have no `reviewedTotal` and are placed as before.
+
 ### When the AI is down
 
 If Gemini still fails after the retries and the fallback model (often the free daily quota ran out), the customer is not left in silence (added 2026-12-21):
@@ -174,7 +182,7 @@ Code lives in `backend/src`:
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 

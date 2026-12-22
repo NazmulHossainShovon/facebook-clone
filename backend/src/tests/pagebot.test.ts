@@ -815,3 +815,73 @@ describe("order status updates to the customer", () => {
     expect(sentTo("n-3")).toHaveLength(before);
   });
 });
+
+describe("price changes between the review and the confirm", () => {
+  const PAGE = "6666666666";
+  let shopId: mongoose.Types.ObjectId;
+  let productId: mongoose.Types.ObjectId;
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+  const event = (psid: string, text: string) => ({ ...customerEvent(psid, text), recipient: { id: PAGE } });
+  const ordersOf = async (psid: string) => {
+    const conversation = await PagebotConversation.findOne({ shopId, psid });
+    return PagebotOrder.find({ shopId, conversationId: conversation!._id });
+  };
+  async function review(psid: string) {
+    mockedAi.generateReply.mockResolvedValueOnce({
+      reply: "",
+      handoff: false,
+      orderDraft: {
+        customerName: psid,
+        phone: "01712345678",
+        address: "House 1, Road 1, Banani, Dhaka",
+        deliveryArea: "inside_dhaka",
+        items: [{ productId: String(productId), quantity: 1 }],
+      },
+    });
+    await enqueueMessagingEvent(PAGE, event(psid, "details") as any);
+  }
+  async function confirm(psid: string) {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, confirmsOrder: true });
+    await enqueueMessagingEvent(PAGE, event(psid, "confirm") as any);
+  }
+
+  beforeAll(async () => {
+    const shop = await PagebotShop.create({
+      ownerId: owner._id,
+      name: "Price Shop",
+      fbPageId: PAGE,
+      fbPageAccessTokenEnc: encryptToken("page-token"),
+      deliveryChargeInsideDhaka: 60,
+      deliveryChargeOutsideDhaka: 120,
+    });
+    shopId = shop._id;
+    productId = (await PagebotProduct.create({ shopId, name: "Wallet", price: 500, stock: 10 }))._id;
+  });
+
+  it("shows a fresh review instead of placing the order when a price went up, then places it on the second yes", async () => {
+    await review("p-1");
+    expect(sentTo("p-1").at(-1)).toContain("মোট: ৳560");
+    await PagebotProduct.updateOne({ _id: productId }, { price: 550 });
+
+    await confirm("p-1");
+    const fresh = sentTo("p-1").at(-1)!;
+    expect(fresh.startsWith("📋")).toBe(true);
+    expect(fresh).toContain("⚠️");
+    expect(fresh).toContain("মোট ছিল ৳560, এখন ৳610");
+    expect(await ordersOf("p-1")).toHaveLength(0);
+
+    await confirm("p-1");
+    const orders = await ordersOf("p-1");
+    expect(orders).toHaveLength(1);
+    expect(orders[0].total).toBe(610);
+  });
+
+  it("does the same when the delivery charge changed", async () => {
+    await PagebotProduct.updateOne({ _id: productId }, { price: 500 });
+    await review("p-2");
+    await PagebotShop.updateOne({ _id: shopId }, { deliveryChargeInsideDhaka: 80 });
+    await confirm("p-2");
+    expect(sentTo("p-2").at(-1)).toContain("মোট ছিল ৳560, এখন ৳580");
+    expect(await ordersOf("p-2")).toHaveLength(0);
+  });
+});

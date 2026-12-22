@@ -470,6 +470,7 @@ const playgroundBody = z.object({
         .min(1)
         .max(20),
       replacesOrder: z.string().max(20).optional(),
+      reviewedTotal: z.number().min(0).max(10_000_000).optional(),
     })
     .nullable()
     .optional(),
