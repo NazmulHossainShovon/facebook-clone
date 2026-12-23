@@ -41,6 +41,8 @@ import {
   REVIEW_DROPPED,
   toEnglishDigits,
 } from "../services/pagebot/botEngine";
+import { buildCatalogSheets, pickPhotos, MAX_PHOTOS_PER_PRODUCT } from "../services/pagebot/catalogSheets";
+import sharp from "sharp";
 import { normalizeBdPhone } from "../services/pagebot/orderService";
 import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import { PagebotShop } from "../models/pagebotShopModel";
@@ -354,7 +356,7 @@ describe("conversation flow", () => {
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: true, handoffReason: "complaint" });
     await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-5", "my parcel is damaged!!") as any);
     const conversation = await PagebotConversation.findOne({ shopId, psid: "psid-5" });
-    expect(conversation).toMatchObject({ botPaused: true, needsHuman: true });
+    expect(conversation).toMatchObject({ botPaused: true, needsHuman: true, handoffReason: "complaint" });
     expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-5", expect.stringContaining("টিমের একজন"), "page-token");
   });
 
@@ -1054,5 +1056,51 @@ describe("photo memory", () => {
     await say("pm-1", "thik ache"); // 7 messages: too old now
     expect(history()[0].media).toBeUndefined();
     expect(history()[0].text).toBe("[earlier image]");
+  });
+});
+
+describe("catalog photo grids", () => {
+  // Only the fields the grid code reads
+  const product = (name: string, photos: number, stock = 5, daysOld = 0) =>
+    ({
+      name,
+      stock,
+      createdAt: new Date(Date.now() - daysOld * 86400000),
+      imageUrls: Array.from({ length: photos }, (_, i) => `https://img.test/${name}-${i}.jpg`),
+    }) as any;
+
+  it("puts in-stock and newer products first, and gives every product one photo before extra ones", () => {
+    const products = [product("old", 3, 5, 10), product("new", 2, 5, 1), product("sold-out", 1, 0, 0), product("none", 0)];
+    const picked = pickPhotos(products, 4);
+    // Indexes stay the catalog's (P2 = "new"), so the labels match the ids in the prompt
+    expect(picked).toEqual([
+      { productIndex: 1, url: "https://img.test/new-0.jpg" },
+      { productIndex: 1, url: "https://img.test/new-1.jpg" },
+      { productIndex: 0, url: "https://img.test/old-0.jpg" },
+      { productIndex: 2, url: "https://img.test/sold-out-0.jpg" },
+    ]);
+    expect(pickPhotos([product("many", 10)]).length).toBe(MAX_PHOTOS_PER_PRODUCT);
+  });
+
+  it("combines many products into a few labelled grid images and skips broken photos", async () => {
+    const png = await sharp({ create: { width: 60, height: 90, channels: 3, background: "#884422" } }).png().toBuffer();
+    const fetcher = jest.fn(async (url: string) =>
+      url.includes("broken") ? null : { mimeType: "image/png", base64: png.toString("base64") }
+    );
+    const products = [...Array.from({ length: 14 }, (_, i) => product(`p${i}`, 1)), product("broken", 1)];
+    const result = await buildCatalogSheets(products, fetcher);
+    expect(result.sheets).toHaveLength(2); // 14 photos, 9 per grid
+    expect(result.shownProducts).toBe(14);
+    expect(result.leftOutProducts).toBe(1);
+    const meta = await sharp(Buffer.from(result.sheets[0].base64, "base64")).metadata();
+    expect(meta).toMatchObject({ format: "jpeg", width: 960 });
+  });
+
+  it("writes product names next to the ids in the handoff reason", () => {
+    const products = [{ name: "Red Kurti" }, { name: "Stone Work Black Abaya" }] as any;
+    expect(ai.withProductNames("photo match: P2, P1, P9", products)).toBe(
+      "photo match: P2 Stone Work Black Abaya, P1 Red Kurti, P9"
+    );
+    expect(ai.withProductNames("  ", products)).toBeUndefined();
   });
 });

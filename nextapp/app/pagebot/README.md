@@ -173,6 +173,17 @@ Added 2026-12-23, after a playground test: the customer sent the hijab photo, th
 * **Prompt** (rule 2): asked about the photo's color, say what it looks like ("ছবিতে ধূসর-নীল লাগছে"), then offer the closest listed colors and let the customer choose; never claim a listed color the photo doesn't show, never default to the first one. A placeholder like "[earlier photo]" means the photo can't be seen: never describe it, ask the customer to send it again.
 * Not in the AI eval yet (it has no photo cases). Test in the playground: send a screenshot of the Jersey Hijab photo (grey-blue), then ask "amar pathano hijab er color ki?". It should not say black.
 
+### Matching photos and Reel screenshots
+
+Added 2026-12-23. Bangladeshi abaya and clothing shops show 5 to 10 new designs per Reel, with no codes or prices on screen, and customers send a screenshot of a scene. So matching works from the picture alone, against a catalog that is large and keeps changing.
+
+* **Photo grids** (`services/pagebot/catalogSheets.ts`, uses `sharp`): when the customer's latest message has a photo, the catalog photos go to the AI as a few grid images ("contact sheets"), 3 × 3 photos each, every photo labelled with its product id (P1, P2…). Up to 6 grids = 54 photos, about the cost of the old 10 single photos. Before this, only the first photo of the first 10 products was sent.
+* **Which photos**: in-stock products first, newest first. Every product gets its first photo before any product gets a second one; at most 3 photos per product (e.g. hanger + model + Reel frame). If products are left out, the AI is told how many. Photos that can't be downloaded or read are skipped. Small tiles (320 px) are cached in memory, not the full downloads.
+* **Worn photos are welcome**: a frame from the shop's own Reel is the best reference for a customer's Reel screenshot (same model, light and angle). Owners can add several photo URLs per product.
+* **Prompt** (rule 2): the photo may be a Reel screenshot with a model, captions and app buttons; compare only the clothing (cut, neckline, sleeves, stone or embroidery work, print, color). One clear match → name it with price and one visible detail and ask the customer to confirm. Two or three lookalikes → name each with the detail that tells them apart, and ask. Nothing clear → never guess a product or price; hand off with `handoffReason` "photo match: P3, P7" (best guesses first) or "photo match: none".
+* **Owner sees the guesses**: code turns "P3" into "P3 Stone Work Black Abaya" (`withProductNames`), the conversation stores `handoffReason` (cleared when the bot is resumed), and the Inbox shows it as "Bot's note: …". The playground shows it next to the handoff flag. So the owner can answer in seconds.
+* Not in the AI eval yet (no photo cases). Next steps: "Add from Reel" on the Products page (owner uploads the Reel video, we cut one frame per design, owner tags each frame to a product), then embeddings search for shops with hundreds of designs.
+
 ### Voice messages
 
 Added 2026-12-23. Voice notes reach the AI the same way photos do: as audio sent inline to Gemini, which understands Bangla speech. There is no separate transcription service.
@@ -207,11 +218,12 @@ Code lives in `backend/src`:
 | `routers/pagebotRouter.ts` | All `/api/pagebot` routes (webhook + dashboard API) |
 | `services/pagebot/botEngine.ts` | Webhook event processing, per-customer queue, AI turn, owner replies |
 | `services/pagebot/aiResponder.ts` | System prompt, Gemini call, media download, catalog photo matching |
+| `services/pagebot/catalogSheets.ts` | Labelled catalog photo grids sent to the AI with a customer photo |
 | `services/pagebot/orderService.ts` | Order validation, stock reservation, phone normalisation, summary text |
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards, voice messages, photo memory, catalog photo grids |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -285,7 +297,7 @@ The app starts in Development mode with Standard Access. **Only people with a ro
 
 `backend/src/scripts/seedPagebotDemo.ts` creates **Nilachol Fashion (Demo)**, a small fictional women's clothing shop for trying the AI in the Test Playground without Facebook:
 
-* 8 products: 3 kurtis (one **out of stock**), 2 three-pieces (one unstitched with no sizes), 2 sarees, 1 hijab. Prices from ৳350 to ৳4500. Each product has one catalog photo: a product-only photo with no people (clothes on a hanger, a folded saree, a fabric set), a free Pexels photo of similar clothing, linked by URL (added 2026-12-23).
+* 11 products: 3 kurtis (one **out of stock**), 2 three-pieces (one unstitched with no sizes), 2 sarees, 1 hijab, and 3 black abayas that look alike (Stone Work, Butterfly Kaftan, High Neck; added 2026-12-23 to test lookalike matching and more than 10 products). Prices from ৳350 to ৳4500. Each product has one catalog photo: a product-only photo with no people (clothes on a hanger, a folded saree, a fabric set), a free Pexels photo of similar clothing, linked by URL (added 2026-12-23).
 * Business info: online only, open 10am–10pm, cash on delivery inside Dhaka, bKash advance of the delivery charge outside Dhaka, 3-day exchange with conditions, no refunds, size guide.
 * Delivery ৳70 inside Dhaka and ৳130 outside. 1–2 days inside Dhaka, 3–5 days outside.
 
@@ -300,7 +312,7 @@ The script prints the playground link. A shop only opens for the account that ow
 
 Good things to try: prices and sizes, the out-of-stock georgette kurti, a product that doesn't exist, bargaining, the exchange policy, a question the info doesn't answer (e.g. "showroom kothay?"), a full order inside and outside Dhaka, and a wrong phone number.
 
-**Photo matching:** test photos are not kept in the repo. To try it, attach a phone screenshot of a catalog photo (open it from the Products page), ideally cropped, as a customer would send it. Good harder cases: a different photo of the same lawn set (Pexels 37608684), a lookalike in a color the shop doesn't sell (yellow unstitched set, Pexels 38892118), a saree the shop doesn't sell (blue Banarasi, Pexels 38890438) and something unrelated such as shoes. The bot should match the first, and ask, say "not available" or hand off for the others, never invent a price. Demo shops created before 2026-12-23 got the photo links added in the database. Media downloads send a `PageBot/1.0` user agent, because some image hosts (e.g. Wikimedia) refuse the default `axios` one. Keep in mind the current limit: the AI sees the first photo of the first 10 products with photos.
+**Photo matching:** test photos are not kept in the repo. To try it, attach a phone screenshot of a catalog photo (open it from the Products page), ideally cropped, as a customer would send it. Good harder cases: a different photo of the same lawn set (Pexels 37608684), a lookalike in a color the shop doesn't sell (yellow unstitched set, Pexels 38892118), a saree the shop doesn't sell (blue Banarasi, Pexels 38890438) and something unrelated such as shoes. The bot should match the first, and ask, say "not available" or hand off for the others, never invent a price. Demo shops created before 2026-12-23 got the photo links added in the database. Media downloads send a `PageBot/1.0` user agent, because some image hosts (e.g. Wikimedia) refuse the default `axios` one. The AI sees up to 54 catalog photos in labelled grids (see "Matching photos and Reel screenshots").
 
 ## Testing
 
@@ -345,7 +357,7 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Comment replies**: answer "price?" comments publicly and send a private reply (`feed` webhook + `pages_manage_engagement`).
 * **Send product photos** back to customers (needs publicly reachable image URLs).
 * **Durable queue**: processing is in-process. A restart during an AI call drops that reply, and the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.
-* **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses the first 10 products with photos. Beyond that: search / embeddings.
+* **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses up to 54 photos in labelled grids (in-stock and newest first). Beyond that: search / embeddings.
 * **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, a cross-shop COD fraud check (our phone history only covers this shop).
 * **Usage limits & billing** per shop (AI replies per month), plus a per-shop daily AI cap and per-customer rate limits against quota abuse from many accounts.
 * **Status updates after 24 hours**: use Facebook's allowed message tags / utility templates so "shipped" can reach a customer who last wrote days ago. Needs checking against current Meta rules and App Review.

@@ -1,6 +1,7 @@
 import axios from "axios";
 import { IPagebotShop } from "../../models/pagebotShopModel";
 import { IPagebotProduct } from "../../models/pagebotProductModel";
+import { buildCatalogSheets } from "./catalogSheets";
 
 /**
  * Asks Gemini for the next reply in a customer conversation.
@@ -15,8 +16,6 @@ const MODEL = process.env.PAGEBOT_GEMINI_MODEL || "gemini-flash-lite-latest";
 /** Used when the main model is overloaded. Slower, but a late answer beats no answer. Set to "none" to disable. */
 const FALLBACK_MODEL = process.env.PAGEBOT_GEMINI_FALLBACK_MODEL || "gemini-flash-latest";
 const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
-const MAX_PRODUCT_IMAGE_BYTES = 2 * 1024 * 1024;
-const MAX_PRODUCT_IMAGES = 10;
 const HISTORY_LIMIT = 24;
 
 export type ChatTurn = {
@@ -201,7 +200,11 @@ ${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
 
 RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
-2. If the customer sends a photo, compare it with the catalog (product photos may be attached, labelled with their id). If you are not sure which product it is, ask, or hand off. Never guess a price for an unknown item. When asked about the color (or another detail) of the customer's photo, look at the photo and say what you see, e.g. "ছবিতে ধূসর-নীল লাগছে"; then offer the product's listed colors closest to it and let the customer choose. Never say the photo shows a listed color it does not show, and do not pick the first color in the list. Colors can look a bit different on phone screens. A placeholder such as [earlier photo] or [earlier image] means you cannot see that photo any more: never describe it or guess its color or details; ask the customer to send it again. If the customer sends a voice message, listen to it and answer what they said as if they had typed it (it may be Bangla, Banglish or English). If you cannot understand it, politely ask them to type it instead; never guess an order detail (name, phone, address, size) you did not clearly hear.
+2. If the customer sends a photo, it may be a product photo or a screenshot from the shop's Reel or post, often a model wearing the item, with captions or app buttons on top. Compare only the clothing (cut, neckline, sleeves, embroidery or stone work, print, lace, color) with the catalog photos attached (each labelled with its product id; a product may have several photos). Then:
+- One product clearly matches: name it with its price and one detail you can see, and ask the customer to confirm it is the one (e.g. "এটা কি Black Stone Abaya (৳2450)? হাতায় স্টোনের কাজ করা টা?").
+- Two or three look alike: name each with its price and the detail that tells them apart, and ask which one.
+- Nothing clearly matches, or the item is not in the catalog: never guess a product or a price. Say you will check with the team, set handoff=true, and write handoffReason as "photo match: " and then the ids of your best guesses (up to 3, most likely first), or "photo match: none".
+When asked about the color (or another detail) of the customer's photo, look at the photo and say what you see, e.g. "ছবিতে ধূসর-নীল লাগছে"; then offer the product's listed colors closest to it and let the customer choose. Never say the photo shows a listed color it does not show, and do not pick the first color in the list. Colors can look a bit different on phone screens. A placeholder such as [earlier photo] or [earlier image] means you cannot see that photo any more: never describe it or guess its color or details; ask the customer to send it again. If the customer sends a voice message, listen to it and answer what they said as if they had typed it (it may be Bangla, Banglish or English). If you cannot understand it, politely ask them to type it instead; never guess an order detail (name, phone, address, size) you did not clearly hear.
 3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem (but a request to cancel an order follows rule 7, and a change to an order follows rule 10), wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
 4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Ask only for what is still missing. Never choose a size, color or quantity for the customer: if they have not said it, ask (quantity may default to 1 only if they clearly want one piece). As soon as the customer has given all of it, fill "orderDraft". The system then sends the customer a review of their details, prices and total (a message starting with 📋) and asks them to confirm, so do not write your own summary or ask for confirmation yourself. If the customer changes a detail after a review, fill "orderDraft" again with the new details.
 5. Set "confirmsOrder" to true ONLY in the turn where the customer clearly confirms the latest 📋 review (e.g. "yes", "confirm", "ji", "ok order koren"); the system then places exactly the reviewed order. In all other turns it must be false. In "orderDraft" use the exact product ids from the catalog. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
@@ -267,21 +270,6 @@ export async function fetchMedia(
   }
 }
 
-// Small in-memory cache so catalog photos are not downloaded for every customer image
-const productImageCache = new Map<string, { mimeType: string; base64: string } | null>();
-const PRODUCT_IMAGE_CACHE_MAX = 30;
-
-async function productImage(url: string) {
-  if (productImageCache.has(url)) return productImageCache.get(url) ?? null;
-  const media = await fetchMedia(url, MAX_PRODUCT_IMAGE_BYTES);
-  if (productImageCache.size >= PRODUCT_IMAGE_CACHE_MAX) {
-    const first = productImageCache.keys().next().value;
-    if (first !== undefined) productImageCache.delete(first);
-  }
-  productImageCache.set(url, media);
-  return media;
-}
-
 type GeminiPart = { text: string } | { inline_data: { mime_type: string; data: string } };
 type GeminiContent = { role: "user" | "model"; parts: GeminiPart[] };
 
@@ -328,19 +316,16 @@ export async function generateReply(
     latest.role === "user" &&
     latest.parts.some((p) => "inline_data" in p && p.inline_data.mime_type.startsWith("image/"));
   if (customerSentImage) {
-    const withImages = products.filter((p) => p.imageUrls.length).slice(0, MAX_PRODUCT_IMAGES);
-    const catalogParts: GeminiPart[] = [];
-    const images = await Promise.all(withImages.map((p) => productImage(p.imageUrls[0])));
-    withImages.forEach((p, i) => {
-      const img = images[i];
-      if (!img) return;
-      catalogParts.push({ text: `Catalog photo of product id=${shortId(products.indexOf(p))} ("${p.name}"):` });
-      catalogParts.push({ inline_data: { mime_type: img.mimeType, data: img.base64 } });
-    });
-    if (catalogParts.length) {
+    const { sheets, leftOutProducts } = await buildCatalogSheets(products, fetchMedia);
+    if (sheets.length) {
       latest.parts.unshift(
-        { text: "[Reference: the shop's catalog photos, not sent by the customer]" },
-        ...catalogParts,
+        {
+          text:
+            "[Reference: the shop's catalog photos, not sent by the customer. Each photo is labelled below with its product id (P1, P2…); a product can have more than one photo." +
+            (leftOutProducts ? ` ${leftOutProducts} older or out-of-stock products did not fit and are not shown.` : "") +
+            "]",
+        },
+        ...sheets.map((m) => ({ inline_data: { mime_type: m.mimeType, data: m.base64 } })),
         { text: "[End of catalog photos. The customer's message follows]" }
       );
     }
@@ -373,7 +358,7 @@ export async function generateReply(
   return {
     reply: parsed.reply.trim(),
     handoff: Boolean(parsed.handoff),
-    handoffReason: parsed.handoffReason,
+    handoffReason: withProductNames(parsed.handoffReason, products),
     orderDraft: hasItems(parsed.orderDraft) ? toRealIds(parsed.orderDraft, products) : null,
     confirmsOrder: parsed.confirmsOrder === true,
     wantsCancel: parsed.cancel?.action === "request",
@@ -381,6 +366,15 @@ export async function generateReply(
     confirmsCancel: parsed.cancel?.action === "confirm",
     offTopic: parsed.offTopic === true,
   };
+}
+
+/** The owner reads the handoff reason in the Inbox: turn "P3" into "P3 Black Stone Abaya". */
+export function withProductNames(reason: string | undefined, products: IPagebotProduct[]): string | undefined {
+  if (typeof reason !== "string" || !reason.trim()) return undefined;
+  return reason.trim().replace(/\bP(\d+)\b/g, (id, n) => {
+    const product = products[Number(n) - 1];
+    return product ? `${id} ${product.name}` : id;
+  });
 }
 
 /** Turns the AI's short ids (or, as a fallback, exact product names) back into database ids. */

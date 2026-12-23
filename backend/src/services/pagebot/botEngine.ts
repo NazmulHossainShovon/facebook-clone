@@ -616,7 +616,7 @@ async function answerConversation(pageId: string, psid: string) {
       offTopicStrikes: turn.offTopicStrikes,
       // Off-topic limit reached: the bot goes quiet for this customer until the owner resumes it
       ...(turn.botStopped ? { botPaused: true, botStoppedOffTopic: true } : {}),
-      ...(turn.handoff ? { botPaused: true, needsHuman: true } : {}),
+      ...(turn.handoff ? { botPaused: true, needsHuman: true, handoffReason: turn.handoffReason || "" } : {}),
     }
   );
 }

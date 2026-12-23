@@ -12,6 +12,8 @@ export interface IPagebotConversation extends Document {
   botPaused: boolean;
   /** The bot asked for a human. Cleared when the owner resumes the bot. */
   needsHuman: boolean;
+  /** Why the bot asked for a human (e.g. "photo match: P3 Black Stone Abaya, P7 ..."). Cleared on resume. */
+  handoffReason?: string;
   lastMessageAt: Date;
   lastMessagePreview: string;
   /** The order the customer was last shown for review (📋). Placed as-is when they confirm. */
@@ -35,6 +37,7 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     customerName: { type: String },
     botPaused: { type: Boolean, default: false },
     needsHuman: { type: Boolean, default: false },
+    handoffReason: { type: String, default: "" },
     lastMessageAt: { type: Date, default: Date.now },
     lastMessagePreview: { type: String, default: "" },
     pendingOrder: { type: Schema.Types.Mixed, default: null },

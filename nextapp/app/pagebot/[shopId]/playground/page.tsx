@@ -17,6 +17,7 @@ type Turn = {
   cancelledCode?: string;
   editedCode?: string;
   handoff?: boolean;
+  handoffReason?: string;
 };
 
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -220,6 +221,7 @@ export default function Playground() {
         cancelledCode: i === messages.length - 1 ? res.data.cancelledOrder?.code : undefined,
         editedCode: i === messages.length - 1 ? res.data.editedOrder?.code : undefined,
         handoff: i === messages.length - 1 ? res.data.handoff : undefined,
+        handoffReason: i === messages.length - 1 ? res.data.handoffReason : undefined,
       }));
       added = replies.length;
       // Messages typed while the bot was thinking stay after its reply
@@ -327,7 +329,11 @@ export default function Playground() {
                 </Link>
               </div>
             ) : null}
-            {t.handoff ? <div className="mt-1 text-xs text-red-700">⚑ Bot handed this conversation to a human</div> : null}
+            {t.handoff ? (
+              <div className="mt-1 text-xs text-red-700">
+                ⚑ Bot handed this conversation to a human{t.handoffReason ? ` (${t.handoffReason})` : ""}
+              </div>
+            ) : null}
           </div>
         ))}
         {thinking ? (

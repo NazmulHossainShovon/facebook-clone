@@ -110,6 +110,34 @@ export const products = [
     colors: ["Black", "Beige", "Grey", "Navy Blue"],
     stock: 30,
   },
+  // Three black lookalikes, to test photo matching between similar designs (and more than 10 products)
+  {
+    name: "Stone Work Black Abaya",
+    imageUrls: [pexels(39399650)],
+    description: "Black abaya with a V neck, silver stone and thread work down the front and on the cuffs. Zip front.",
+    price: 2450,
+    sizes: ["52", "54", "56"],
+    colors: ["Black"],
+    stock: 8,
+  },
+  {
+    name: "Butterfly Kaftan Abaya",
+    imageUrls: [pexels(19895958)],
+    description: "Plain black kaftan style abaya with wide butterfly sleeves and an elastic waist. Soft nida fabric.",
+    price: 1850,
+    sizes: ["52", "54", "56"],
+    colors: ["Black"],
+    stock: 12,
+  },
+  {
+    name: "High Neck Black Abaya",
+    imageUrls: [pexels(5507238)],
+    description: "Plain black straight cut abaya with a high neck and shoulder cut-outs (wear with an inner).",
+    price: 1650,
+    sizes: ["52", "54", "56"],
+    colors: ["Black"],
+    stock: 6,
+  },
 ];
 
 /** Deletes the owner's previous demo shop (with its products, chats and orders) and creates a fresh one. */

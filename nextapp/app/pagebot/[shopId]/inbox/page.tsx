@@ -154,6 +154,9 @@ export default function Inbox() {
                       the team will reply. Please answer them; the bot tries again on their next message.
                     </div>
                   ) : null}
+                  {selected.needsHuman && selected.handoffReason ? (
+                    <div className="text-xs text-red-700">Bot&apos;s note: {selected.handoffReason}</div>
+                  ) : null}
                   {selected.botStoppedOffTopic ? (
                     <div className="text-xs text-gray-500">
                       The bot stopped after 3 off-topic messages in a row. Resume it if this is a real customer.
