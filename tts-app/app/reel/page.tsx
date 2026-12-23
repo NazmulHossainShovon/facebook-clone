@@ -21,7 +21,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { splitParagraphs, splitScript, charCount } from '@/lib/split';
-import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLE, parseNumberedList, withStyle } from '@/lib/prompts';
+import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLES, parseNumberedList, withStyle } from '@/lib/prompts';
 import {
   clampSettings,
   defaultLogoSettings,
@@ -167,7 +167,7 @@ export default function ReelMaker() {
         // Restoring from localStorage can only happen after hydration.
         /* eslint-disable react-hooks/set-state-in-effect */
         setScript(saved.script ?? '');
-        setStyle(!saved.style || saved.style === OLD_DEFAULT_STYLE ? DEFAULT_STYLE : saved.style);
+        setStyle(!saved.style || OLD_DEFAULT_STYLES.includes(saved.style) ? DEFAULT_STYLE : saved.style);
         setVoice({ ...DEFAULT_VOICE, ...saved.voice });
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
         if (isOrientation(saved.orientation)) setOrientation(saved.orientation);
