@@ -690,27 +690,51 @@ async function sendBotMessage(
   }
 }
 
-/** Rebuilds the chat for the AI. Media is only downloaded for the latest customer messages. */
+/**
+ * The customer's latest photo stays visible to the AI for this many messages, so follow-ups like
+ * "what color is the one I sent?" are answered from the photo, not guessed.
+ */
+export const PHOTO_MEMORY_MESSAGES = 6;
+
+/**
+ * Rebuilds the chat for the AI. Media is only downloaded for the latest customer messages, plus the
+ * customer's latest photo while it is among the last PHOTO_MEMORY_MESSAGES messages. Older media
+ * becomes a placeholder such as "[earlier image]".
+ */
 async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<ChatTurn[]> {
   const messages = (await PagebotMessage.find({ conversationId }).sort({ createdAt: -1 }).limit(24)).reverse();
   const visible = messages.filter((m) => m.text || m.attachments.length);
   // Media from the customer's latest run of messages (after the last reply)
   let firstRecent = visible.length;
   while (firstRecent > 0 && visible[firstRecent - 1].role === "customer") firstRecent--;
+  // ...and the customer's latest photo, if it is recent enough
+  let lastPhoto = -1;
+  for (let i = visible.length - 1; i >= 0 && lastPhoto < 0; i--) {
+    const m = visible[i];
+    if (m.role === "customer" && m.attachments.some((a) => a.type === "image")) lastPhoto = i;
+  }
+  const keepPhoto = lastPhoto >= 0 && visible.length - lastPhoto <= PHOTO_MEMORY_MESSAGES ? lastPhoto : -1;
 
   const turns: ChatTurn[] = [];
   for (let i = 0; i < visible.length; i++) {
     const m = visible[i];
     const turn: ChatTurn = { role: m.role, text: m.text };
     if (m.attachments.length) {
-      if (i >= firstRecent) {
+      if (i >= firstRecent || i === keepPhoto) {
         turn.media = [];
         turn.skippedMedia = [];
+        const older: string[] = [];
         for (const a of m.attachments) {
+          // From an older message only the photo itself comes back, not videos or voice clips sent with it
+          if (i < firstRecent && a.type !== "image") {
+            older.push(a.type);
+            continue;
+          }
           const media = ["image", "video", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
           if (media) turn.media.push(media);
           else turn.skippedMedia.push(a.type);
         }
+        if (older.length) turn.text = `${turn.text} [earlier ${older.join(", ")}]`.trim();
       } else {
         turn.text = `${turn.text} [earlier ${m.attachments.map((a) => a.type).join(", ")}]`.trim();
       }

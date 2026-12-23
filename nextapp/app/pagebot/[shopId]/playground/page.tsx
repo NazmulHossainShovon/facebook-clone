@@ -36,6 +36,9 @@ function readAsDataUrl(file: File): Promise<string> {
  * Chat with the bot exactly as a customer would, without Facebook. Same prompt, same order logic
  * (orders made here are real but marked "test" on the Orders page).
  */
+/** Same as the backend's PHOTO_MEMORY_MESSAGES: how long the customer's latest photo stays visible to the AI. */
+const PHOTO_MEMORY_MESSAGES = 6;
+
 /** Recordings stopped with Cancel (or by New chat) are thrown away instead of sent. */
 const cancelledRecs = new WeakSet<MediaRecorder>();
 
@@ -179,12 +182,15 @@ export default function Playground() {
     let added = 0;
     try {
       // Like Messenger, only media from the customer's latest messages (since the bot's last reply) is sent
-      // again; older photos and voice messages become a placeholder to keep requests small
+      // again, plus the latest photo while it is among the last PHOTO_MEMORY_MESSAGES messages (so "what
+      // color is it?" is answered from the photo). Older media becomes a placeholder to keep requests small.
       let firstRecent = snapshot.length;
       while (firstRecent > 0 && snapshot[firstRecent - 1].role === "customer") firstRecent--;
+      const lastPhoto = snapshot.map((t) => t.role === "customer" && t.mediaKind === "image").lastIndexOf(true);
+      const keepPhoto = lastPhoto >= 0 && snapshot.length - lastPhoto <= PHOTO_MEMORY_MESSAGES ? lastPhoto : -1;
       const history = snapshot.slice(-30).map((t, i, list) => {
         const absolute = snapshot.length - list.length + i;
-        const keepMedia = t.mediaDataUrl && absolute >= firstRecent;
+        const keepMedia = t.mediaDataUrl && (absolute >= firstRecent || absolute === keepPhoto);
         const placeholder = t.mediaKind === "audio" ? "[earlier voice message]" : "[earlier photo]";
         return {
           role: t.role,

@@ -8,7 +8,7 @@ This file is the running record of the product: what it does, how it works, how 
 
 * **AI replies on Messenger**: Customers message the Page; the bot answers from the shop's own product list and business information, always in Bangla (see Business & Compliance Notes).
 * **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
-* **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
+* **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product. The customer's latest photo stays visible to the model for the next few messages, so follow-ups like "what color is it?" are answered from the photo (see "Photo memory and colors").
 * **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well. Customers in Bangladesh often send a voice note instead of typing; the model listens to it directly (no separate speech-to-text step) and answers as if it had been typed (see "Voice messages").
 * **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order. If a price or the delivery charge changed between the review and the "yes", nothing is placed: a fresh review shows the new total ("⚠️ … মোট ছিল ৳560, এখন ৳610") and the customer confirms again.
 * **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
@@ -165,6 +165,14 @@ Added 2026-12-22. The review is remembered as the AI's draft (no prices), and th
 * On confirm, `priceChanged` (`botEngine.ts`) re-checks the order. If the total differs, nothing is placed or changed: the customer gets a fresh 📋 review with a "⚠️ … মোট ছিল ৳X, এখন ৳Y" line, and the new total becomes the reviewed one. The next "yes" places it.
 * This covers new orders and changes to placed orders, product prices and the delivery charge. Reviews remembered before this existed have no `reviewedTotal` and are placed as before.
 
+### Photo memory and colors
+
+Added 2026-12-23, after a playground test: the customer sent the hijab photo, the bot matched it and asked which color, the customer asked "what color is the one I sent?", and the bot said "black" for a grey-blue hijab. The cause: on the follow-up, the photo was no longer sent (only media from the customer's latest messages was), so the model saw "[earlier photo]" and guessed the first listed color.
+
+* **Photo memory**: the customer's latest photo is sent again while it is among the last `PHOTO_MEMORY_MESSAGES` (6) messages, customer and bot together (`loadHistory` in `botEngine.ts`; the same rule in the playground). From an older message only the photo comes back, not a video or voice clip sent with it. On Messenger the photo is downloaded from Facebook again for each of those turns (no cache yet). Catalog photos are still attached only on the turn a new photo arrives.
+* **Prompt** (rule 2): asked about the photo's color, say what it looks like ("ছবিতে ধূসর-নীল লাগছে"), then offer the closest listed colors and let the customer choose; never claim a listed color the photo doesn't show, never default to the first one. A placeholder like "[earlier photo]" means the photo can't be seen: never describe it, ask the customer to send it again.
+* Not in the AI eval yet (it has no photo cases). Test in the playground: send a screenshot of the Jersey Hijab photo (grey-blue), then ask "amar pathano hijab er color ki?". It should not say black.
+
 ### Voice messages
 
 Added 2026-12-23. Voice notes reach the AI the same way photos do: as audio sent inline to Gemini, which understands Bangla speech. There is no separate transcription service.
@@ -173,7 +181,7 @@ Added 2026-12-23. Voice notes reach the AI the same way photos do: as audio sent
 * **Prompt** (rule 2): answer what the customer said as if typed; if it is unclear, ask them to type it; never guess a name, phone, address or size that was not clearly heard. The phone number is still checked by code, as always.
 * **Inbox**: the owner can play the clip (it already showed an audio player).
 * **Playground**: **🎤 Voice** records from the microphone (up to 2 minutes); **Stop & send** sends it like Messenger's mic button, and **Cancel** throws it away. The recording is turned into 16 kHz mono WAV in the browser (`components/pagebot/voice.ts`), since every model accepts WAV while browser WebM support varies. **Attach** also takes an audio file (e.g. an `.m4a` voice note saved from a phone), up to 8 MB. Recording needs `http://localhost:3000` or https; the browser blocks the microphone on a plain LAN address.
-* Like Messenger, the playground resends media only from the customer's messages since the bot's last reply; older photos and voice notes become "[earlier photo]" / "[earlier voice message]".
+* Like Messenger, the playground resends media only from the customer's messages since the bot's last reply (plus the latest photo, see "Photo memory and colors"); older photos and voice notes become "[earlier photo]" / "[earlier voice message]".
 * Not covered by the AI eval yet (it has no audio cases). Test by hand in the playground: ask a price, give an address by voice, mumble on purpose.
 
 ### When the AI is down
@@ -277,7 +285,7 @@ The app starts in Development mode with Standard Access. **Only people with a ro
 
 `backend/src/scripts/seedPagebotDemo.ts` creates **Nilachol Fashion (Demo)**, a small fictional women's clothing shop for trying the AI in the Test Playground without Facebook:
 
-* 8 products: 3 kurtis (one **out of stock**), 2 three-pieces (one unstitched with no sizes), 2 sarees, 1 hijab. Prices from ৳350 to ৳4500. No photos.
+* 8 products: 3 kurtis (one **out of stock**), 2 three-pieces (one unstitched with no sizes), 2 sarees, 1 hijab. Prices from ৳350 to ৳4500. Each product has one catalog photo: a product-only photo with no people (clothes on a hanger, a folded saree, a fabric set), a free Pexels photo of similar clothing, linked by URL (added 2026-12-23).
 * Business info: online only, open 10am–10pm, cash on delivery inside Dhaka, bKash advance of the delivery charge outside Dhaka, 3-day exchange with conditions, no refunds, size guide.
 * Delivery ৳70 inside Dhaka and ৳130 outside. 1–2 days inside Dhaka, 3–5 days outside.
 
@@ -291,6 +299,8 @@ npm run seed:pagebot -- you@example.com   # the email you log in to the dashboar
 The script prints the playground link. A shop only opens for the account that owns it; any other login gets "Shop not found". Running it again deletes that user's previous demo shop (with its test orders and chats) and recreates it, which is also how you reset stock after test orders.
 
 Good things to try: prices and sizes, the out-of-stock georgette kurti, a product that doesn't exist, bargaining, the exchange policy, a question the info doesn't answer (e.g. "showroom kothay?"), a full order inside and outside Dhaka, and a wrong phone number.
+
+**Photo matching:** test photos are not kept in the repo. To try it, attach a phone screenshot of a catalog photo (open it from the Products page), ideally cropped, as a customer would send it. Good harder cases: a different photo of the same lawn set (Pexels 37608684), a lookalike in a color the shop doesn't sell (yellow unstitched set, Pexels 38892118), a saree the shop doesn't sell (blue Banarasi, Pexels 38890438) and something unrelated such as shoes. The bot should match the first, and ask, say "not available" or hand off for the others, never invent a price. Demo shops created before 2026-12-23 got the photo links added in the database. Media downloads send a `PageBot/1.0` user agent, because some image hosts (e.g. Wikimedia) refuse the default `axios` one. Keep in mind the current limit: the AI sees the first photo of the first 10 products with photos.
 
 ## Testing
 

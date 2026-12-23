@@ -37,6 +37,7 @@ import {
   OFF_TOPIC_REPLIES,
   AI_DOWN_REPLY,
   MAX_PENDING_ORDERS,
+  PHOTO_MEMORY_MESSAGES,
   REVIEW_DROPPED,
   toEnglishDigits,
 } from "../services/pagebot/botEngine";
@@ -1022,5 +1023,36 @@ describe("voice messages", () => {
       .send({ history: [{ role: "customer", text: "", mediaDataUrl: "data:audio/webm;codecs=opus;base64,AAAA" }] });
     expect(res.status).toBe(200);
     expect(lastTurn().media).toEqual([{ mimeType: "audio/webm", base64: "AAAA" }]);
+  });
+});
+
+describe("photo memory", () => {
+  const PAGE = "9999999999";
+  const event = (psid: string, text: string, attachments?: any[]) => ({ ...customerEvent(psid, text, attachments), recipient: { id: PAGE } });
+  const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  const say = async (psid: string, text: string) => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি", handoff: false });
+    await enqueueMessagingEvent(PAGE, event(psid, text) as any);
+  };
+
+  beforeAll(async () => {
+    await PagebotShop.create({ ownerId: owner._id, name: "Photo Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it(`keeps the customer's latest photo visible for ${PHOTO_MEMORY_MESSAGES} messages, then shows a placeholder`, async () => {
+    jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("jpeg-bytes"), headers: { "content-type": "image/jpeg" } } as any);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "এটা Jersey Hijab, কোন কালার নেবেন?", handoff: false });
+    await enqueueMessagingEvent(PAGE, event("pm-1", "", [{ type: "image", payload: { url: "https://cdn.example.com/hijab.jpg" } }]) as any);
+
+    await say("pm-1", "amar pathano chobir color ki?"); // photo, bot, this = 3 messages
+    expect(history()[0].media).toEqual([{ mimeType: "image/jpeg", base64: Buffer.from("jpeg-bytes").toString("base64") }]);
+    await say("pm-1", "ar kono color ache?"); // 5 messages: still visible
+    expect(history()[0].media).toHaveLength(1);
+
+    await say("pm-1", "thik ache"); // 7 messages: too old now
+    expect(history()[0].media).toBeUndefined();
+    expect(history()[0].text).toBe("[earlier image]");
   });
 });
