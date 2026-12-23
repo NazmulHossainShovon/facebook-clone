@@ -451,8 +451,8 @@ const playgroundBody = z.object({
       z.object({
         role: z.enum(["customer", "bot", "owner"]),
         text: z.string().max(5000).default(""),
-        /** data:image/...;base64,... for photos the tester attaches */
-        imageDataUrl: z.string().max(12 * 1024 * 1024).optional(),
+        /** data:image/...;base64,... or data:audio/...;base64,... for a photo or voice message the tester sends */
+        mediaDataUrl: z.string().max(12 * 1024 * 1024).optional(),
       })
     )
     .min(1)
@@ -496,7 +496,8 @@ shops.post(
     const body = parse(playgroundBody, req.body, res);
     if (!body) return;
     const history: ChatTurn[] = body.history.map((turn) => {
-      const match = turn.imageDataUrl?.match(/^data:((?:image|video|audio)\/[\w.+-]+);base64,(.+)$/);
+      // Recorders may add parameters, e.g. data:audio/webm;codecs=opus;base64,...
+      const match = turn.mediaDataUrl?.match(/^data:((?:image|video|audio)\/[\w.+-]+)(?:;[\w.+-]+=[\w.+-]+)*;base64,(.+)$/);
       return {
         role: turn.role,
         text: turn.text ?? "",

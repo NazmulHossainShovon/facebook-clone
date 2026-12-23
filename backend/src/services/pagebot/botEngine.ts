@@ -707,7 +707,7 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<Cha
         turn.media = [];
         turn.skippedMedia = [];
         for (const a of m.attachments) {
-          const media = ["image", "video", "audio"].includes(a.type) ? await fetchMedia(a.url) : null;
+          const media = ["image", "video", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
           if (media) turn.media.push(media);
           else turn.skippedMedia.push(a.type);
         }

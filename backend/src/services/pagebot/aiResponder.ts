@@ -201,7 +201,7 @@ ${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
 
 RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
-2. If the customer sends a photo, compare it with the catalog (product photos may be attached, labelled with their id). If you are not sure which product it is, ask, or hand off. Never guess a price for an unknown item.
+2. If the customer sends a photo, compare it with the catalog (product photos may be attached, labelled with their id). If you are not sure which product it is, ask, or hand off. Never guess a price for an unknown item. If the customer sends a voice message, listen to it and answer what they said as if they had typed it (it may be Bangla, Banglish or English). If you cannot understand it, politely ask them to type it instead; never guess an order detail (name, phone, address, size) you did not clearly hear.
 3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem (but a request to cancel an order follows rule 7, and a change to an order follows rule 10), wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
 4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Ask only for what is still missing. Never choose a size, color or quantity for the customer: if they have not said it, ask (quantity may default to 1 only if they clearly want one piece). As soon as the customer has given all of it, fill "orderDraft". The system then sends the customer a review of their details, prices and total (a message starting with 📋) and asks them to confirm, so do not write your own summary or ask for confirmation yourself. If the customer changes a detail after a review, fill "orderDraft" again with the new details.
 5. Set "confirmsOrder" to true ONLY in the turn where the customer clearly confirms the latest 📋 review (e.g. "yes", "confirm", "ji", "ok order koren"); the system then places exactly the reviewed order. In all other turns it must be false. In "orderDraft" use the exact product ids from the catalog. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
@@ -215,10 +215,40 @@ ${placedOrders.filter((o) => o.details).map((o) => placedOrderLine(o, products))
 Messages marked [Shop owner] were written by a human from the shop. Stay consistent with them.`;
 }
 
+// Used when a CDN answers with a vague type such as application/octet-stream
+const MIME_BY_EXTENSION: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  mp4: "video/mp4",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  mp3: "audio/mpeg",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  wav: "audio/wav",
+  webm: "audio/webm",
+};
+
+/** Guesses the type from the file name; `kind` is Messenger's attachment type (image, video, audio). */
+function guessMime(url: string, kind?: string): string | null {
+  const path = url.split("?")[0].toLowerCase();
+  const ext = path.slice(path.lastIndexOf(".") + 1);
+  const mime = MIME_BY_EXTENSION[ext];
+  if (!mime) return null;
+  // Messenger voice clips are .mp4 files that hold only sound
+  if (kind === "audio" && mime === "video/mp4") return "audio/mp4";
+  if (kind && !mime.startsWith(`${kind}/`)) return null;
+  return mime;
+}
+
 /** Downloads media so it can be sent to Gemini inline. Returns null if too big or unreachable. */
 export async function fetchMedia(
   url: string,
-  maxBytes = MAX_MEDIA_BYTES
+  maxBytes = MAX_MEDIA_BYTES,
+  kind?: string
 ): Promise<{ mimeType: string; base64: string } | null> {
   try {
     const res = await axios.get<ArrayBuffer>(url, {
@@ -226,7 +256,8 @@ export async function fetchMedia(
       timeout: 20000,
       maxContentLength: maxBytes,
     });
-    const mimeType = String(res.headers["content-type"] || "").split(";")[0].trim();
+    let mimeType = String(res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    if (!/^(image|video|audio)\//.test(mimeType)) mimeType = guessMime(url, kind) || "";
     if (!/^(image|video|audio)\//.test(mimeType)) return null;
     return { mimeType, base64: Buffer.from(res.data).toString("base64") };
   } catch {

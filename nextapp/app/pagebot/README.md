@@ -9,7 +9,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **AI replies on Messenger**: Customers message the Page; the bot answers from the shop's own product list and business information, always in Bangla (see Business & Compliance Notes).
 * **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
 * **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
-* **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
+* **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well. Customers in Bangladesh often send a voice note instead of typing; the model listens to it directly (no separate speech-to-text step) and answers as if it had been typed (see "Voice messages").
 * **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order. If a price or the delivery charge changed between the review and the "yes", nothing is placed: a fresh review shows the new total ("⚠️ … মোট ছিল ৳560, এখন ৳610") and the customer confirms again.
 * **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
 * **Customer changes**: While an order is still **pending**, the customer can change it in the chat (address, phone, name, size, color, quantity, add or remove a product). The bot shows the new version for review (📋 "অর্ডার নং X বদলে এরকম হবে") and code changes the order on "কনফার্ম", moving stock only by the difference; the Orders page shows "changed by customer". Confirmed/shipped orders go to a human (see "How order changes work").
@@ -21,7 +21,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered; or cancelled; or **returned** when the customer refused the parcel).
 * **Fake order guards**: at most 2 pending orders per chat (a third goes to the owner), a "returned" status that puts the stock back, and a phone history badge on every order ("new customer", or "⚠️ 2 other orders · 1 returned") so the owner can spot fake cash-on-delivery orders (see "Fake order guards").
 * **Status messages to the customer**: When the owner marks a Messenger order confirmed, shipped or delivered, the bot sends the customer a short fixed message (✅ / 🚚 / 📦 with the order number). The Orders page shows whether it was sent, or why not (see "Order status messages").
-* **Test Playground**: Chat with the bot as a customer (including photos) without Facebook. It uses exactly the same prompt and order logic as Messenger.
+* **Test Playground**: Chat with the bot as a customer (including photos, recorded voice messages and audio files) without Facebook. It uses exactly the same prompt and order logic as Messenger.
 * **Encrypted Page tokens**: Facebook Page access tokens are stored AES-256-GCM encrypted and never returned by the API.
 
 ## Dashboard Pages
@@ -165,6 +165,17 @@ Added 2026-12-22. The review is remembered as the AI's draft (no prices), and th
 * On confirm, `priceChanged` (`botEngine.ts`) re-checks the order. If the total differs, nothing is placed or changed: the customer gets a fresh 📋 review with a "⚠️ … মোট ছিল ৳X, এখন ৳Y" line, and the new total becomes the reviewed one. The next "yes" places it.
 * This covers new orders and changes to placed orders, product prices and the delivery charge. Reviews remembered before this existed have no `reviewedTotal` and are placed as before.
 
+### Voice messages
+
+Added 2026-12-23. Voice notes reach the AI the same way photos do: as audio sent inline to Gemini, which understands Bangla speech. There is no separate transcription service.
+
+* **Messenger**: a voice note arrives as an `audio` attachment, an `.mp4` file on Facebook's CDN. `fetchMedia` (`aiResponder.ts`) downloads it (up to 15 MB) only for the customer's latest messages. If the CDN gives a vague type such as `application/octet-stream`, the type is guessed from the file name and the attachment type (a voice `.mp4` → `audio/mp4`). If it cannot be downloaded, the AI is told "customer also sent: audio that you cannot see" instead of the clip being dropped silently.
+* **Prompt** (rule 2): answer what the customer said as if typed; if it is unclear, ask them to type it; never guess a name, phone, address or size that was not clearly heard. The phone number is still checked by code, as always.
+* **Inbox**: the owner can play the clip (it already showed an audio player).
+* **Playground**: **🎤 Voice** records from the microphone (up to 2 minutes); **Stop & send** sends it like Messenger's mic button, and **Cancel** throws it away. The recording is turned into 16 kHz mono WAV in the browser (`components/pagebot/voice.ts`), since every model accepts WAV while browser WebM support varies. **Attach** also takes an audio file (e.g. an `.m4a` voice note saved from a phone), up to 8 MB. Recording needs `http://localhost:3000` or https; the browser blocks the microphone on a plain LAN address.
+* Like Messenger, the playground resends media only from the customer's messages since the bot's last reply; older photos and voice notes become "[earlier photo]" / "[earlier voice message]".
+* Not covered by the AI eval yet (it has no audio cases). Test by hand in the playground: ask a price, give an address by voice, mumble on purpose.
+
 ### When the AI is down
 
 If Gemini still fails after the retries and the fallback model (often the free daily quota ran out), the customer is not left in silence (added 2026-12-21):
@@ -222,7 +233,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
 | GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders, each with `phoneHistory` (the shop's other orders from that phone) |
 | PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock, and so does `returned` (only from shipped/delivered); cancelled and returned are final (409 if it was cancelled meanwhile, e.g. by the customer). Confirmed / shipped / delivered also message the customer on Messenger when allowed; the order's `customerNotice` says whether it was sent |
-| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
+| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, mediaDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
 
 ### Environment Variables (backend `.env`)
 

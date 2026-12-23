@@ -5,6 +5,7 @@
 import crypto from "crypto";
 import request from "supertest";
 import mongoose from "mongoose";
+import axios from "axios";
 
 jest.mock("../services/pagebot/metaGraph", () => {
   const actual = jest.requireActual("../services/pagebot/metaGraph");
@@ -962,5 +963,64 @@ describe("fake order guards", () => {
     expect(byName("g-3").phoneHistory).toEqual({ orders: 1, delivered: 0, cancelled: 0, returned: 1 });
     expect(byName("g-2").phoneHistory).toEqual({ orders: 1, delivered: 0, cancelled: 0, returned: 0 });
     expect(byName("g-4").phoneHistory).toEqual({ orders: 0, delivered: 0, cancelled: 0, returned: 0 });
+  });
+});
+
+describe("voice messages", () => {
+  const PAGE = "8888888888";
+  let shopId: mongoose.Types.ObjectId;
+  const event = (psid: string, attachments: any[]) => ({ ...customerEvent(psid, "", attachments), recipient: { id: PAGE } });
+  const lastTurn = () => {
+    const history = mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+    return history[history.length - 1];
+  };
+
+  beforeAll(async () => {
+    const shop = await PagebotShop.create({
+      ownerId: owner._id,
+      name: "Voice Shop",
+      fbPageId: PAGE,
+      fbPageAccessTokenEnc: encryptToken("page-token"),
+    });
+    shopId = shop._id;
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it("sends a Messenger voice clip to the AI as audio, even when the CDN gives a vague file type", async () => {
+    // Messenger voice clips are .mp4 files; the CDN may call them application/octet-stream
+    jest.spyOn(axios, "get").mockResolvedValueOnce({
+      data: Buffer.from("fake-aac-bytes"),
+      headers: { "content-type": "application/octet-stream" },
+    } as any);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু, লাল কুর্তি আছে ৳850", handoff: false });
+    await enqueueMessagingEvent(
+      PAGE,
+      event("v-1", [{ type: "audio", payload: { url: "https://cdn.fbsbx.com/v/audioclip-123.mp4?_nc=1" } }]) as any
+    );
+    expect(lastTurn().media).toEqual([{ mimeType: "audio/mp4", base64: Buffer.from("fake-aac-bytes").toString("base64") }]);
+    expect(lastTurn().skippedMedia).toEqual([]);
+    expect(mockedGraph.sendText.mock.calls.at(-1)![1]).toBe("জি আপু, লাল কুর্তি আছে ৳850");
+    const conversation = (await PagebotConversation.findOne({ shopId, psid: "v-1" }))!;
+    const saved = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" });
+    expect(saved!.attachments.map((a) => a.type)).toEqual(["audio"]); // the Inbox plays it for the owner
+  });
+
+  it("tells the AI about a voice clip it could not download instead of dropping it", async () => {
+    jest.spyOn(axios, "get").mockRejectedValueOnce(new Error("404"));
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "দুঃখিত, ভয়েসটা শুনতে পাইনি, একটু লিখে দিবেন?", handoff: false });
+    await enqueueMessagingEvent(PAGE, event("v-2", [{ type: "audio", payload: { url: "https://cdn.fbsbx.com/x.mp4" } }]) as any);
+    expect(lastTurn().media).toEqual([]);
+    expect(lastTurn().skippedMedia).toEqual(["audio"]);
+  });
+
+  it("accepts a recorded voice message in the playground", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আছে", handoff: false });
+    const res = await request(app)
+      .post(`/api/pagebot/shops/${shopId}/playground`)
+      .set("Authorization", `Bearer ${generateToken(owner)}`)
+      .send({ history: [{ role: "customer", text: "", mediaDataUrl: "data:audio/webm;codecs=opus;base64,AAAA" }] });
+    expect(res.status).toBe(200);
+    expect(lastTurn().media).toEqual([{ mimeType: "audio/webm", base64: "AAAA" }]);
   });
 });
