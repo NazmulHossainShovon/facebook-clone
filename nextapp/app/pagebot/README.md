@@ -10,12 +10,17 @@ This file is the running record of the product: what it does, how it works, how 
 * **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
 * **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
 * **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
-* **Order taking**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka, shows a summary with the total, and creates the order only after the customer confirms.
+* **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order. If a price or the delivery charge changed between the review and the "yes", nothing is placed: a fresh review shows the new total ("⚠️ … মোট ছিল ৳560, এখন ৳610") and the customer confirms again.
+* **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
+* **Customer changes**: While an order is still **pending**, the customer can change it in the chat (address, phone, name, size, color, quantity, add or remove a product). The bot shows the new version for review (📋 "অর্ডার নং X বদলে এরকম হবে") and code changes the order on "কনফার্ম", moving stock only by the difference; the Orders page shows "changed by customer". Confirmed/shipped orders go to a human (see "How order changes work").
+* **Off-topic limit**: Messages clearly unrelated to the shop (poems, homework, spam) get fixed replies from code: a nudge, then a warning, and on the 3rd in a row the bot stops for that customer and never calls the AI for them again, so nobody can burn the shop's AI quota. The owner sees "bot stopped: off-topic" in the Inbox and can resume it (see "Off-topic messages").
 * **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox.
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
-* **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered, or cancelled).
+* **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered; or cancelled; or **returned** when the customer refused the parcel).
+* **Fake order guards**: at most 2 pending orders per chat (a third goes to the owner), a "returned" status that puts the stock back, and a phone history badge on every order ("new customer", or "⚠️ 2 other orders · 1 returned") so the owner can spot fake cash-on-delivery orders (see "Fake order guards").
+* **Status messages to the customer**: When the owner marks a Messenger order confirmed, shipped or delivered, the bot sends the customer a short fixed message (✅ / 🚚 / 📦 with the order number). The Orders page shows whether it was sent, or why not (see "Order status messages").
 * **Test Playground**: Chat with the bot as a customer (including photos) without Facebook. It uses exactly the same prompt and order logic as Messenger.
 * **Encrypted Page tokens**: Facebook Page access tokens are stored AES-256-GCM encrypted and never returned by the API.
 
@@ -45,14 +50,23 @@ Find the shop by Page ID → save the customer message (duplicate retries ignore
         │
         ├─ bot off for the shop, or paused for this customer → stop (owner handles it)
         ▼
+Wait until the customer has been quiet for 3 s (at most 10 s after their first message), then answer
+all their new messages in one AI call (see "Combining quick messages")
+        │
+        ├─ owner paused the bot or replied by hand during the wait, or nothing new to answer → stop
+        ▼
 Load the last 24 messages + download the latest photos/videos
         │
         ▼
 Gemini: system prompt (business info + full catalog + rules) + chat history (+ catalog photos if the
-customer sent a photo) → JSON { reply, handoff, order }
+customer sent a photo) → JSON { reply, handoff, orderDraft, confirmsOrder }
         │
-        ├─ order present → validate + reserve stock + create order → send reply + order summary
-        ├─ order invalid → send "Sorry, I couldn't place the order yet: <reason>"
+        ├─ Gemini still failing after retries (quota, outage) → send "দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে…"
+        │     once, mark the conversation "AI error: needs you", stop (see "When the AI is down")
+        ├─ confirmsOrder + a reviewed order is remembered (and orderDraft is absent or the same)
+        │     → validate + reserve stock + create THE REVIEWED order → send "order received" summary, then the AI's reply
+        ├─ orderDraft new or changed → check it (no saving) → send the 📋 review, remember it on the conversation
+        │     (check fails → send "অর্ডারের তথ্যে একটু সমস্যা: <reason>" and forget the old review)
         ├─ handoff → send reply, mark conversation "needs you" and pause the bot for it
         ▼
 Send the reply with the Send API, save it with its Facebook message id
@@ -61,9 +75,109 @@ Send the reply with the Send API, save it with its Facebook message id
 
 Messages from the same customer are processed one at a time, in order (an in-memory chain per Page + customer), so two quick messages never get two overlapping answers.
 
+### Combining quick messages
+
+Customers often type "hi", "red kurti", "price koto?" as three messages a second apart (added 2026-12-21). Answering each one cost three AI calls and gave three replies, the first two answering half a question.
+
+* Every message is **saved at once**, but the answer waits until the customer has been quiet for **3 s** (`PAGEBOT_COMBINE_MS`). Each new message restarts the wait, up to **10 s** after the first one so a customer who keeps typing still gets an answer.
+* Then **one** AI call answers everything since the bot's last reply. The AI already sees back-to-back customer messages as one turn, so nothing changed in the prompt.
+* The answer step reads the conversation fresh: if the owner paused the bot or replied by hand during the wait, the bot says nothing.
+* Off-topic strikes, cancel and order steps count the combined messages as one turn.
+* The **playground** does the same in the browser: it waits 3 s ("waiting for more messages…"), you can keep typing while the bot is "typing…", and messages sent meanwhile get their own answer after it.
+* The wait timers are in memory, like the per-customer chain: a restart during the wait drops that answer (see "Durable queue" in the roadmap).
+
 ### Why the AI returns JSON instead of calling tools
 
-For the MVP the whole catalog fits in the prompt ("level 1" knowledge), and Gemini's structured output (`responseSchema`) gives one predictable answer per turn: the reply, a handoff flag, and an order only on the turn the customer confirms. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
+For the MVP the whole catalog fits in the prompt ("level 1" knowledge), and Gemini's structured output (`responseSchema`) gives one predictable answer per turn: the reply, a handoff flag, an order draft once all details are known, a yes/no "the customer confirmed the review", and a `cancel` object (`request` or `confirm`, with an optional order code).
+
+Two schema settings keep the fast model reliable (found by the eval, 2026-12-21, when adding cancel): `orderDraft`, `confirmsOrder` and `cancel` are **required but nullable**, so the model decides on them every turn instead of leaving them out, and `propertyOrdering` makes it fill the actions **before** writing `reply`. With the reply first, it sometimes wrote "here is your review" and then left `orderDraft` empty (no review, no order). Adding three separate top-level cancel fields made that much worse, so cancel is one small object.
+
+### Code guards on the AI's text (found by the eval, 2026-12-20)
+
+Rules in the prompt were not enough for the fast model, so code enforces these:
+
+* **English digits**: Bangla digits in the AI's replies are converted (`toEnglishDigits`). The prompt asked for English digits, but "১ থেকে ২ দিন" still came back in 8 of 21 eval cases.
+* **Never "order confirmed"**: on the turn an order is placed, sentences claiming it is confirmed are removed (`dropConfirmedClaims`); the rest (e.g. bKash instructions) is kept.
+* **Bangla text is normalized before matching** (`normalizeBangla`, Unicode NFC): letters like য় can be stored as one character or as য + ়, which look the same but are different text. Gemini sometimes sends the one-character form, so the "confirmed" filter missed "কনফার্ম করা হয়েছে" (found in playground testing, 2026-12-21). The AI's reply and the eval's text are normalized first.
+* **No false "order taken"**: if the AI says the customer confirmed but no review is waiting, a fixed message (`NOTHING_TO_CONFIRM`) asks for the details again instead of the AI's text.
+* **Short product ids**: the prompt lists products as `P1`, `P2`, … and `toRealIds` maps them back (exact product names also work). The 24-character database ids differ only in the last characters, and a two-product order failed when one was mistyped.
+
+### How cancelling works
+
+The AI only spots the wish to cancel (`cancel.action = "request"`); code does the rest, in `botEngine.ts`:
+
+* Only this customer's orders count: the conversation's orders on Messenger, and the orders placed in that test chat on the playground (the browser sends their ids, `orderIds`, because the playground has no conversation in the database).
+* Which order: the code the customer named, else their only pending order. With several pending orders the bot asks for the order number. With none, it says so and asks for a number if they ordered elsewhere; an unknown number goes to a human.
+* Pending → a ❌ question showing the order, remembered for **one** message (`pendingCancel`: on the conversation for Messenger, in the browser for the playground). On "yes" (`cancel.action = "confirm"`) `cancelOrder` cancels it in one database step (only if still pending) and returns the stock. If the owner confirmed it meanwhile, nothing is cancelled and it goes to a human.
+* Confirmed, shipped or delivered → handed to a human ("…এর মধ্যে কনফার্ম হয়ে গেছে, তাই এখান থেকে বাতিল করা যাচ্ছে না"). Already cancelled → says so.
+* Still reviewing (📋 shown, nothing placed) → the review is dropped ("ঠিক আছে, অর্ডারটি করা হয়নি").
+* The AI may never say an order is cancelled: if its reply claims it (`claimsCancelled`), the code starts the flow above instead of sending that text.
+* Owner and customer cancels share `cancelOrder` (orderService.ts), so two cancels at once can't return the stock twice. A customer who cancels and orders the same thing again gets a new order (the 10-minute repeat check skips cancelled orders).
+
+### How order changes work
+
+Added 2026-12-22. Customers often write "address change korbo" or "M er bodle L diben" after ordering.
+
+* The AI sees the full details of this customer's **pending** orders (items with the same `P1` ids as the catalog, name, phone, address, area) in rule 10 of the prompt; other orders only by code and status.
+* To change one, the AI fills the normal `orderDraft` with the **complete new order** and sets `orderDraft.replacesOrder` to the order's code. There is no new top-level schema field, because adding top-level fields made the fast model drop `orderDraft` before (see above).
+* Code (`reviewEdit` in `botEngine.ts`) finds the order in this chat: unknown code or not pending → handed to a human ("এর মধ্যে কনফার্ম হয়ে গেছে…"), cancelled → says so. Otherwise it checks the new version like a new order, counting the stock this order already holds as available (so changing the address of an order holding the last piece works), and sends a 📋 review headed "অর্ডার নং X বদলে এরকম হবে". The draft (with `replacesOrder`) is remembered as `pendingOrder`, exactly like a new order's review.
+* On the customer's confirm, `applyOrderEdit` (`orderService.ts`) takes only the extra stock needed, changes the order in one database step **only if it is still pending**, then gives back stock no longer needed. If the owner confirmed it in the meantime, nothing changes, the stock is put back, and the chat goes to a human. The customer gets "✏️ অর্ডার নং X আপডেট করা হয়েছে" with the new details and total; the order gets `customerEditedAt`.
+* Not handled yet: if the AI forgets `replacesOrder`, the change looks like a new order (the customer still sees a normal 📋 review first). The `change` eval group watches for this.
+
+### Fake order guards
+
+Added 2026-12-22. Fake cash-on-delivery orders (the parcel is refused at the door) cost the shop the courier charge both ways, and a bot that takes orders makes them easier. The guards help the owner decide; the bot never accuses or blocks anyone.
+
+* **Pending limit**: a chat may have `MAX_PENDING_ORDERS` (2) orders waiting. A third new order is not reviewed or placed: the customer is told their orders (by code) are waiting for the shop, and the chat is handed to the owner. Changing or cancelling a waiting order still works.
+* **"returned" status**: the owner can mark a **shipped or delivered** order returned (the customer refused it or sent it back). One database step (`returnOrder`), the stock goes back, and like "cancelled" it is final (it can't be cancelled afterwards, so stock is never returned twice). Pending/confirmed orders are cancelled instead.
+* **Phone history**: the orders API adds `phoneHistory: { orders, delivered, cancelled, returned }` to each order, counting this shop's **other** orders from the same phone number (playground orders only against playground orders). The Orders page shows "new customer", or e.g. "2 other orders · 1 delivered", in red with ⚠️ when the number has a return or 2+ cancels.
+* Not built (decided 2026-12-22): blocking numbers, cross-shop/courier fraud checks, forcing advance payment. The shop's own business info decides advance payment.
+
+### Order status messages
+
+Added 2026-12-22. Before this, the customer never heard back after "📝 আপনার অর্ডারটি নেওয়া হয়েছে".
+
+* `PATCH …/orders/:orderId` calls `notifyOrderStatus` (`botEngine.ts`) after the status change. Fixed texts, no AI: confirmed "✅ আপনার অর্ডার নং X কনফার্ম করা হয়েছে…", shipped "🚚 … পাঠিয়ে দেওয়া হয়েছে…", delivered "📦 … ডেলিভারি হয়েছে…".
+* Nothing is sent for owner cancels (the owner should explain those personally), for playground orders, or for orders without a chat.
+* **24-hour rule**: Facebook lets a Page send normal messages only within 24 hours of the customer's last message. If the customer's last message is older, nothing is sent and the Orders page says "Customer not told … Please call them". Sending later updates needs Facebook's message tags / utility messages, which need checking against a real Page and App Review (roadmap).
+* The result is stored on the order (`customerNotice: { status, at, sent, reason }`) and shown under it. A failed send never blocks the status change.
+* The message goes through the same per-customer chain as incoming events and is saved with its message id, so Facebook's echo of it is recognised as the bot's and does not pause the bot like an owner reply would. It also appears in the Inbox and in the history the AI sees.
+
+### Off-topic messages
+
+Goal: someone with no intention to buy can't keep the AI busy and use up the shop's quota (decided 2026-12-21).
+
+* The AI adds one yes/no to its answer, `offTopic`: true only for messages clearly unrelated to the shop. Greetings, small talk, thanks, complaints and anything about products, photos, prices, orders, delivery, payment or exchange are never off-topic; when unsure, not off-topic.
+* It only counts when the AI found nothing shop-related to do (no order draft, confirm, cancel or handoff), so a complaint is handed off, not counted.
+* Code counts them **in a row** (`offTopicStrikes` on the conversation; any shopping message resets it to 0) and sends fixed replies (`OFF_TOPIC_REPLIES`), never the AI's answer to the off-topic question:
+  1. a nudge: "আমি শুধু এই শপের প্রোডাক্ট, দাম, অর্ডার আর ডেলিভারি নিয়ে সাহায্য করতে পারি 😊 কী জানতে চান?"
+  2. a warning that the bot will stop
+  3. "এই চ্যাটে বট বন্ধ করা হলো…", then the bot is paused for that customer (`botStoppedOffTopic`) and no AI call is made for their messages.
+* The **bot** stops, the customer is not blocked: the owner can still reply by hand, and "Resume bot" in the Inbox clears the strikes. A real buyer judged wrongly can be rescued.
+* This stops one person. Someone with many accounts still gets about 3 AI calls per account; a per-shop daily cap (roadmap) is the safety net for that.
+* Playground: the browser keeps the count (`offTopicStrikes`); New chat resets it.
+
+### Price changes after the review
+
+Added 2026-12-22. The review is remembered as the AI's draft (no prices), and the order is priced from the database when it is placed. So if the owner changed a price between the review and a late "yes", the customer used to be charged the new price without seeing it.
+
+* With every review, code stores the total the customer saw (`pendingOrder.reviewedTotal`; set by code, never by the AI).
+* On confirm, `priceChanged` (`botEngine.ts`) re-checks the order. If the total differs, nothing is placed or changed: the customer gets a fresh 📋 review with a "⚠️ … মোট ছিল ৳X, এখন ৳Y" line, and the new total becomes the reviewed one. The next "yes" places it.
+* This covers new orders and changes to placed orders, product prices and the delivery charge. Reviews remembered before this existed have no `reviewedTotal` and are placed as before.
+
+### When the AI is down
+
+If Gemini still fails after the retries and the fallback model (often the free daily quota ran out), the customer is not left in silence (added 2026-12-21):
+
+* The bot sends one fixed message: "দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।"
+* The conversation gets `aiFailed` + `needsHuman`; the Inbox shows "AI error: needs you" with a short explanation.
+* The bot is **not** paused: the next customer message tries the AI again. While it keeps failing, the message is not repeated (only sent if the bot's last message was something else).
+* When the AI answers again, `aiFailed` clears; "needs you" stays until the owner resumes the bot, because the customer's earlier question went unanswered.
+* There is no push or email alert to the owner yet (roadmap). The playground still shows the raw error, which is more useful while testing.
+
+### Why the AI does not retype the order on "confirm"
+
+First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
 
 ## Backend
 
@@ -78,7 +192,7 @@ Code lives in `backend/src`:
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -104,11 +218,11 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product |
 | GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations |
 | GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation |
-| PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you" |
+| PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you", the AI-error flag and the off-topic strikes |
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
-| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders |
-| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock; cancelled is final |
-| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }] }` → `{ messages, handoff, order }` |
+| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders, each with `phoneHistory` (the shop's other orders from that phone) |
+| PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock, and so does `returned` (only from shipped/delivered); cancelled and returned are final (409 if it was cancelled meanwhile, e.g. by the customer). Confirmed / shipped / delivered also message the customer on Messenger when allowed; the order's `customerNotice` says whether it was sent |
+| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
 
 ### Environment Variables (backend `.env`)
 
@@ -116,6 +230,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 |---|---|---|
 | `GEMINI_API_KEY` | yes | Google AI Studio key (already used by `/api/gemini`) |
 | `PAGEBOT_GEMINI_MODEL` | no | Default `gemini-flash-lite-latest`: about 1 s per reply. `gemini-flash-latest` is smarter but took 40–60 s per reply on the free tier in our test (Dec 2026), too slow for chat |
+| `PAGEBOT_COMBINE_MS` | no | Default `3000`. How long the bot waits for more messages before answering (capped at 10 s from the first message). `0` answers at once (the unit tests use this) |
 | `PAGEBOT_GEMINI_FALLBACK_MODEL` | no | Default `gemini-flash-latest`. Tried once after the main model fails 3 times with overload/rate-limit errors (the free tier often answers 503 "high demand"). `none` disables it |
 | `FB_APP_SECRET` | for Messenger | Meta app → App settings → Basic → App secret. Webhooks are rejected without it |
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
@@ -139,7 +254,8 @@ The app starts in Development mode with Standard Access. **Only people with a ro
 ## Business & Compliance Notes (decisions so far)
 
 * Market: Facebook-Page-based sellers in Bangladesh (clothing first, then food and others). First pilot: one real fashion Page.
-* Reply language is fixed for every shop, not a shop setting: the bot always writes everyday Bangladeshi Bangla in Bangla letters, even when the customer writes in English or Banglish. Product names, sizes, phone numbers and order codes stay in English, and numbers use English digits (৳850). Why: every customer is in Bangladesh and can read Bangla, one fixed language keeps replies consistent and easy to test, and the fast AI model mixed languages when it had to choose. The bot's fixed messages (order confirmation, order errors, handoff) are in Bangla too. Revisit only if shop owners ask for an English option.
+* The bot never tells a customer an order is "confirmed". When the customer confirms the 📋 review, the order is saved as pending and the chat says "📝 আপনার অর্ডারটি নেওয়া হয়েছে" (received) with the order number and totals; the AI's reply comes after it and only says what the customer still has to do (e.g. pay the delivery charge by bKash and send the transaction ID). The owner checks the payment and confirms by hand on the Orders page. Why: the system cannot see bKash payments, and saying "confirmed" before the owner has looked overpromised (found in playground testing, 2026-12-20). Later option: a "waiting for payment" status that stores the transaction ID on the order.
+* Reply language is fixed for every shop, not a shop setting: the bot always writes everyday Bangladeshi Bangla in Bangla letters, even when the customer writes in English or Banglish. Product names, sizes, phone numbers and order codes stay in English, and numbers use English digits (৳850). Why: every customer is in Bangladesh and can read Bangla, one fixed language keeps replies consistent and easy to test, and the fast AI model mixed languages when it had to choose. The bot's fixed messages (order received, order errors, handoff) are in Bangla too. Revisit only if shop owners ask for an English option.
 * Legal: sole proprietorship trade license from DNCC/DSCC + e-TIN, then a business bank account and a domain. Needed for Meta Business Verification and later for bKash/Nagad merchant accounts.
 * Meta: build and pilot in Development mode with testers → Business Verification → App Review (`pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `pages_show_list`; `pages_manage_engagement` if we add comment replies). App Review needs a privacy policy, a data deletion page and a screencast per permission.
 * Messaging rules: replies use `messaging_type: RESPONSE`, valid only within 24 hours of the customer's last message, which a reply bot always is. No promotional messages.
@@ -174,6 +290,34 @@ TEST_MONGODB_URI=mongodb://localhost:27017/x npx jest src/tests/pagebot.test.ts
 
 Graph API and Gemini are mocked; a local MongoDB is needed (the test uses a `pagebot-test` database and drops it). For the real AI, use the dashboard **Test Playground**.
 
+Two kinds of tests, on purpose:
+
+| | Unit tests (`pagebot.test.ts`) | AI evals (`npm run eval:pagebot`) |
+|---|---|---|
+| Question | Does our code handle whatever the AI says correctly? | Does the real AI behave well? |
+| Gemini | Fake (each test says what the AI "answered") | Real |
+| Cost / speed | Free, seconds | ~34 Gemini requests, ~3-4 min for a full run |
+| Result | Pass / fail, same every time | Pass rate per case (the AI varies between runs) |
+| When | Every change | Before a release, or after changing the prompt or order logic |
+
+### AI evals
+
+```bash
+cd backend
+npm run eval:pagebot -- --list          # cases and request counts, calls nothing
+npm run eval:pagebot                    # all 31 cases once (~71 requests)
+npm run eval:pagebot -- orders          # one group: language | facts | handoff | orders | cancel | change | offtopic
+npm run eval:pagebot -- order-two-items # one case by id
+npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky behaviour
+```
+
+* Files: `backend/src/evals/pagebot/` (`cases.ts` the conversations, `checks.ts` the checks, `run.ts` the runner).
+* Each conversation runs through the same `runAiTurn` as Messenger and the playground, against a fresh demo shop in a throwaway database (`pagebot_eval` on the `MONGODB_URI` server, dropped at the end; the runner refuses any database whose name doesn't start with `pagebot_eval`).
+* Every check is plain code, no AI judging the AI: Bangla letters, English digits, no markdown, every ৳ amount exists in the shop data, handoff yes/no, review shown, the saved order's total/phone/items, the AI never saying "order confirmed", the ❌ cancel question and whether the order ended up cancelled, the change review and whether the one order was changed (not a second one made), the off-topic count and the bot stopping.
+* Quota: it prints the request count first, runs one request at a time with a 4 s pause (`--delay` to change) to stay under the free tier's per-minute limit, and reports how many requests it really made (retries included). Set `PAGEBOT_EVAL_GEMINI_API_KEY` to a key from a separate Google project to keep evals off the live bot's daily quota.
+* A JSON report with every transcript goes to `backend/eval-results/` (git-ignored), to compare runs before and after a change.
+* Exit code is 1 if any run failed, 2 if the runner itself broke.
+
 ## Known Limitations / Roadmap
 
 * **Facebook Login connect flow** instead of pasting a Page token (needs `pages_show_list` etc.; long-lived Page tokens from the user token).
@@ -181,8 +325,11 @@ Graph API and Gemini are mocked; a local MongoDB is needed (the test uses a `pag
 * **Send product photos** back to customers (needs publicly reachable image URLs).
 * **Durable queue**: processing is in-process. A restart during an AI call drops that reply, and the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.
 * **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses the first 10 products with photos. Beyond that: search / embeddings.
-* **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, COD fraud check.
-* **Usage limits & billing** per shop (AI replies per month).
+* **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, a cross-shop COD fraud check (our phone history only covers this shop).
+* **Usage limits & billing** per shop (AI replies per month), plus a per-shop daily AI cap and per-customer rate limits against quota abuse from many accounts.
+* **Status updates after 24 hours**: use Facebook's allowed message tags / utility templates so "shipped" can reach a customer who last wrote days ago. Needs checking against current Meta rules and App Review.
+* **Owner alerts**: push / email / Messenger alert when a chat needs the owner (handoff or AI error). Today the only signal is the Inbox badge.
 * **Privacy policy + data deletion callback** pages, required for App Review.
 * **Realtime inbox** (socket.io is already in the backend) instead of polling.
 * Playground orders are real orders (marked "test") and reserve stock: cancel them to return the stock.
+* **Occasional Banglish replies**: after the cancel change the eval caught about 1 Banglish reply (Bangla in English letters) in 30 runs. Possible fix: if a reply has almost no Bangla letters, ask the model once more.

@@ -30,6 +30,9 @@ export type Conversation = {
   customerName?: string;
   botPaused: boolean;
   needsHuman: boolean;
+  /** The bot stopped itself after 3 off-topic messages in a row. */
+  botStoppedOffTopic?: boolean;
+  aiFailed?: boolean;
   lastMessageAt: string;
   lastMessagePreview: string;
 };
@@ -42,8 +45,10 @@ export type Message = {
   createdAt: string;
 };
 
-export type OrderStatus = "pending" | "confirmed" | "shipped" | "delivered" | "cancelled";
-export const ORDER_STATUSES: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered", "cancelled"];
+export type OrderStatus = "pending" | "confirmed" | "shipped" | "delivered" | "returned" | "cancelled";
+export const ORDER_STATUSES: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered", "returned", "cancelled"];
+/** What the shop's other orders with the same phone number did (sent with each order by the API). */
+export type PhoneHistory = { orders: number; delivered: number; cancelled: number; returned: number };
 
 export type Order = {
   _id: string;
@@ -59,6 +64,12 @@ export type Order = {
   total: number;
   note: string;
   status: OrderStatus;
+  /** Who cancelled it, when cancelled. */
+  cancelledBy?: "owner" | "customer";
+  customerEditedAt?: string;
+  phoneHistory?: PhoneHistory;
+  /** The last status update sent (or not) to the customer on Messenger. */
+  customerNotice?: { status: OrderStatus; at: string; sent: boolean; reason?: string };
   createdAt: string;
 };
 

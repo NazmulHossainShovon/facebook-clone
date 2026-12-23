@@ -3,13 +3,16 @@ import type { Orientation } from '@/lib/logo';
 // The instruction given to the AI that writes one image prompt per voice.
 // Also copied to the clipboard when no Gemini key is set, so it can be pasted
 // into ChatGPT instead.
-// Default look: human-like characters, but clearly 3D cartoon / game style,
-// never photorealistic people.
+// Default look: semi-realistic painting, in between a 3D cartoon and a photo.
 export const DEFAULT_STYLE =
-  'stylized 3D cartoon, like a modern animated movie or video game, soft lighting, vibrant colors';
+  'semi-realistic digital painting, painterly illustration with natural human proportions, soft visible brush texture, warm natural lighting, rich but natural colors';
 
-// The default used before the cartoon look; saved settings with it are upgraded.
-export const OLD_DEFAULT_STYLE = 'photorealistic, cinematic lighting';
+// Earlier defaults (photorealistic, then 3D cartoon); saved settings with one
+// of these are upgraded to DEFAULT_STYLE.
+export const OLD_DEFAULT_STYLES = [
+  'photorealistic, cinematic lighting',
+  'stylized 3D cartoon, like a modern animated movie or video game, soft lighting, vibrant colors',
+];
 
 export function buildInstruction(parts: string[], style: string, orientation: Orientation = 'vertical') {
   const shape = orientation === 'landscape' ? 'horizontal landscape (16:9)' : 'vertical (9:16)';
@@ -30,7 +33,7 @@ export function buildInstruction(parts: string[], style: string, orientation: Or
     `- ${shape[0].toUpperCase()}${shape.slice(1)} composition. No text, letters, captions or watermarks in the image.`,
     `- Visual style for every image: ${style}`,
     '- Do not write the style words in the prompts: the app adds the style to the start of every prompt itself. Just describe the scene so it fits that style.',
-    '- People are stylized 3D cartoon characters (human-like, with expressive features, like characters in an animated movie or a video game), never photorealistic or real-looking humans. Unless the style above clearly asks for realism, avoid words like "photorealistic", "realistic", "photo", "ultra-detailed skin" or "cinematic photograph".',
+    '- People are drawn in a semi-realistic painted style: natural human proportions and believable features, but clearly a painting or illustration, not a photograph and not a 3D cartoon. Unless the style above clearly asks otherwise, avoid words like "photorealistic", "photo", "ultra-detailed skin", "cinematic photograph", "3D", "cartoon", "Pixar" or "video game".',
     '',
     'Narration parts:',
     numbered,

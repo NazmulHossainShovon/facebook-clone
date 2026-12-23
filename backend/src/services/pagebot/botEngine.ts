@@ -7,12 +7,94 @@ import {
   PagebotConversation,
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
-import { ChatTurn, fetchMedia, generateReply } from "./aiResponder";
-import { createOrderFromAi, orderSummary } from "./orderService";
+import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply } from "./aiResponder";
+import {
+  applyOrderEdit,
+  cancelledMessage,
+  cancelOrder,
+  cancelQuestion,
+  checkOrder,
+  createOrderFromAi,
+  editedMessage,
+  orderSummary,
+  reviewMessage,
+  sameOrder,
+} from "./orderService";
 import { decryptToken } from "./tokenCrypto";
 import { getCustomerName, sendText, sendTyping } from "./metaGraph";
 
 const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
+/** Sent (once) when the AI can't answer at all, e.g. the Gemini quota ran out. */
+export const AI_DOWN_REPLY =
+  "দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
+/** Sent when the customer says "confirm" but no order review is waiting (the AI must not claim an order). */
+export const NOTHING_TO_CONFIRM =
+  "দুঃখিত, অর্ডারটা এখনো নেওয়া হয়নি। প্রোডাক্ট, সাইজ/কালার, আপনার নাম, ফোন নম্বর আর পুরো ঠিকানা আরেকবার লিখে দিন।";
+
+const BANGLA_DIGITS = "০১২৩৪৫৬৭৮৯";
+/** The shop writes numbers with English digits; the AI often slips into Bangla ones. */
+export function toEnglishDigits(text: string): string {
+  return text.replace(/[০-৯]/g, (d) => String(BANGLA_DIGITS.indexOf(d)));
+}
+
+/**
+ * Some Bangla letters (য়, ড়, ঢ়) can be stored as one character or as two (য + ়). They look the
+ * same, but a pattern written one way misses text written the other way. NFC turns both into
+ * the same two-character form, so normalize text (and patterns) before matching.
+ */
+export function normalizeBangla(text: string): string {
+  return text.normalize("NFC");
+}
+
+const CONFIRMED_CLAIM = new RegExp(
+  normalizeBangla(String.raw`(কনফার্ম|নিশ্চিত)\s*(করা\s*)?(হয়েছে|হয়ে গেছে|হলো)|\bconfirmed\b`),
+  "i"
+);
+/**
+ * Removes sentences saying the order is confirmed: only the owner confirms, after checking.
+ * Used on the turn an order is placed, where such a sentence is always false. Keeps the rest
+ * (e.g. bKash payment instructions).
+ */
+export function dropConfirmedClaims(text: string): string {
+  return dropSentences(text, CONFIRMED_CLAIM);
+}
+
+/** "The order is cancelled": only code cancels orders, so the AI must never say it. */
+const CANCELLED_CLAIM = new RegExp(
+  normalizeBangla(
+    String.raw`(বাতিল|ক্যানসেল|ক্যান্সেল)\s*(করা\s*)?(হয়েছে|হয়ে গেছে|হলো|করে দিয়েছি|করে দেওয়া হয়েছে|করেছি)|\bcancell?ed\b`
+  ),
+  "i"
+);
+export function claimsCancelled(text: string): boolean {
+  return CANCELLED_CLAIM.test(normalizeBangla(text));
+}
+
+function dropSentences(text: string, pattern: RegExp): string {
+  return normalizeBangla(text)
+    .split(/(?<=[।!?])\s*|(?<=\.)\s+/)
+    .filter((sentence) => !pattern.test(sentence))
+    .join(" ")
+    .trim();
+}
+
+/**
+ * Fixed replies to off-topic messages in a row: a nudge, a warning, then the bot stops for this
+ * customer (no more AI calls) until the owner resumes it. Code, not the AI, so they can't be argued with.
+ */
+export const OFF_TOPIC_REPLIES = [
+  "আমি শুধু এই শপের প্রোডাক্ট, দাম, অর্ডার আর ডেলিভারি নিয়ে সাহায্য করতে পারি 😊 কী জানতে চান?",
+  "অনুগ্রহ করে কেনাকাটা নিয়েই প্রশ্ন করুন। আবার কেনাকাটার বাইরের প্রশ্ন করলে এই চ্যাটে বট আর উত্তর দেবে না।",
+  "এই চ্যাটে বট বন্ধ করা হলো। দরকার হলে শপের টিম আপনার সাথে যোগাযোগ করবে।",
+];
+export const OFF_TOPIC_LIMIT = OFF_TOPIC_REPLIES.length;
+
+/** Sent when the customer asks to cancel but has no order in this chat. */
+export const NO_ORDER_TO_CANCEL =
+  "এই চ্যাটে আপনার কোনো অর্ডার পাচ্ছি না। অন্য কোথাও অর্ডার করে থাকলে অর্ডার নং দিন, আমাদের টিম দেখে নেবে।";
+/** Sent when the customer drops the order they were reviewing (nothing was placed yet). */
+export const REVIEW_DROPPED = "ঠিক আছে, অর্ডারটি করা হয়নি। আর কিছু লাগলে জানাবেন।";
+const STATUS_BN: Record<string, string> = { confirmed: "কনফার্ম", shipped: "শিপ", delivered: "ডেলিভারি", returned: "ফেরত" };
 
 export type TurnResult = {
   /** Messages to send to the customer, in order. */
@@ -20,44 +102,326 @@ export type TurnResult = {
   handoff: boolean;
   handoffReason?: string;
   order?: IPagebotOrder;
+  /** The reviewed order to remember for the next turn (null = nothing pending). */
+  pendingOrder: AiOrder | null;
+  /** The order cancelled by the customer this turn, if any. */
+  cancelledOrder?: IPagebotOrder;
+  /** The placed order the customer changed this turn, if any. */
+  editedOrder?: IPagebotOrder;
+  /** Id of the order the bot just asked "cancel this?" about (null = none). Lasts one turn. */
+  pendingCancel: string | null;
+  /** Off-topic messages in a row after this turn (0 once the customer talks about shopping). */
+  offTopicStrikes: number;
+  /** The bot stops for this customer now: too many off-topic messages. */
+  botStopped: boolean;
 };
 
 /**
- * One AI turn: ask the model, turn a confirmed order into a real one, and decide what to send.
+ * One AI turn: ask the model, show a complete order for review, turn a confirmed one into a
+ * real order, and decide what to send.
  * Used by both the Messenger webhook and the dashboard playground, so they behave the same.
  */
 export async function runAiTurn(
   shop: IPagebotShop,
   history: ChatTurn[],
-  opts: { conversationId?: mongoose.Types.ObjectId; source: "messenger" | "playground" }
+  opts: {
+    conversationId?: mongoose.Types.ObjectId;
+    source: "messenger" | "playground";
+    /** The order shown for review in an earlier turn, if any. */
+    pendingOrder?: AiOrder | null;
+    /** The order the bot asked "cancel this?" about last turn, if any. */
+    pendingCancel?: string | null;
+    /** Playground only: the orders placed in this test chat (it has no conversation in the database). */
+    orderIds?: string[];
+    /** Off-topic messages in a row before this one. */
+    offTopicStrikes?: number;
+  }
 ): Promise<TurnResult> {
+  const strikesBefore = opts.offTopicStrikes ?? 0;
+  if (strikesBefore >= OFF_TOPIC_LIMIT) {
+    // Already stopped (the playground keeps sending): no AI call at all
+    return { messages: [], handoff: false, pendingOrder: opts.pendingOrder ?? null, pendingCancel: null, offTopicStrikes: strikesBefore, botStopped: true };
+  }
+
   const products = await PagebotProduct.find({ shopId: shop._id, active: true }).sort({ name: 1 }).limit(300);
-  const placed = opts.conversationId
-    ? await PagebotOrder.find({ shopId: shop._id, conversationId: opts.conversationId })
-        .sort({ createdAt: -1 })
-        .limit(5)
-        .select("code")
-    : [];
+  // This customer's own orders: the only ones the bot may talk about or cancel
+  const placed = await PagebotOrder.find(customerOrders(shop, opts)).sort({ createdAt: -1 }).limit(10);
 
-  const ai = await generateReply(shop, products, history, placed.map((o) => o.code));
-  const result: TurnResult = { messages: [], handoff: ai.handoff, handoffReason: ai.handoffReason };
+  const ai = await generateReply(
+    shop,
+    products,
+    history,
+    placed.slice(0, 5).map((o) => ({
+      code: o.code,
+      status: o.status,
+      // Full details only for orders the customer may still change
+      details:
+        o.status === "pending"
+          ? {
+              customerName: o.customerName,
+              phone: o.phone,
+              address: o.address,
+              deliveryArea: o.deliveryArea,
+              note: o.note,
+              items: o.items.map((i) => ({ productId: String(i.productId), size: i.size, color: i.color, quantity: i.quantity })),
+            }
+          : undefined,
+    }))
+  );
+  if (ai.orderDraft) {
+    const code = cleanCode(ai.orderDraft.replacesOrder);
+    ai.orderDraft = { ...ai.orderDraft, replacesOrder: code || undefined };
+  }
+  ai.reply = normalizeBangla(toEnglishDigits(ai.reply));
+  const result: TurnResult = {
+    messages: [],
+    handoff: ai.handoff,
+    handoffReason: ai.handoffReason,
+    pendingOrder: opts.pendingOrder ?? null,
+    pendingCancel: null,
+    offTopicStrikes: 0,
+    botStopped: false,
+  };
 
-  if (ai.order) {
-    const outcome = await createOrderFromAi(shop, ai.order, opts);
+  // Off-topic only counts when the AI found nothing shop-related to do with the message
+  const offTopic =
+    ai.offTopic &&
+    !ai.handoff &&
+    !ai.orderDraft &&
+    !ai.confirmsOrder &&
+    !ai.wantsCancel &&
+    !ai.confirmsCancel &&
+    !claimsCancelled(ai.reply);
+  if (offTopic) {
+    result.offTopicStrikes = strikesBefore + 1;
+    result.pendingCancel = opts.pendingCancel ?? null; // a stray message doesn't cancel a cancel question
+    result.messages.push(OFF_TOPIC_REPLIES[result.offTopicStrikes - 1]);
+    result.botStopped = result.offTopicStrikes >= OFF_TOPIC_LIMIT;
+    return result;
+  }
+
+  // The AI often repeats the reviewed details along with the confirmation: that still counts as a confirm
+  const changedDraft = ai.orderDraft && !(opts.pendingOrder && sameOrder(ai.orderDraft, opts.pendingOrder));
+  const askedToCancel = opts.pendingCancel ? placed.find((o) => String(o._id) === String(opts.pendingCancel)) : undefined;
+
+  if (ai.confirmsCancel && askedToCancel) {
+    // Code cancels, and only if the shop has not started on the order in the meantime
+    const cancelled = await cancelOrder(shop._id, askedToCancel._id, "customer");
+    if (cancelled) {
+      result.cancelledOrder = cancelled;
+      result.messages.push(cancelledMessage(cancelled));
+    } else {
+      const now = await PagebotOrder.findById(askedToCancel._id);
+      cannotCancel(now ?? askedToCancel, result);
+    }
+  } else if (ai.wantsCancel || ai.confirmsCancel || claimsCancelled(ai.reply)) {
+    // A cancel request, a "yes" to a question we no longer remember, or the AI claiming a cancel
+    // it can't do: start from the top, so the customer sees exactly which order and confirms it
+    startCancel(ai, placed, opts, result);
+  } else if (ai.confirmsOrder && opts.pendingOrder && !changedDraft && (await priceChanged(shop, opts.pendingOrder, placed, result))) {
+    // The price or delivery charge changed since the review: a fresh review was sent instead
+  } else if (ai.confirmsOrder && opts.pendingOrder?.replacesOrder && !changedDraft) {
+    // The customer confirmed a change to a placed order: code applies exactly what was reviewed
+    await confirmEdit(shop, opts.pendingOrder, placed, result);
+  } else if (ai.confirmsOrder && opts.pendingOrder && !changedDraft) {
+    // Place exactly what the customer reviewed, not whatever the AI would retype now
+    if (tooManyPending(placed, result)) {
+      result.pendingOrder = null;
+      return result;
+    }
+    const outcome = await createOrderFromAi(shop, opts.pendingOrder, opts);
     if (outcome.ok) {
       result.order = outcome.order;
-      if (ai.reply) result.messages.push(ai.reply);
+      result.pendingOrder = null;
+      // Summary first, then the AI's reply, so anything the customer still has to do
+      // (e.g. pay the delivery charge by bKash) is the last thing they read
       result.messages.push(orderSummary(outcome.order));
+      const reply = dropConfirmedClaims(ai.reply);
+      if (reply) result.messages.push(reply);
     } else {
       // The AI's own text probably says "order placed": don't send it
       result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
     }
+  } else if (ai.orderDraft?.replacesOrder && changedDraft) {
+    await reviewEdit(shop, ai.orderDraft, placed, result);
+  } else if (ai.orderDraft && changedDraft && tooManyPending(placed, result)) {
+    // A new order while this chat already has the maximum waiting: the shop looks first
+    result.pendingOrder = null;
+  } else if (ai.orderDraft && changedDraft) {
+    // All details collected: show them back from our own data and ask the customer to confirm.
+    // The AI's text is dropped so it can't contradict the review.
+    const checked = await checkOrder(shop, ai.orderDraft);
+    if (checked.ok) {
+      result.messages.push(reviewMessage(checked.order));
+      result.pendingOrder = { ...ai.orderDraft, reviewedTotal: checked.order.total };
+    } else {
+      // The customer was changing something: the old review no longer stands
+      result.pendingOrder = null;
+      result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+    }
+  } else if (ai.confirmsOrder && !opts.pendingOrder) {
+    // Nothing was reviewed (lost, never shown, or failed its checks): never let the AI say "order placed"
+    result.messages.push(NOTHING_TO_CONFIRM);
   } else if (ai.reply) {
     result.messages.push(ai.reply);
   }
 
   if (result.handoff && !result.messages.length) result.messages.push(HANDOFF_FALLBACK);
   return result;
+}
+
+/** New orders a chat may have waiting at once. Stops someone using the bot to pile up fake orders. */
+export const MAX_PENDING_ORDERS = 2;
+
+/** True (and hands the chat to the shop) when the customer already has the maximum orders waiting. */
+function tooManyPending(placed: IPagebotOrder[], result: TurnResult): boolean {
+  const pending = placed.filter((o) => o.status === "pending");
+  if (pending.length < MAX_PENDING_ORDERS) return false;
+  handOff(
+    result,
+    `আপনার ${pending.length}টি অর্ডার এখনো অপেক্ষায় আছে (${pending.map((o) => o.code).join(", ")})। শপ থেকে আগে ওগুলো দেখে নেওয়া হবে, তারপর নতুন অর্ডার নেওয়া যাবে।`,
+    `new order refused: ${pending.length} orders already pending`
+  );
+  return true;
+}
+
+const cleanCode = (raw?: string) => (raw || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+
+/** Finds the placed order a change is about. Hands off when it can't be changed here. */
+function editTarget(code: string, placed: IPagebotOrder[], result: TurnResult): IPagebotOrder | undefined {
+  const target = placed.find((o) => o.code === code);
+  if (!target) {
+    handOff(result, `অর্ডার নং ${code} এই চ্যাটে খুঁজে পাচ্ছি না।`, "change: unknown order code");
+    return undefined;
+  }
+  if (target.status === "cancelled") {
+    result.messages.push(`অর্ডার নং ${code} আগেই বাতিল করা হয়েছে। নতুন করে অর্ডার করতে চাইলে জানান।`);
+    return undefined;
+  }
+  if (target.status !== "pending") {
+    handOff(
+      result,
+      `অর্ডার নং ${code} এর মধ্যে ${STATUS_BN[target.status] ?? target.status} হয়ে গেছে, তাই এখান থেকে বদলানো যাচ্ছে না।`,
+      `customer wants to change ${target.status} order ${code}`
+    );
+    return undefined;
+  }
+  return target;
+}
+
+/** The customer asked to change a placed order: show the new version for review. */
+async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
+  result.pendingOrder = null;
+  const target = editTarget(draft.replacesOrder!, placed, result);
+  if (!target) return;
+  const checked = await checkOrder(shop, draft, target.items);
+  if (!checked.ok) {
+    result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+    return;
+  }
+  result.messages.push(reviewMessage(checked.order, target.code));
+  result.pendingOrder = { ...draft, reviewedTotal: checked.order.total };
+}
+
+/**
+ * The customer said yes to a review, but the shop changed a price or the delivery charge since.
+ * Then nothing is placed: a fresh review shows the new total and asks again. Returns true if so.
+ * (Failed checks, e.g. stock, are left to the normal confirm path, which explains them.)
+ */
+async function priceChanged(shop: IPagebotShop, reviewed: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
+  if (reviewed.reviewedTotal === undefined) return false; // remembered before this check existed
+  const editing = reviewed.replacesOrder ? placed.find((o) => o.code === reviewed.replacesOrder) : undefined;
+  const checked = await checkOrder(shop, reviewed, editing?.items ?? []);
+  if (!checked.ok || checked.order.total === reviewed.reviewedTotal) return false;
+  result.messages.push(reviewMessage(checked.order, editing?.code, reviewed.reviewedTotal));
+  result.pendingOrder = { ...reviewed, reviewedTotal: checked.order.total };
+  return true;
+}
+
+/** The customer confirmed the reviewed change: apply it if the order is still pending. */
+async function confirmEdit(shop: IPagebotShop, reviewed: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
+  result.pendingOrder = null;
+  const target = editTarget(reviewed.replacesOrder!, placed, result);
+  if (!target) return;
+  const outcome = await applyOrderEdit(shop, target, reviewed);
+  if (outcome.ok) {
+    result.editedOrder = outcome.order;
+    result.messages.push(editedMessage(outcome.order));
+  } else if (outcome.notPending) {
+    handOff(result, `দুঃখিত, অর্ডার নং ${target.code} এর মধ্যে শপ থেকে প্রসেস করা শুরু হয়েছে, তাই বদলানো যায়নি।`, `change came too late for ${target.code}`);
+  } else {
+    result.messages.push(`দুঃখিত, অর্ডারটা বদলানো যায়নি: ${outcome.reason}।`);
+  }
+}
+
+/** Messenger: the orders of this conversation. Playground: the orders created in this test chat. */
+function customerOrders(
+  shop: IPagebotShop,
+  opts: { conversationId?: mongoose.Types.ObjectId; orderIds?: string[] }
+) {
+  if (opts.conversationId) return { shopId: shop._id, conversationId: opts.conversationId };
+  const ids = (opts.orderIds || []).filter((id) => mongoose.isValidObjectId(id));
+  return { shopId: shop._id, source: "playground", _id: { $in: ids } };
+}
+
+/** Finds which of the customer's orders they mean and asks them to confirm, or explains why not. */
+function startCancel(
+  ai: AiResult,
+  placed: IPagebotOrder[],
+  opts: { pendingOrder?: AiOrder | null },
+  result: TurnResult
+) {
+  const code = (ai.cancelOrderCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  if (opts.pendingOrder && !code) {
+    // They were still reviewing: nothing was placed, so there is nothing to cancel
+    result.pendingOrder = null;
+    result.messages.push(REVIEW_DROPPED);
+    return;
+  }
+
+  let target: IPagebotOrder | undefined;
+  if (code) {
+    target = placed.find((o) => o.code === code);
+    if (!target) return handOff(result, `অর্ডার নং ${code} এই চ্যাটে খুঁজে পাচ্ছি না।`, "cancel: unknown order code");
+  } else {
+    const pending = placed.filter((o) => o.status === "pending");
+    if (pending.length > 1) {
+      result.messages.push(`কোন অর্ডারটি বাতিল করতে চান? অর্ডার নং লিখুন: ${pending.map((o) => o.code).join(", ")}`);
+      return;
+    }
+    target = pending[0] ?? placed.find((o) => o.status !== "cancelled") ?? placed[0];
+  }
+  if (!target) {
+    // Often "never mind" while still giving details; if they ordered some other way, a code gets them to the team
+    result.messages.push(NO_ORDER_TO_CANCEL);
+    return;
+  }
+
+  if (target.status === "pending") {
+    result.messages.push(cancelQuestion(target));
+    result.pendingCancel = String(target._id);
+  } else {
+    cannotCancel(target, result);
+  }
+}
+
+/** The order is past "pending": the shop decides, so pass it to a human. */
+function cannotCancel(order: IPagebotOrder, result: TurnResult) {
+  if (order.status === "cancelled") {
+    result.messages.push(`অর্ডার নং ${order.code} আগেই বাতিল করা হয়েছে।`);
+    return;
+  }
+  handOff(
+    result,
+    `অর্ডার নং ${order.code} এর মধ্যে ${STATUS_BN[order.status] ?? order.status} হয়ে গেছে, তাই এখান থেকে বাতিল করা যাচ্ছে না।`,
+    `customer wants to cancel ${order.status} order ${order.code}`
+  );
+}
+
+function handOff(result: TurnResult, text: string, reason: string) {
+  result.handoff = true;
+  result.handoffReason = reason;
+  result.messages.push(`${text} ${HANDOFF_FALLBACK}`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -81,21 +445,59 @@ export type FbMessagingEvent = {
 
 // Messages from one customer are handled one at a time, in order, so two quick messages don't
 // get two overlapping answers (and the echo of our own reply is seen after we saved it).
-const chains = new Map<string, Promise<void>>();
+const chains = new Map<string, Promise<unknown>>();
 
-export function enqueueMessagingEvent(pageId: string, event: FbMessagingEvent): Promise<void> {
-  const echo = Boolean(event.message?.is_echo);
-  const psid = echo ? event.recipient.id : event.sender.id;
-  const key = `${pageId}:${psid}`;
+function inChain<T>(key: string, job: () => Promise<T>): Promise<T | undefined> {
   const previous = chains.get(key) || Promise.resolve();
   const next = previous
-    .then(() => handleMessagingEvent(pageId, psid, event))
-    .catch((error) => console.error("[pagebot] event failed:", error?.message || error));
+    .then(job)
+    .catch((error) => {
+      console.error("[pagebot] event failed:", error?.message || error);
+      return undefined;
+    });
   chains.set(key, next);
   next.finally(() => {
     if (chains.get(key) === next) chains.delete(key);
   });
   return next;
+}
+
+// Customers often send "hi", "price?", "red ta" as separate messages a second apart. Each message
+// is saved at once, but the bot waits until the customer has been quiet for a moment and then
+// answers all of them in one AI call (the AI already sees back-to-back customer messages as one turn).
+const COMBINE_MAX_MS = 10_000;
+const combineDelayMs = () => {
+  const ms = Number(process.env.PAGEBOT_COMBINE_MS ?? 3000);
+  return Number.isFinite(ms) && ms >= 0 ? ms : 3000;
+};
+const waits = new Map<string, { firstAt: number; timer?: NodeJS.Timeout; done: (() => void)[] }>();
+
+/** Answers the chat once the customer has been quiet for a moment (or 10 s after their first message). */
+function answerWhenQuiet(pageId: string, psid: string, key: string): Promise<void> {
+  return new Promise((resolve) => {
+    let wait = waits.get(key);
+    if (!wait) {
+      wait = { firstAt: Date.now(), done: [] };
+      waits.set(key, wait);
+    }
+    const current = wait;
+    current.done.push(resolve);
+    clearTimeout(current.timer);
+    const delay = Math.min(combineDelayMs(), Math.max(0, COMBINE_MAX_MS - (Date.now() - current.firstAt)));
+    current.timer = setTimeout(() => {
+      waits.delete(key);
+      inChain(key, () => answerConversation(pageId, psid)).finally(() => current.done.forEach((done) => done()));
+    }, delay);
+  });
+}
+
+/** Resolves once the message is saved and, if the bot answers it, once that answer is sent. */
+export async function enqueueMessagingEvent(pageId: string, event: FbMessagingEvent): Promise<void> {
+  const echo = Boolean(event.message?.is_echo);
+  const psid = echo ? event.recipient.id : event.sender.id;
+  const key = `${pageId}:${psid}`;
+  const shouldAnswer = await inChain(key, () => saveMessagingEvent(pageId, psid, event));
+  if (shouldAnswer) await answerWhenQuiet(pageId, psid, key);
 }
 
 async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: string) {
@@ -112,14 +514,15 @@ async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: 
   return conversation as IPagebotConversation;
 }
 
-async function handleMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent) {
+/** Saves one incoming event. Returns true when the bot should answer the chat. */
+async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent): Promise<boolean> {
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
-  if (!shop || !shop.fbPageAccessTokenEnc) return;
+  if (!shop || !shop.fbPageAccessTokenEnc) return false;
   const token = decryptToken(shop.fbPageAccessTokenEnc);
 
   const msg = event.message;
   const mid = msg?.mid || event.postback?.mid;
-  if (mid && (await PagebotMessage.exists({ mid }))) return; // retry, or the echo of our own reply
+  if (mid && (await PagebotMessage.exists({ mid }))) return false; // retry, or the echo of our own reply
 
   const conversation = await getOrCreateConversation(shop, psid, token);
   const text = msg?.text || event.postback?.title || "";
@@ -134,7 +537,7 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
       { _id: conversation._id },
       { botPaused: true, lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
     );
-    return;
+    return false;
   }
 
   await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid });
@@ -143,34 +546,63 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
     { lastMessageAt: new Date(), lastMessagePreview: text || `[${attachments.map((a) => a.type).join(", ")}]` }
   );
 
-  if (!shop.botEnabled || conversation.botPaused) return;
+  return Boolean(shop.botEnabled && !conversation.botPaused);
+}
+
+/** One bot turn for the chat: answers every customer message since the bot's last reply. */
+async function answerConversation(pageId: string, psid: string) {
+  // Read everything fresh: the owner may have paused the bot or replied during the wait
+  const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
+  if (!shop || !shop.fbPageAccessTokenEnc || !shop.botEnabled) return;
+  const conversation = await PagebotConversation.findOne({ shopId: shop._id, psid });
+  if (!conversation || conversation.botPaused) return;
+  // Nothing new to answer (an earlier turn already covered these messages)
+  const latest = await PagebotMessage.findOne({
+    conversationId: conversation._id,
+    $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
+  })
+    .sort({ createdAt: -1, _id: -1 })
+    .select("role");
+  if (latest?.role !== "customer") return;
+  const token = decryptToken(shop.fbPageAccessTokenEnc);
 
   await sendTyping(psid, token);
   const history = await loadHistory(conversation._id);
 
   let turn: TurnResult;
   try {
-    turn = await runAiTurn(shop, history, { conversationId: conversation._id, source: "messenger" });
+    turn = await runAiTurn(shop, history, {
+      conversationId: conversation._id,
+      source: "messenger",
+      pendingOrder: conversation.pendingOrder ?? null,
+      pendingCancel: conversation.pendingCancel ? String(conversation.pendingCancel) : null,
+      offTopicStrikes: conversation.offTopicStrikes ?? 0,
+    });
   } catch (error: any) {
-    // Say nothing rather than something wrong; flag the thread for the owner
+    // The AI is down even after retries (often the free quota). Don't leave the customer in
+    // silence: send one fixed message and flag the chat for the owner. The bot is not paused,
+    // so the next message tries the AI again. While the AI stays down, the message is not repeated.
     console.error("[pagebot] AI failed:", error?.response?.data?.error?.message || error?.message);
-    await PagebotConversation.updateOne({ _id: conversation._id }, { needsHuman: true });
+    await PagebotConversation.updateOne({ _id: conversation._id }, { needsHuman: true, aiFailed: true });
+    const lastBot = await PagebotMessage.findOne({ conversationId: conversation._id, role: "bot", text: { $ne: "" } })
+      .sort({ createdAt: -1 })
+      .select("text");
+    if (lastBot?.text !== AI_DOWN_REPLY) {
+      try {
+        await sendBotMessage(shop._id, conversation._id, psid, AI_DOWN_REPLY, token);
+        await PagebotConversation.updateOne(
+          { _id: conversation._id },
+          { lastMessageAt: new Date(), lastMessagePreview: AI_DOWN_REPLY.slice(0, 120) }
+        );
+      } catch (sendError: any) {
+        console.error("[pagebot] could not send the AI-down message:", sendError?.message);
+      }
+    }
     return;
   }
 
   for (const message of turn.messages) {
-    const mids = await sendText(psid, message, token);
-    await PagebotMessage.create({
-      shopId: shop._id,
-      conversationId: conversation._id,
-      role: "bot",
-      text: message,
-      mid: mids[0],
-    });
-    // Extra parts of a long message would come back as echoes too
-    for (const extra of mids.slice(1)) {
-      await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text: "", mid: extra });
-    }
+    await sendBotMessage(shop._id, conversation._id, psid, message, token);
   }
   const last = turn.messages[turn.messages.length - 1];
   await PagebotConversation.updateOne(
@@ -178,9 +610,84 @@ async function handleMessagingEvent(pageId: string, psid: string, event: FbMessa
     {
       lastMessageAt: new Date(),
       ...(last ? { lastMessagePreview: last.slice(0, 120) } : {}),
+      aiFailed: false,
+      pendingOrder: turn.pendingOrder,
+      pendingCancel: turn.pendingCancel,
+      offTopicStrikes: turn.offTopicStrikes,
+      // Off-topic limit reached: the bot goes quiet for this customer until the owner resumes it
+      ...(turn.botStopped ? { botPaused: true, botStoppedOffTopic: true } : {}),
       ...(turn.handoff ? { botPaused: true, needsHuman: true } : {}),
     }
   );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Order status updates to the customer
+// ---------------------------------------------------------------------------------------------
+
+/** Fixed messages sent when the owner moves an order on. Owner cancels are left to the owner to explain. */
+const STATUS_NOTICES: Partial<Record<string, (code: string) => string>> = {
+  confirmed: (code) => `✅ আপনার অর্ডার নং ${code} কনফার্ম করা হয়েছে। প্রোডাক্ট পাঠানো হলে জানিয়ে দেবো। ধন্যবাদ!`,
+  shipped: (code) => `🚚 আপনার অর্ডার নং ${code} পাঠিয়ে দেওয়া হয়েছে। ডেলিভারির সময় ফোনটা খোলা রাখবেন।`,
+  delivered: (code) => `📦 অর্ডার নং ${code} ডেলিভারি হয়েছে। আমাদের থেকে কেনার জন্য ধন্যবাদ! 😊`,
+};
+/** Facebook lets a Page message a customer freely only within 24 h of the customer's last message. */
+const MESSAGING_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Tells the customer on Messenger that the owner confirmed / shipped / delivered their order, and
+ * records on the order whether that worked. Returns null when there is nothing to send
+ * (playground order, a status without a notice, or an order not from Messenger).
+ */
+export async function notifyOrderStatus(
+  shopId: mongoose.Types.ObjectId,
+  order: IPagebotOrder
+): Promise<IPagebotOrder["customerNotice"] | null> {
+  const notice = STATUS_NOTICES[order.status];
+  if (!notice || order.source !== "messenger" || !order.conversationId) return null;
+
+  const record = async (sent: boolean, reason?: string) => {
+    const customerNotice = { status: order.status, at: new Date(), sent, ...(reason ? { reason } : {}) };
+    await PagebotOrder.updateOne({ _id: order._id }, { customerNotice });
+    return customerNotice;
+  };
+
+  const shop = await PagebotShop.findById(shopId).select("+fbPageAccessTokenEnc");
+  if (!shop?.fbPageAccessTokenEnc || !shop.fbPageId) return record(false, "No Facebook Page is connected");
+  const conversation = await PagebotConversation.findOne({ _id: order.conversationId, shopId });
+  if (!conversation) return record(false, "The chat for this order was not found");
+  const lastFromCustomer = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" })
+    .sort({ createdAt: -1 })
+    .select("createdAt");
+  if (!lastFromCustomer || Date.now() - lastFromCustomer.createdAt.getTime() > MESSAGING_WINDOW_MS) {
+    return record(false, "More than 24 hours since the customer's last message, so Facebook doesn't allow it. Please call them.");
+  }
+
+  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  const text = notice(order.code);
+  // In the customer's chain, so the echo of this message is recognised as ours, not as an owner reply
+  const ok = await inChain(`${shop.fbPageId}:${conversation.psid}`, async () => {
+    await sendBotMessage(shop._id, conversation._id, conversation.psid, text, token);
+    await PagebotConversation.updateOne({ _id: conversation._id }, { lastMessageAt: new Date(), lastMessagePreview: text.slice(0, 120) });
+    return true;
+  });
+  return ok ? record(true) : record(false, "Facebook did not accept the message");
+}
+
+/** Sends one bot message on Messenger and saves it (and the ids of any extra parts). */
+async function sendBotMessage(
+  shopId: mongoose.Types.ObjectId,
+  conversationId: mongoose.Types.ObjectId,
+  psid: string,
+  text: string,
+  token: string
+) {
+  const mids = await sendText(psid, text, token);
+  await PagebotMessage.create({ shopId, conversationId, role: "bot", text, mid: mids[0] });
+  // Extra parts of a long message would come back as echoes too
+  for (const extra of mids.slice(1)) {
+    await PagebotMessage.create({ shopId, conversationId, role: "bot", text: "", mid: extra });
+  }
 }
 
 /** Rebuilds the chat for the AI. Media is only downloaded for the latest customer messages. */

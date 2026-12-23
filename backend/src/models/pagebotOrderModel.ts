@@ -5,9 +5,13 @@ export const PAGEBOT_ORDER_STATUSES = [
   "confirmed",
   "shipped",
   "delivered",
+  /** The customer refused the parcel at the door (or sent it back): the usual sign of a fake order. */
+  "returned",
   "cancelled",
 ] as const;
 export type PagebotOrderStatus = (typeof PAGEBOT_ORDER_STATUSES)[number];
+/** Statuses an order never leaves (its stock is already back on the shelf). */
+export const FINAL_ORDER_STATUSES: PagebotOrderStatus[] = ["cancelled", "returned"];
 
 export interface IPagebotOrderItem {
   productId: mongoose.Types.ObjectId;
@@ -35,6 +39,12 @@ export interface IPagebotOrder extends Document {
   total: number;
   note: string;
   status: PagebotOrderStatus;
+  /** Who cancelled it: the owner on the Orders page, or the customer through the bot. */
+  cancelledBy?: "owner" | "customer";
+  /** Last time the customer changed this order through the bot (while it was pending). */
+  customerEditedAt?: Date;
+  /** The last status update sent (or not) to the customer on Messenger. */
+  customerNotice?: { status: PagebotOrderStatus; at: Date; sent: boolean; reason?: string };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -72,10 +82,17 @@ const pagebotOrderSchema = new Schema<IPagebotOrder>(
     total: { type: Number, required: true },
     note: { type: String, default: "" },
     status: { type: String, enum: PAGEBOT_ORDER_STATUSES, default: "pending" },
+    cancelledBy: { type: String, enum: ["owner", "customer"] },
+    customerEditedAt: { type: Date },
+    customerNotice: {
+      type: { status: String, at: Date, sent: Boolean, reason: String, _id: false },
+      default: undefined,
+    },
   },
   { timestamps: true }
 );
 pagebotOrderSchema.index({ shopId: 1, createdAt: -1 });
 pagebotOrderSchema.index({ shopId: 1, code: 1 }, { unique: true });
+pagebotOrderSchema.index({ shopId: 1, phone: 1 }); // phone history on the Orders page
 
 export const PagebotOrder = mongoose.model<IPagebotOrder>("PagebotOrder", pagebotOrderSchema);

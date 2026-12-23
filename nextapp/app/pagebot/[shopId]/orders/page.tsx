@@ -3,15 +3,48 @@
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import apiClient from "../../../lib/api-client";
-import { ORDER_STATUSES, Order, OrderStatus, errorMessage } from "components/pagebot/types";
+import { ORDER_STATUSES, Order, OrderStatus, PhoneHistory, errorMessage } from "components/pagebot/types";
 
 const statusStyle: Record<OrderStatus, string> = {
   pending: "bg-yellow-100 text-yellow-800",
   confirmed: "bg-blue-100 text-blue-800",
   shipped: "bg-purple-100 text-purple-800",
   delivered: "bg-green-100 text-green-800",
+  returned: "bg-red-100 text-red-800",
   cancelled: "bg-gray-200 text-gray-600",
 };
+
+/** Statuses the owner can move an order to from where it is now. */
+function nextStatuses(o: Order): OrderStatus[] {
+  if (o.status === "cancelled" || o.status === "returned") return [];
+  return ORDER_STATUSES.filter(
+    (s) => s !== o.status && (s !== "returned" || o.status === "shipped" || o.status === "delivered")
+  );
+}
+
+/** Earlier orders from this phone number: a quick hint for spotting fake orders. */
+function PhoneBadge({ history }: { history?: PhoneHistory }) {
+  if (!history) return null;
+  if (history.orders === 0) {
+    return <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">new customer</span>;
+  }
+  const parts = [
+    `${history.orders} other order${history.orders === 1 ? "" : "s"}`,
+    history.delivered ? `${history.delivered} delivered` : "",
+    history.cancelled ? `${history.cancelled} cancelled` : "",
+    history.returned ? `${history.returned} returned` : "",
+  ].filter(Boolean);
+  const risky = history.returned > 0 || history.cancelled >= 2;
+  return (
+    <span
+      className={`rounded px-1.5 py-0.5 text-xs ${risky ? "bg-red-100 text-red-800" : "bg-green-50 text-green-800"}`}
+      title="This shop's other orders from the same phone number"
+    >
+      {risky ? "⚠️ " : ""}
+      {parts.join(" · ")}
+    </span>
+  );
+}
 
 export default function Orders() {
   const { shopId } = useParams<{ shopId: string }>();
@@ -36,6 +69,11 @@ export default function Orders() {
 
   const setStatus = async (order: Order, status: OrderStatus) => {
     if (status === "cancelled" && !confirm(`Cancel order ${order.code}? Its stock goes back to the products.`)) return;
+    if (
+      status === "returned" &&
+      !confirm(`Mark order ${order.code} as returned (the customer refused it or sent it back)? Its stock goes back to the products.`)
+    )
+      return;
     try {
       const res = await apiClient.patch(`/api/pagebot/shops/${shopId}/orders/${order._id}`, { status });
       setOrders((list) => list.map((o) => (o._id === order._id ? res.data : o)));
@@ -73,8 +111,18 @@ export default function Orders() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="font-mono font-semibold">#{o.code}</span>
-                <span className={`rounded px-2 py-0.5 text-xs ${statusStyle[o.status]}`}>{o.status}</span>
+                <span className={`rounded px-2 py-0.5 text-xs ${statusStyle[o.status]}`}>
+                  {o.status === "cancelled" && o.cancelledBy === "customer" ? "cancelled by customer" : o.status}
+                </span>
                 {o.source === "playground" ? <span className="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">test</span> : null}
+                {o.customerEditedAt ? (
+                  <span
+                    className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800"
+                    title={`Changed by the customer in the chat on ${new Date(o.customerEditedAt).toLocaleString()}`}
+                  >
+                    changed by customer
+                  </span>
+                ) : null}
               </div>
               <div className="text-xs text-gray-500">{new Date(o.createdAt).toLocaleString()}</div>
             </div>
@@ -82,9 +130,12 @@ export default function Orders() {
             <div className="mt-2 grid gap-3 text-sm md:grid-cols-2">
               <div>
                 <div className="font-medium">{o.customerName || "—"}</div>
-                <a href={`tel:${o.phone}`} className="text-blue-700">
-                  {o.phone}
-                </a>
+                <div className="flex flex-wrap items-center gap-2">
+                  <a href={`tel:${o.phone}`} className="text-blue-700">
+                    {o.phone}
+                  </a>
+                  <PhoneBadge history={o.phoneHistory} />
+                </div>
                 <div className="text-gray-700">{o.address}</div>
                 <div className="text-xs text-gray-500">{o.deliveryArea === "outside_dhaka" ? "Outside Dhaka" : "Inside Dhaka"}</div>
                 {o.note ? <div className="mt-1 text-xs italic text-gray-600">Note: {o.note}</div> : null}
@@ -110,9 +161,19 @@ export default function Orders() {
               </div>
             </div>
 
-            {o.status !== "cancelled" ? (
+            {o.customerNotice && o.customerNotice.status === o.status ? (
+              o.customerNotice.sent ? (
+                <div className="mt-3 text-xs text-green-700">✓ Customer told on Messenger that the order is {o.status}.</div>
+              ) : (
+                <div className="mt-3 rounded bg-amber-50 p-2 text-xs text-amber-800">
+                  Customer not told that the order is {o.status}: {o.customerNotice.reason}
+                </div>
+              )
+            ) : null}
+
+            {nextStatuses(o).length ? (
               <div className="mt-3 flex flex-wrap gap-2">
-                {ORDER_STATUSES.filter((s) => s !== o.status).map((s) => (
+                {nextStatuses(o).map((s) => (
                   <button key={s} className="rounded border px-2 py-1 text-xs hover:bg-gray-50" onClick={() => setStatus(o, s)}>
                     Mark {s}
                   </button>

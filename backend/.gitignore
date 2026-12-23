@@ -10,3 +10,6 @@ package-lock.json
 
 # Piper text-to-speech venv and downloaded voices (npm run setup:dub)
 .piper/
+
+# PageBot AI eval reports (npm run eval:pagebot)
+/eval-results/

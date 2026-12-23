@@ -38,8 +38,9 @@ Prompts written for one shape don't change when she switches; she taps
 (`app/api/image-prompts/route.ts`), which writes one English image prompt per card.
 The instruction lives in `lib/prompts.ts`:
 
-- Default style (`DEFAULT_STYLE`): stylized 3D cartoon, like an animated movie or
-  video game. People look human, but never photorealistic.
+- Default style (`DEFAULT_STYLE`): semi-realistic digital painting, in between a
+  3D cartoon and a photo. People have natural proportions, but the image is
+  clearly a painting: never a photo, never a 3D cartoon.
 - The app adds the full style and the video shape to the start of every prompt itself (`withStyle`),
   for Gemini answers and for lists pasted back from ChatGPT, because the AI
   tends to shorten it.
@@ -53,7 +54,8 @@ The instruction lives in `lib/prompts.ts`:
   drawn or named. In their place the prompt shows "a soft glowing vertical
   elliptical light".
 - The style can be changed in the page's settings. Saved settings still on the
-  old "photorealistic" default switch to the cartoon style automatically.
+  older defaults ("photorealistic", then "stylized 3D cartoon", listed in
+  `OLD_DEFAULT_STYLES`) switch to the current default automatically.
 
 ---
 

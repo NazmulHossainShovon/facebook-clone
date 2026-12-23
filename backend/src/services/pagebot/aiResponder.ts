@@ -37,58 +37,122 @@ export type AiOrder = {
   deliveryArea: "inside_dhaka" | "outside_dhaka";
   note?: string;
   items: AiOrderItem[];
+  /** Set when this is a change to an order already placed: that order's code. */
+  replacesOrder?: string;
+  /** Set by code, not the AI: the total the customer saw in the 📋 review. */
+  reviewedTotal?: number;
 };
 
 export type AiResult = {
   reply: string;
   handoff: boolean;
   handoffReason?: string;
-  order?: AiOrder | null;
+  /** All order details collected (or changed): the system shows them for review. */
+  orderDraft?: AiOrder | null;
+  /** The customer confirmed the latest review: the system places that reviewed order. */
+  confirmsOrder?: boolean;
+  /** The customer wants to cancel an order (the system finds it and asks them to confirm). */
+  wantsCancel?: boolean;
+  /** The order code the customer named for the cancel, if any. */
+  cancelOrderCode?: string;
+  /** The customer said yes to the latest ❌ cancel question: the system cancels that order. */
+  confirmsCancel?: boolean;
+  /** The customer's latest message is clearly unrelated to shopping here (spam, poems, homework…). */
+  offTopic?: boolean;
+};
+
+/** An order this customer already placed, as the AI sees it (full details only while it is pending). */
+export type PlacedOrder = { code: string; status: string; details?: Omit<AiOrder, "replacesOrder"> };
+
+const ORDER_FIELDS = {
+  type: "OBJECT",
+  nullable: true,
+  properties: {
+    customerName: { type: "STRING" },
+    phone: { type: "STRING" },
+    address: { type: "STRING" },
+    deliveryArea: { type: "STRING", enum: ["inside_dhaka", "outside_dhaka"] },
+    note: { type: "STRING" },
+    replacesOrder: {
+      type: "STRING",
+      description: "Only when this draft changes an order already placed: that order's code. Otherwise leave it out.",
+    },
+    items: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          productId: { type: "STRING" },
+          size: { type: "STRING" },
+          color: { type: "STRING" },
+          quantity: { type: "INTEGER" },
+        },
+        required: ["productId", "quantity"],
+      },
+    },
+  },
+  required: ["customerName", "phone", "address", "deliveryArea", "items"],
 };
 
 const RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
-    reply: { type: "STRING", description: "The message to send to the customer." },
+    reply: {
+      type: "STRING",
+      description:
+        "The message to send to the customer, written in Bangla letters (বাংলা), never Banglish or English sentences, even if the customer writes Banglish.",
+    },
     handoff: {
       type: "BOOLEAN",
       description: "true if a human from the shop must take over this conversation.",
     },
     handoffReason: { type: "STRING" },
-    order: {
+    orderDraft: {
+      ...ORDER_FIELDS,
+      description:
+        "Fill when you have every order detail (items with size/color, quantity, name, phone, full address, inside/outside Dhaka) and the customer has not confirmed them yet, or when they change a detail after a review. The system then shows the customer a review and asks them to confirm. Otherwise null.",
+    },
+    confirmsOrder: {
+      type: "BOOLEAN",
+      description:
+        "true only when the customer's latest message clearly confirms the latest order review (the bot message starting with 📋) without changing anything. The system then places exactly the reviewed order.",
+    },
+    offTopic: {
+      type: "BOOLEAN",
+      description:
+        "true only when the customer's latest message is clearly unrelated to this shop (e.g. poems, jokes, homework, politics, general knowledge, random spam). Greetings, small talk, thanks, complaints and anything about products, photos, prices, orders, delivery, payment, exchange or the shop are NOT off-topic.",
+    },
+    // One small object instead of three fields: with more top-level fields the fast model
+    // started leaving out orderDraft (found by the eval, 2026-12-21)
+    cancel: {
       type: "OBJECT",
       nullable: true,
       description:
-        "Only when the customer has explicitly confirmed the final order summary in their latest message. Otherwise null.",
+        'Only about cancelling. "request": the customer\'s latest message asks to cancel an order (placed, or the one being reviewed). "confirm": it clearly says yes to the latest cancel question (the bot message starting with ❌). Otherwise null.',
       properties: {
-        customerName: { type: "STRING" },
-        phone: { type: "STRING" },
-        address: { type: "STRING" },
-        deliveryArea: { type: "STRING", enum: ["inside_dhaka", "outside_dhaka"] },
-        note: { type: "STRING" },
-        items: {
-          type: "ARRAY",
-          items: {
-            type: "OBJECT",
-            properties: {
-              productId: { type: "STRING" },
-              size: { type: "STRING" },
-              color: { type: "STRING" },
-              quantity: { type: "INTEGER" },
-            },
-            required: ["productId", "quantity"],
-          },
-        },
+        action: { type: "STRING", enum: ["request", "confirm"] },
+        orderCode: { type: "STRING", description: "The order code the customer named, if any." },
       },
-      required: ["customerName", "phone", "address", "deliveryArea", "items"],
+      required: ["action"],
     },
   },
-  required: ["reply", "handoff"],
+  // offTopic, orderDraft and cancel are required (the last two nullable): the model must decide on them every turn.
+  // When they were optional the fast model sometimes left orderDraft out (found by the eval, 2026-12-21)
+  required: ["reply", "handoff", "orderDraft", "confirmsOrder", "cancel", "offTopic"],
+  // Decide the actions first and write the reply last, so the reply matches them (when the reply
+  // came first, the model sometimes wrote "here is your review" and then left orderDraft empty)
+  propertyOrdering: ["orderDraft", "confirmsOrder", "cancel", "offTopic", "handoff", "handoffReason", "reply"],
 };
 
-function productLine(p: IPagebotProduct): string {
+/**
+ * The AI sees short product ids (P1, P2, …) instead of 24-character database ids: the fast model
+ * sometimes mistyped those (they differ only in the last characters). Mapped back in toRealIds().
+ */
+const shortId = (index: number) => `P${index + 1}`;
+
+function productLine(p: IPagebotProduct, index: number): string {
   const bits = [
-    `id=${p._id}`,
+    `id=${shortId(index)}`,
     `name="${p.name}"`,
     `price=৳${p.price}`,
     p.sizes.length ? `sizes=${p.sizes.join("/")}` : "",
@@ -99,10 +163,21 @@ function productLine(p: IPagebotProduct): string {
   return "- " + bits.filter(Boolean).join(" | ");
 }
 
+/** A pending order's details for rule 10, with the same short product ids as the catalog. */
+function placedOrderLine(o: PlacedOrder, products: IPagebotProduct[]): string {
+  const d = o.details!;
+  const items = d.items.map((i) => {
+    const index = products.findIndex((p) => String(p._id) === String(i.productId));
+    const variant = [i.size && `size=${i.size}`, i.color && `color=${i.color}`].filter(Boolean).join(" ");
+    return `${index >= 0 ? shortId(index) : "?"}${variant ? ` ${variant}` : ""} ×${i.quantity}`;
+  });
+  return `- ${o.code}: items ${items.join(", ")} | name ${d.customerName} | phone ${d.phone} | address ${d.address} | ${d.deliveryArea}${d.note ? ` | note ${d.note}` : ""}`;
+}
+
 export function buildSystemPrompt(
   shop: IPagebotShop,
   products: IPagebotProduct[],
-  placedOrderCodes: string[] = []
+  placedOrders: PlacedOrder[] = []
 ): string {
   return `You are the Messenger sales assistant for "${shop.name}", an online shop that sells through its Facebook Page in Bangladesh.
 
@@ -127,11 +202,15 @@ ${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
 RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
 2. If the customer sends a photo, compare it with the catalog (product photos may be attached, labelled with their id). If you are not sure which product it is, ask, or hand off. Never guess a price for an unknown item.
-3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem, wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
-4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Then show a short summary with item prices, delivery charge and total, and ask the customer to confirm.
-5. Fill "order" ONLY in the turn where the customer clearly confirms that summary (e.g. "yes", "confirm", "ji", "ok order koren"). Use the exact product ids from the catalog. In all other turns order must be null.
+3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem (but a request to cancel an order follows rule 7, and a change to an order follows rule 10), wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
+4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Ask only for what is still missing. Never choose a size, color or quantity for the customer: if they have not said it, ask (quantity may default to 1 only if they clearly want one piece). As soon as the customer has given all of it, fill "orderDraft". The system then sends the customer a review of their details, prices and total (a message starting with 📋) and asks them to confirm, so do not write your own summary or ask for confirmation yourself. If the customer changes a detail after a review, fill "orderDraft" again with the new details.
+5. Set "confirmsOrder" to true ONLY in the turn where the customer clearly confirms the latest 📋 review (e.g. "yes", "confirm", "ji", "ok order koren"); the system then places exactly the reviewed order. In all other turns it must be false. In "orderDraft" use the exact product ids from the catalog. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
 6. Payment is cash on delivery unless the business information says otherwise.
-${placedOrderCodes.length ? `7. Orders already placed in this conversation: ${placedOrderCodes.join(", ")}. Do not place them again; only create a new order if the customer asks for something new.` : ""}
+7. Cancelling: when the customer asks to cancel an order, set "cancel" to {"action": "request"} (add "orderCode" if they named one, including when they answer which order to cancel). The system then checks the order and asks the customer to confirm (a message starting with ❌), or passes it to the team. When the customer says yes to that ❌ question, set "cancel" to {"action": "confirm"}; the system cancels the order itself. If they say they do not want to cancel, leave "cancel" null. Never say an order is cancelled yourself, and never ask for the cancel confirmation yourself.
+8. Off-topic: set "offTopic" to true only when the customer's latest message is clearly unrelated to this shop (poems, jokes, homework, politics, general knowledge, random spam). The system then sends its own short reply. Greetings, small talk ("kemon achen"), thanks, complaints, and anything about products, photos, prices, orders, delivery, payment, exchange or the shop are never off-topic. When unsure, it is not off-topic.
+${placedOrders.length ? `9. Orders already placed in this conversation: ${placedOrders.map((o) => `${o.code} (${o.status})`).join(", ")}. Do not place them again; only create a new order if the customer asks for something new.
+10. Changing a placed order: when the customer wants to change an order above (address, phone, name, size, color, quantity, or add/remove a product), fill "orderDraft" with the COMPLETE new order: start from that order's details below, apply only the change, and set "replacesOrder" to its code. The system checks it, shows a review (📋) and changes the order after the customer confirms (the confirm works like rule 5). Only pending orders can be changed here, and their details are listed below; for any other order set handoff=true and say the team will help. Never say an order was changed yourself.
+${placedOrders.filter((o) => o.details).map((o) => placedOrderLine(o, products)).join("\n")}` : ""}
 
 Messages marked [Shop owner] were written by a human from the shop. Stay consistent with them.`;
 }
@@ -202,7 +281,7 @@ export async function generateReply(
   shop: IPagebotShop,
   products: IPagebotProduct[],
   history: ChatTurn[],
-  placedOrderCodes: string[] = []
+  placedOrders: PlacedOrder[] = []
 ): Promise<AiResult> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
@@ -222,7 +301,7 @@ export async function generateReply(
     withImages.forEach((p, i) => {
       const img = images[i];
       if (!img) return;
-      catalogParts.push({ text: `Catalog photo of product id=${p._id} ("${p.name}"):` });
+      catalogParts.push({ text: `Catalog photo of product id=${shortId(products.indexOf(p))} ("${p.name}"):` });
       catalogParts.push({ inline_data: { mime_type: img.mimeType, data: img.base64 } });
     });
     if (catalogParts.length) {
@@ -235,7 +314,7 @@ export async function generateReply(
   }
 
   const body = {
-    systemInstruction: { parts: [{ text: buildSystemPrompt(shop, products, placedOrderCodes) }] },
+    systemInstruction: { parts: [{ text: buildSystemPrompt(shop, products, placedOrders) }] },
     contents,
     generationConfig: {
       temperature: 0.4,
@@ -251,7 +330,7 @@ export async function generateReply(
     .join("");
   if (!text) throw new Error("Gemini returned no answer");
 
-  let parsed: AiResult;
+  let parsed: AiResult & { cancel?: { action?: string; orderCode?: string } | null };
   try {
     parsed = JSON.parse(text);
   } catch {
@@ -262,8 +341,30 @@ export async function generateReply(
     reply: parsed.reply.trim(),
     handoff: Boolean(parsed.handoff),
     handoffReason: parsed.handoffReason,
-    order: parsed.order && Array.isArray(parsed.order.items) && parsed.order.items.length ? parsed.order : null,
+    orderDraft: hasItems(parsed.orderDraft) ? toRealIds(parsed.orderDraft, products) : null,
+    confirmsOrder: parsed.confirmsOrder === true,
+    wantsCancel: parsed.cancel?.action === "request",
+    cancelOrderCode: typeof parsed.cancel?.orderCode === "string" ? parsed.cancel.orderCode.trim() : undefined,
+    confirmsCancel: parsed.cancel?.action === "confirm",
+    offTopic: parsed.offTopic === true,
   };
+}
+
+/** Turns the AI's short ids (or, as a fallback, exact product names) back into database ids. */
+export function toRealIds(order: AiOrder, products: IPagebotProduct[]): AiOrder {
+  const resolve = (raw: string) => {
+    const value = String(raw || "").trim();
+    const short = value.match(/^P(\d+)$/i);
+    const product = short
+      ? products[Number(short[1]) - 1]
+      : products.find((p) => String(p._id) === value || p.name.toLowerCase() === value.toLowerCase());
+    return product ? String(product._id) : value;
+  };
+  return { ...order, items: order.items.map((item) => ({ ...item, productId: resolve(item.productId) })) };
+}
+
+function hasItems(order: AiOrder | null | undefined): order is AiOrder {
+  return Boolean(order && Array.isArray(order.items) && order.items.length);
 }
 
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);

@@ -123,8 +123,12 @@ export default function Inbox() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-medium">{c.customerName || `Customer ${c.psid.slice(-4)}`}</span>
-                  {c.needsHuman ? (
+                  {c.aiFailed ? (
+                    <span className="flex-none rounded bg-red-100 px-1.5 text-xs text-red-700">AI error: needs you</span>
+                  ) : c.needsHuman ? (
                     <span className="flex-none rounded bg-red-100 px-1.5 text-xs text-red-700">needs you</span>
+                  ) : c.botStoppedOffTopic ? (
+                    <span className="flex-none rounded bg-gray-200 px-1.5 text-xs text-gray-700">bot stopped: off-topic</span>
                   ) : c.botPaused ? (
                     <span className="flex-none rounded bg-yellow-100 px-1.5 text-xs text-yellow-800">bot paused</span>
                   ) : null}
@@ -142,7 +146,20 @@ export default function Inbox() {
           ) : (
             <>
               <div className="flex items-center justify-between border-b p-3">
-                <div className="font-medium">{selected.customerName || `Customer ${selected.psid.slice(-4)}`}</div>
+                <div>
+                  <div className="font-medium">{selected.customerName || `Customer ${selected.psid.slice(-4)}`}</div>
+                  {selected.aiFailed ? (
+                    <div className="text-xs text-red-700">
+                      The AI could not answer the last message (often the Gemini quota ran out). The customer was told
+                      the team will reply. Please answer them; the bot tries again on their next message.
+                    </div>
+                  ) : null}
+                  {selected.botStoppedOffTopic ? (
+                    <div className="text-xs text-gray-500">
+                      The bot stopped after 3 off-topic messages in a row. Resume it if this is a real customer.
+                    </div>
+                  ) : null}
+                </div>
                 {selected.botPaused ? (
                   <button className={primaryButton} onClick={() => setPaused(false)}>
                     Resume bot

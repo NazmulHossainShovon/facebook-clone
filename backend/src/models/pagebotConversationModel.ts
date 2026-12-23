@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import type { AiOrder } from "../services/pagebot/aiResponder";
 
 /** One Messenger thread between a customer (PSID) and a shop's Page. */
 export interface IPagebotConversation extends Document {
@@ -13,6 +14,16 @@ export interface IPagebotConversation extends Document {
   needsHuman: boolean;
   lastMessageAt: Date;
   lastMessagePreview: string;
+  /** The order the customer was last shown for review (📋). Placed as-is when they confirm. */
+  pendingOrder?: AiOrder | null;
+  /** The placed order the bot last asked "cancel this?" about (only for the very next message). */
+  pendingCancel?: mongoose.Types.ObjectId | null;
+  /** Off-topic messages in a row (reset by any shopping message). At 3 the bot stops for this customer. */
+  offTopicStrikes: number;
+  /** The bot stopped itself because of off-topic messages (shown in the inbox; resuming clears it). */
+  botStoppedOffTopic: boolean;
+  /** The AI failed on the last customer message (the customer got the "trouble replying" message). */
+  aiFailed: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -26,6 +37,11 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     needsHuman: { type: Boolean, default: false },
     lastMessageAt: { type: Date, default: Date.now },
     lastMessagePreview: { type: String, default: "" },
+    pendingOrder: { type: Schema.Types.Mixed, default: null },
+    pendingCancel: { type: Schema.Types.ObjectId, default: null },
+    offTopicStrikes: { type: Number, default: 0 },
+    botStoppedOffTopic: { type: Boolean, default: false },
+    aiFailed: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

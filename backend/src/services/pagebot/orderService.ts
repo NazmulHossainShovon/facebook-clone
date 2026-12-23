@@ -2,7 +2,13 @@ import crypto from "crypto";
 import mongoose from "mongoose";
 import { IPagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
-import { IPagebotOrder, IPagebotOrderItem, PagebotOrder } from "../../models/pagebotOrderModel";
+import {
+  IPagebotOrder,
+  IPagebotOrderItem,
+  FINAL_ORDER_STATUSES,
+  PAGEBOT_ORDER_STATUSES,
+  PagebotOrder,
+} from "../../models/pagebotOrderModel";
 import { AiOrder } from "./aiResponder";
 
 /**
@@ -24,6 +30,24 @@ export function normalizeBdPhone(raw: string): string | null {
   return /^01[3-9]\d{8}$/.test(digits) ? digits : null;
 }
 
+/** True when two AI orders describe the same thing (ignoring case, spacing and phone format). */
+export function sameOrder(a: AiOrder, b: AiOrder): boolean {
+  const text = (v?: string) => (v || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const items = (o: AiOrder) =>
+    o.items
+      .map((i) => [i.productId, text(i.size), text(i.color), Math.max(1, Math.floor(Number(i.quantity) || 1))].join(":"))
+      .sort()
+      .join("|");
+  return (
+    text(a.customerName) === text(b.customerName) &&
+    normalizeBdPhone(a.phone) === normalizeBdPhone(b.phone) &&
+    text(a.address) === text(b.address) &&
+    a.deliveryArea === b.deliveryArea &&
+    text(a.note) === text(b.note) &&
+    items(a) === items(b)
+  );
+}
+
 function pick(value: string | undefined, allowed: string[]): string | undefined | false {
   if (!allowed.length) return value || undefined;
   if (!value) return false;
@@ -33,11 +57,31 @@ function pick(value: string | undefined, allowed: string[]): string | undefined 
 
 export type OrderOutcome = { ok: true; order: IPagebotOrder } | { ok: false; reason: string };
 
-export async function createOrderFromAi(
+/** An order that passed every check but is not saved and has no stock reserved. */
+export type CheckedOrder = {
+  customerName: string;
+  phone: string;
+  address: string;
+  deliveryArea: "inside_dhaka" | "outside_dhaka";
+  note: string;
+  items: IPagebotOrderItem[];
+  subtotal: number;
+  deliveryCharge: number;
+  total: number;
+};
+
+/**
+ * Checks what the AI collected against the database without saving anything: used both for the
+ * review the customer sees before confirming and for the final order.
+ */
+export async function checkOrder(
   shop: IPagebotShop,
   input: AiOrder,
-  opts: { conversationId?: mongoose.Types.ObjectId; source: "messenger" | "playground" }
-): Promise<OrderOutcome> {
+  /** When changing a placed order: its items, whose reserved stock counts as available again. */
+  freedItems: IPagebotOrderItem[] = []
+): Promise<{ ok: true; order: CheckedOrder } | { ok: false; reason: string }> {
+  const customerName = (input.customerName || "").trim();
+  if (!customerName) return { ok: false, reason: "আপনার নামটা বলুন" };
   const phone = normalizeBdPhone(input.phone);
   if (!phone) return { ok: false, reason: "ফোন নম্বরটা সঠিক মনে হচ্ছে না। 01 দিয়ে শুরু 11 ডিজিটের মোবাইল নম্বর দিন" };
   if (!input.address || input.address.trim().length < 8) {
@@ -56,15 +100,49 @@ export async function createOrderFromAi(
     if (size === false) return { ok: false, reason: `${product.name} এর সাইজ বলুন (${product.sizes.join(", ")})` };
     const color = pick(item.color, product.colors);
     if (color === false) return { ok: false, reason: `${product.name} এর কালার বলুন (${product.colors.join(", ")})` };
+    const freed = freedItems
+      .filter((i) => String(i.productId) === String(product._id))
+      .reduce((sum, i) => sum + i.quantity, 0);
+    if (product.stock + freed < quantity) return { ok: false, reason: `${product.name} এই পরিমাণে স্টকে নেই` };
     items.push({ productId: product._id, name: product.name, size, color, quantity, unitPrice: product.price });
   }
   if (!items.length) return { ok: false, reason: "অর্ডারে কোনো প্রোডাক্ট নেই" };
+
+  const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+  const deliveryArea = input.deliveryArea === "outside_dhaka" ? "outside_dhaka" : "inside_dhaka";
+  const deliveryCharge =
+    deliveryArea === "outside_dhaka" ? shop.deliveryChargeOutsideDhaka : shop.deliveryChargeInsideDhaka;
+  return {
+    ok: true,
+    order: {
+      customerName,
+      phone,
+      address: input.address.trim(),
+      deliveryArea,
+      note: (input.note || "").trim(),
+      items,
+      subtotal,
+      deliveryCharge,
+      total: subtotal + deliveryCharge,
+    },
+  };
+}
+
+export async function createOrderFromAi(
+  shop: IPagebotShop,
+  input: AiOrder,
+  opts: { conversationId?: mongoose.Types.ObjectId; source: "messenger" | "playground" }
+): Promise<OrderOutcome> {
+  const checked = await checkOrder(shop, input);
+  if (!checked.ok) return checked;
+  const { items } = checked.order;
 
   // Same items from the same conversation in the last 10 minutes: the AI repeated itself
   if (opts.conversationId) {
     const recent = await PagebotOrder.findOne({
       shopId: shop._id,
       conversationId: opts.conversationId,
+      status: { $nin: FINAL_ORDER_STATUSES }, // a customer who cancelled and orders again gets a new order
       createdAt: { $gte: new Date(Date.now() - 10 * 60 * 1000) },
     }).sort({ createdAt: -1 });
     const key = (list: IPagebotOrderItem[]) =>
@@ -86,10 +164,6 @@ export async function createOrderFromAi(
     reserved.push(item);
   }
 
-  const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
-  const deliveryCharge =
-    input.deliveryArea === "outside_dhaka" ? shop.deliveryChargeOutsideDhaka : shop.deliveryChargeInsideDhaka;
-
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const order = await PagebotOrder.create({
@@ -97,15 +171,7 @@ export async function createOrderFromAi(
         conversationId: opts.conversationId,
         code: newCode(),
         source: opts.source,
-        customerName: (input.customerName || "").trim(),
-        phone,
-        address: input.address.trim(),
-        deliveryArea: input.deliveryArea === "outside_dhaka" ? "outside_dhaka" : "inside_dhaka",
-        items,
-        subtotal,
-        deliveryCharge,
-        total: subtotal + deliveryCharge,
-        note: (input.note || "").trim(),
+        ...checked.order,
       });
       return { ok: true, order };
     } catch (error: any) {
@@ -120,22 +186,201 @@ export async function createOrderFromAi(
   throw new Error("Could not allocate an order code");
 }
 
+export type EditOutcome =
+  | { ok: true; order: IPagebotOrder }
+  | { ok: false; reason: string; notPending?: boolean };
+
+/**
+ * Changes a pending order to what the customer reviewed. Stock moves only by the difference
+ * (e.g. M → L gives one M back and takes one L). The status check and the change are one database
+ * step, so if the shop confirmed the order in the meantime nothing changes and the stock is put back.
+ */
+export async function applyOrderEdit(
+  shop: IPagebotShop,
+  current: IPagebotOrder,
+  input: AiOrder
+): Promise<EditOutcome> {
+  const checked = await checkOrder(shop, input, current.items);
+  if (!checked.ok) return checked;
+
+  // Net stock change per product: positive = we need more, negative = we give some back
+  const need = new Map<string, number>();
+  for (const i of checked.order.items) need.set(String(i.productId), (need.get(String(i.productId)) ?? 0) + i.quantity);
+  for (const i of current.items) need.set(String(i.productId), (need.get(String(i.productId)) ?? 0) - i.quantity);
+
+  const taken: [string, number][] = [];
+  const undo = async () => {
+    for (const [id, qty] of taken) await PagebotProduct.updateOne({ _id: id, shopId: shop._id }, { $inc: { stock: qty } });
+  };
+  for (const [id, qty] of need) {
+    if (qty <= 0) continue;
+    const updated = await PagebotProduct.findOneAndUpdate(
+      { _id: id, shopId: shop._id, stock: { $gte: qty } },
+      { $inc: { stock: -qty } }
+    );
+    if (!updated) {
+      await undo();
+      const name = checked.order.items.find((i) => String(i.productId) === id)?.name ?? "একটা প্রোডাক্ট";
+      return { ok: false, reason: `${name} এই পরিমাণে স্টকে নেই` };
+    }
+    taken.push([id, qty]);
+  }
+
+  const order = await PagebotOrder.findOneAndUpdate(
+    { _id: current._id, shopId: shop._id, status: "pending" },
+    { ...checked.order, customerEditedAt: new Date() },
+    { new: true }
+  );
+  if (!order) {
+    await undo();
+    return { ok: false, reason: "অর্ডারটি এর মধ্যে শপ থেকে প্রসেস করা শুরু হয়েছে", notPending: true };
+  }
+  for (const [id, qty] of need) {
+    if (qty < 0) await PagebotProduct.updateOne({ _id: id, shopId: shop._id }, { $inc: { stock: -qty } });
+  }
+  return { ok: true, order };
+}
+
 export async function releaseStock(shopId: mongoose.Types.ObjectId, items: IPagebotOrderItem[]) {
   for (const item of items) {
     await PagebotProduct.updateOne({ _id: item.productId, shopId }, { $inc: { stock: item.quantity } });
   }
 }
 
-export function orderSummary(order: IPagebotOrder): string {
-  const lines = order.items.map((i) => {
+/**
+ * Cancels an order and puts its stock back. The status check and the change are one database
+ * step, so two cancels at the same moment can't return the stock twice.
+ * A customer may only cancel a pending order (the shop has not started on it); the owner may
+ * cancel any order that is not cancelled yet. Returns null when the order was not cancellable.
+ */
+export async function cancelOrder(
+  shopId: mongoose.Types.ObjectId,
+  orderId: mongoose.Types.ObjectId | string,
+  by: "owner" | "customer"
+): Promise<IPagebotOrder | null> {
+  const allowed = by === "customer" ? ["pending"] : PAGEBOT_ORDER_STATUSES.filter((s) => !FINAL_ORDER_STATUSES.includes(s));
+  const order = await PagebotOrder.findOneAndUpdate(
+    { _id: orderId, shopId, status: { $in: allowed } },
+    { status: "cancelled", cancelledBy: by },
+    { new: true }
+  );
+  if (order) await releaseStock(shopId, order.items);
+  return order;
+}
+
+/**
+ * The owner marks a shipped (or delivered) order as returned: the customer refused it or sent it
+ * back. One database step, like cancelling, and the stock goes back. Returns null if not allowed.
+ */
+export async function returnOrder(
+  shopId: mongoose.Types.ObjectId,
+  orderId: mongoose.Types.ObjectId | string
+): Promise<IPagebotOrder | null> {
+  const order = await PagebotOrder.findOneAndUpdate(
+    { _id: orderId, shopId, status: { $in: ["shipped", "delivered"] } },
+    { status: "returned" },
+    { new: true }
+  );
+  if (order) await releaseStock(shopId, order.items);
+  return order;
+}
+
+/** This shop's other orders from the same phone number (test orders only count against test orders). */
+export type PhoneHistory = { orders: number; delivered: number; cancelled: number; returned: number };
+
+/**
+ * Adds `phoneHistory` to each order: what the shop's OTHER orders with the same phone number did.
+ * Many returned or cancelled orders from one number is the usual sign of fake orders; a new
+ * number has { orders: 0 }. The owner decides what to do; the bot never acts on it.
+ */
+export async function withPhoneHistory(shopId: mongoose.Types.ObjectId, orders: IPagebotOrder[]) {
+  const phones = [...new Set(orders.map((o) => o.phone).filter(Boolean))];
+  const groups: { _id: { phone: string; source: string; status: string }; n: number }[] = phones.length
+    ? await PagebotOrder.aggregate([
+        { $match: { shopId, phone: { $in: phones } } },
+        { $group: { _id: { phone: "$phone", source: "$source", status: "$status" }, n: { $sum: 1 } } },
+      ])
+    : [];
+  const count = (phone: string, source: string, status?: string) =>
+    groups
+      .filter((g) => g._id.phone === phone && g._id.source === source && (!status || g._id.status === status))
+      .reduce((sum, g) => sum + g.n, 0);
+  return orders.map((o) => {
+    const self = (status: string) => (o.status === status ? 1 : 0);
+    const phoneHistory: PhoneHistory = {
+      orders: count(o.phone, o.source) - 1,
+      delivered: count(o.phone, o.source, "delivered") - self("delivered"),
+      cancelled: count(o.phone, o.source, "cancelled") - self("cancelled"),
+      returned: count(o.phone, o.source, "returned") - self("returned"),
+    };
+    return { ...o.toObject(), phoneHistory };
+  });
+}
+
+function itemLines(items: IPagebotOrderItem[]): string[] {
+  return items.map((i) => {
     const variant = [i.size, i.color].filter(Boolean).join(", ");
     return `• ${i.name}${variant ? ` (${variant})` : ""} × ${i.quantity} = ৳${i.unitPrice * i.quantity}`;
   });
+}
+
+/**
+ * Shown before the order is placed (or, with editingCode, before a placed order is changed).
+ * The AI is told this message starts with 📋.
+ */
+export function reviewMessage(order: CheckedOrder, editingCode?: string, previousTotal?: number): string {
   return [
-    `✅ অর্ডার কনফার্ম হয়েছে! অর্ডার নং: ${order.code}`,
-    ...lines,
+    editingCode ? `📋 অর্ডার নং ${editingCode} বদলে এরকম হবে, একবার মিলিয়ে নিন:` : "📋 অর্ডারের তথ্যগুলো একবার মিলিয়ে নিন:",
+    ...(previousTotal !== undefined
+      ? [`⚠️ আগের রিভিউয়ের পর দাম বা ডেলিভারি চার্জ বদলেছে: মোট ছিল ৳${previousTotal}, এখন ৳${order.total}।`]
+      : []),
+    `নাম: ${order.customerName}`,
+    `ফোন: ${order.phone}`,
+    `ঠিকানা: ${order.address}`,
+    `এলাকা: ${order.deliveryArea === "outside_dhaka" ? "ঢাকার বাইরে" : "ঢাকার ভিতরে"}`,
+    ...(order.note ? [`নোট: ${order.note}`] : []),
+    "",
+    ...itemLines(order.items),
     `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
     `মোট: ৳${order.total}`,
-    `ডেলিভারির আগে ${order.phone} নম্বরে কল করা হবে।`,
+    "",
+    "সব ঠিক থাকলে \"কনফার্ম\" লিখুন। কিছু বদলাতে চাইলে জানান।",
   ].join("\n");
+}
+
+export function orderSummary(order: IPagebotOrder): string {
+  return [
+    `📝 আপনার অর্ডারটি নেওয়া হয়েছে। অর্ডার নং: ${order.code}`,
+    ...itemLines(order.items),
+    `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
+    `মোট: ৳${order.total}`,
+    `শপ থেকে অর্ডারটি চেক করে কনফার্ম করা হবে। ফোন: ${order.phone}`,
+  ].join("\n");
+}
+
+export function editedMessage(order: IPagebotOrder): string {
+  return [
+    `✏️ অর্ডার নং ${order.code} আপডেট করা হয়েছে।`,
+    `নাম: ${order.customerName}, ফোন: ${order.phone}`,
+    `ঠিকানা: ${order.address}`,
+    ...itemLines(order.items),
+    `ডেলিভারি চার্জ: ৳${order.deliveryCharge}`,
+    `মোট: ৳${order.total}`,
+  ].join("\n");
+}
+
+/** Asks the customer to confirm cancelling a placed order. The AI is told this message starts with ❌. */
+export function cancelQuestion(order: IPagebotOrder): string {
+  return [
+    "❌ এই অর্ডারটি বাতিল করতে চান?",
+    `অর্ডার নং: ${order.code}`,
+    ...itemLines(order.items),
+    `মোট: ৳${order.total}`,
+    "",
+    "বাতিল করতে \"হ্যাঁ\" লিখুন।",
+  ].join("\n");
+}
+
+export function cancelledMessage(order: IPagebotOrder): string {
+  return `✅ অর্ডার নং ${order.code} বাতিল করা হয়েছে।`;
 }

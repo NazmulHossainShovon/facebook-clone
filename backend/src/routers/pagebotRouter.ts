@@ -6,7 +6,7 @@ import { isAuth } from "../utils";
 import { IPagebotShop, PagebotShop } from "../models/pagebotShopModel";
 import { PagebotProduct } from "../models/pagebotProductModel";
 import { PagebotConversation, PagebotMessage } from "../models/pagebotConversationModel";
-import { PAGEBOT_ORDER_STATUSES, PagebotOrder } from "../models/pagebotOrderModel";
+import { FINAL_ORDER_STATUSES, PAGEBOT_ORDER_STATUSES, PagebotOrder } from "../models/pagebotOrderModel";
 import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import {
   getPageInfo,
@@ -14,9 +14,15 @@ import {
   subscribePageToApp,
   unsubscribePageFromApp,
 } from "../services/pagebot/metaGraph";
-import { enqueueMessagingEvent, runAiTurn, sendOwnerReply, FbMessagingEvent } from "../services/pagebot/botEngine";
+import {
+  enqueueMessagingEvent,
+  notifyOrderStatus,
+  runAiTurn,
+  sendOwnerReply,
+  FbMessagingEvent,
+} from "../services/pagebot/botEngine";
 import { ChatTurn } from "../services/pagebot/aiResponder";
-import { releaseStock } from "../services/pagebot/orderService";
+import { cancelOrder, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
 
 /**
@@ -341,8 +347,10 @@ shops.patch(
     }
     const conversation = await PagebotConversation.findOneAndUpdate(
       { _id: req.params.conversationId, shopId: req.shop!._id },
-      // Resuming the bot also clears the "needs a human" flag
-      body.botPaused ? { botPaused: true } : { botPaused: false, needsHuman: false },
+      // Resuming the bot also clears the "needs a human" flag and the off-topic strikes
+      body.botPaused
+        ? { botPaused: true }
+        : { botPaused: false, needsHuman: false, aiFailed: false, offTopicStrikes: 0, botStoppedOffTopic: false },
       { new: true }
     );
     if (!conversation) {
@@ -377,7 +385,8 @@ shops.get(
   "/:shopId/orders",
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
-    res.json(await PagebotOrder.find({ shopId: req.shop!._id }).sort({ createdAt: -1 }).limit(200));
+    const orders = await PagebotOrder.find({ shopId: req.shop!._id }).sort({ createdAt: -1 }).limit(200);
+    res.json(await withPhoneHistory(req.shop!._id, orders));
   })
 );
 
@@ -396,17 +405,41 @@ shops.patch(
       res.status(404).json({ message: "Order not found" });
       return;
     }
-    if (order.status === "cancelled" && body.status !== "cancelled") {
-      res.status(400).json({ message: "A cancelled order cannot be reopened" });
+    if (order.status === body.status) {
+      res.json(order);
       return;
     }
-    if (body.status === "cancelled" && order.status !== "cancelled") {
-      // Put the reserved stock back
-      await releaseStock(req.shop!._id, order.items);
+    if (FINAL_ORDER_STATUSES.includes(order.status)) {
+      res.status(400).json({ message: `A ${order.status} order cannot be reopened` });
+      return;
     }
-    order.status = body.status;
-    await order.save();
-    res.json(order);
+    if (body.status === "returned" && !["shipped", "delivered"].includes(order.status)) {
+      res.status(400).json({ message: "Only a shipped or delivered order can be marked returned. Cancel it instead." });
+      return;
+    }
+    // One database step each, so a change can't race with a cancel (e.g. by the customer via the bot)
+    const updated =
+      body.status === "cancelled"
+        ? await cancelOrder(req.shop!._id, order._id, "owner")
+        : body.status === "returned"
+          ? await returnOrder(req.shop!._id, order._id)
+          : await PagebotOrder.findOneAndUpdate(
+              { _id: order._id, shopId: req.shop!._id, status: { $nin: FINAL_ORDER_STATUSES } },
+              { status: body.status },
+              { new: true }
+            );
+    if (!updated) {
+      res.status(409).json({ message: "The order was just cancelled or changed. Refresh the page." });
+      return;
+    }
+    // Tell the customer on Messenger (confirmed / shipped / delivered). A failure never blocks the status change.
+    try {
+      const notice = await notifyOrderStatus(req.shop!._id, updated);
+      if (notice) updated.customerNotice = notice;
+    } catch (error: any) {
+      console.error("[pagebot] order notice failed:", error?.message);
+    }
+    res.json((await withPhoneHistory(req.shop!._id, [updated]))[0]);
   })
 );
 
@@ -424,6 +457,36 @@ const playgroundBody = z.object({
     )
     .min(1)
     .max(40),
+  /** The order the playground was shown for review last turn (the browser keeps it, like the history). */
+  pendingOrder: z
+    .object({
+      customerName: z.string().max(200),
+      phone: z.string().max(40),
+      address: z.string().max(1000),
+      deliveryArea: z.enum(["inside_dhaka", "outside_dhaka"]),
+      note: z.string().max(1000).optional(),
+      items: z
+        .array(
+          z.object({
+            productId: z.string().max(40),
+            size: z.string().max(40).optional(),
+            color: z.string().max(60).optional(),
+            quantity: z.number().int().min(1).max(100),
+          })
+        )
+        .min(1)
+        .max(20),
+      replacesOrder: z.string().max(20).optional(),
+      reviewedTotal: z.number().min(0).max(10_000_000).optional(),
+    })
+    .nullable()
+    .optional(),
+  /** The order the playground asked "cancel this?" about last turn. */
+  pendingCancel: z.string().max(40).nullable().optional(),
+  /** Orders placed in this test chat: the only ones the playground customer may cancel. */
+  orderIds: z.array(z.string().max(40)).max(50).optional(),
+  /** Off-topic messages in a row so far in this test chat. */
+  offTopicStrikes: z.number().int().min(0).max(10).optional(),
 });
 
 shops.post(
@@ -441,7 +504,13 @@ shops.post(
       };
     });
     try {
-      res.json(await runAiTurn(req.shop!, history, { source: "playground" }));
+      res.json(await runAiTurn(req.shop!, history, {
+          source: "playground",
+          pendingOrder: body.pendingOrder ?? null,
+          pendingCancel: body.pendingCancel ?? null,
+          orderIds: body.orderIds ?? [],
+          offTopicStrikes: body.offTopicStrikes ?? 0,
+        }));
     } catch (error: any) {
       res.status(502).json({ message: error?.response?.data?.error?.message || error.message });
     }
