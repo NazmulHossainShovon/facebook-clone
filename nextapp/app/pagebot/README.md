@@ -169,7 +169,7 @@ Added 2026-12-22. The review is remembered as the AI's draft (no prices), and th
 
 Added 2026-12-23, after a playground test: the customer sent the hijab photo, the bot matched it and asked which color, the customer asked "what color is the one I sent?", and the bot said "black" for a grey-blue hijab. The cause: on the follow-up, the photo was no longer sent (only media from the customer's latest messages was), so the model saw "[earlier photo]" and guessed the first listed color.
 
-* **Photo memory**: the customer's latest photo is sent again while it is among the last `PHOTO_MEMORY_MESSAGES` (6) messages, customer and bot together (`loadHistory` in `botEngine.ts`; the same rule in the playground). From an older message only the photo comes back, not a video or voice clip sent with it. On Messenger the photo is downloaded from Facebook again for each of those turns (no cache yet). Catalog photos are still attached only on the turn a new photo arrives.
+* **Photo memory**: the customer's latest photo is sent again while it is among the last `PHOTO_MEMORY_MESSAGES` (6) messages, customer and bot together (`loadHistory` in `botEngine.ts`; the same rule in the playground). A video counts as a photo here (its key frames come back, cached by URL, so the video is not downloaded again); a voice clip sent with it does not. On Messenger a photo is downloaded from Facebook again for each of those turns (no cache yet). The catalog grids are attached on every turn while the customer's photo is visible (since 2026-12-24), so a follow-up like "না, অন্যটা" (no, the other one) is compared again, not guessed.
 * **Prompt** (rule 2): asked about the photo's color, say what it looks like ("ছবিতে ধূসর-নীল লাগছে"), then offer the closest listed colors and let the customer choose; never claim a listed color the photo doesn't show, never default to the first one. A placeholder like "[earlier photo]" means the photo can't be seen: never describe it, ask the customer to send it again.
 * Not in the AI eval yet (it has no photo cases). Test in the playground: send a screenshot of the Jersey Hijab photo (grey-blue), then ask "amar pathano hijab er color ki?". It should not say black.
 
@@ -183,6 +183,23 @@ Added 2026-12-23. Bangladeshi abaya and clothing shops show 5 to 10 new designs 
 * **Prompt** (rule 2): the photo may be a Reel screenshot with a model, captions and app buttons; compare only the clothing (cut, neckline, sleeves, stone or embroidery work, print, color). One clear match → name it with price and one visible detail and ask the customer to confirm. Two or three lookalikes → name each with the detail that tells them apart, and ask. Nothing clear → never guess a product or price; hand off with `handoffReason` "photo match: P3, P7" (best guesses first) or "photo match: none".
 * **Owner sees the guesses**: code turns "P3" into "P3 Stone Work Black Abaya" (`withProductNames`), the conversation stores `handoffReason` (cleared when the bot is resumed), and the Inbox shows it as "Bot's note: …". The playground shows it next to the handoff flag. So the owner can answer in seconds.
 * Not in the AI eval yet (no photo cases). Next steps: "Add from Reel" on the Products page (owner uploads the Reel video, we cut one frame per design, owner tags each frame to a product), then embeddings search for shops with hundreds of designs.
+
+### Stickers and the 👍 button
+
+Messenger sends stickers, and the 👍 button, as image attachments with a `sticker_id`. Before 2026-12-24 the bot treated a 👍 as a product photo, attached the catalog grids, found no match and could hand off. Now (`saveMessagingEvent` in `botEngine.ts`) sticker attachments are dropped and the message text becomes "👍" (the like button, 3 sizes of ids) or "[sticker]"; the prompt says these are reactions, not photos. Whether a 👍 after the 📋 review counts as "confirm" is left to the AI (rule 5), like a typed "ok".
+
+### Videos (key frames)
+
+Added 2026-12-24. Customers often screen-record a shop's Reel instead of taking a screenshot. A video is not sent to the AI whole: `services/pagebot/videoFrames.ts` turns it into at most 6 sharp still frames, one per scene, and they go through the same catalog photo matching as screenshots.
+
+* ffmpeg takes 2 frames per second (first 60 s, max 768 px wide). Each frame gets a sharpness score (variance of a Laplacian edge filter, via `sharp`) and a 16×16 grey fingerprint.
+* **Scene cuts are judged against the video's own motion**, because Reels zoom and pan all the time (in our test every frame changed by about 5-6 points just from zooming): a cut is a frame that changes 1.6× more than the usual change (and at least 5), or a frame much blurrier than both neighbours (the middle of a crossfade). Cut frames are never picked. The sharpest frame of each scene is kept; 1-frame scenes are skipped when there are others; with more than 6 scenes the longest win.
+* Tested on a Reel-like video (slow zoom, crossfades) of the Mesh Sleeve, Pearl Button, Sequin and floral dresses: all 4 designs came out as sharp frames, including the two near-twins (about 0.9 s on this laptop).
+* The frames reach the AI with the note "[still frames from the customer's video, in order; no sound]"; prompt rule 2 says each frame may be a different design. The sound is not used (rarely matters for Reel recordings).
+* Frames are cached (20 videos, by attachment URL on Messenger and by content hash in the playground). On Messenger, photo memory keeps them for the follow-ups without downloading the video again.
+* If ffmpeg is missing or the video can't be read, the video is sent whole, as before. ffmpeg comes from `FFMPEG_PATH` or `ffmpeg` on the PATH (same as dub). The backend Docker image does not install ffmpeg yet: add it before relying on this in production.
+* Playground: "Attach" takes videos too (under 8 MB), shown with a player; the backend makes the frames the same way.
+* Not tuned for: one design filmed from several angles (may give a few frames of the same dress, which is fine), and two near-identical designs joined by a hard cut with the same framing (the cut may not be seen; the change from Mesh Sleeve to Pearl Button was found by its crossfade).
 
 ### Voice messages
 
@@ -219,11 +236,12 @@ Code lives in `backend/src`:
 | `services/pagebot/botEngine.ts` | Webhook event processing, per-customer queue, AI turn, owner replies |
 | `services/pagebot/aiResponder.ts` | System prompt, Gemini call, media download, catalog photo matching |
 | `services/pagebot/catalogSheets.ts` | Labelled catalog photo grids sent to the AI with a customer photo |
+| `services/pagebot/videoFrames.ts` | Customer videos → a few sharp key frames (ffmpeg + sharp) |
 | `services/pagebot/orderService.ts` | Order validation, stock reservation, phone normalisation, summary text |
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards, voice messages, photo memory, catalog photo grids |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards, voice messages, photo memory, catalog photo grids, stickers, catalog photos on follow-ups, video key frames |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -267,6 +285,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
 | `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
 | `FB_GRAPH_VERSION` | no | Default `v23.0` |
+| `FFMPEG_PATH` | no | Default `ffmpeg`. Used to take key frames from customer videos; without it videos are sent whole |
 
 ## Setting Up Facebook (development, no App Review needed)
 

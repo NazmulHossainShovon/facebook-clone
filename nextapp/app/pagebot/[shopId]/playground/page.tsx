@@ -12,7 +12,7 @@ type Turn = {
   text: string;
   /** A photo or voice message, as a data: URL */
   mediaDataUrl?: string;
-  mediaKind?: "image" | "audio";
+  mediaKind?: "image" | "audio" | "video";
   orderCode?: string;
   cancelledCode?: string;
   editedCode?: string;
@@ -50,7 +50,7 @@ export default function Playground() {
   const { shopId } = useParams<{ shopId: string }>();
   const [turns, setTurns] = useState<Turn[]>([]);
   const [text, setText] = useState("");
-  const [attachment, setAttachment] = useState<{ dataUrl: string; kind: "image" | "audio" } | undefined>();
+  const [attachment, setAttachment] = useState<{ dataUrl: string; kind: "image" | "audio" | "video" } | undefined>();
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [waiting, setWaiting] = useState(false);
@@ -92,9 +92,15 @@ export default function Playground() {
 
   const pickFile = async (file: File | undefined) => {
     if (!file) return;
-    const kind = file.type.startsWith("audio/") ? "audio" : file.type.startsWith("image/") ? "image" : null;
+    const kind = file.type.startsWith("audio/")
+      ? "audio"
+      : file.type.startsWith("image/")
+        ? "image"
+        : file.type.startsWith("video/")
+          ? "video"
+          : null;
     if (!kind) {
-      setError("Please pick a photo or an audio file.");
+      setError("Please pick a photo, a video or an audio file.");
       return;
     }
     if (file.size > MAX_FILE_BYTES) {
@@ -187,12 +193,16 @@ export default function Playground() {
       // color is it?" is answered from the photo). Older media becomes a placeholder to keep requests small.
       let firstRecent = snapshot.length;
       while (firstRecent > 0 && snapshot[firstRecent - 1].role === "customer") firstRecent--;
-      const lastPhoto = snapshot.map((t) => t.role === "customer" && t.mediaKind === "image").lastIndexOf(true);
+      // A video counts as a photo here: the backend turns it into a few still frames
+      const lastPhoto = snapshot
+        .map((t) => t.role === "customer" && (t.mediaKind === "image" || t.mediaKind === "video"))
+        .lastIndexOf(true);
       const keepPhoto = lastPhoto >= 0 && snapshot.length - lastPhoto <= PHOTO_MEMORY_MESSAGES ? lastPhoto : -1;
       const history = snapshot.slice(-30).map((t, i, list) => {
         const absolute = snapshot.length - list.length + i;
         const keepMedia = t.mediaDataUrl && (absolute >= firstRecent || absolute === keepPhoto);
-        const placeholder = t.mediaKind === "audio" ? "[earlier voice message]" : "[earlier photo]";
+        const placeholder =
+          t.mediaKind === "audio" ? "[earlier voice message]" : t.mediaKind === "video" ? "[earlier video]" : "[earlier photo]";
         return {
           role: t.role,
           text: t.mediaDataUrl && !keepMedia ? `${t.text} ${placeholder}`.trim() : t.text,
@@ -303,6 +313,8 @@ export default function Playground() {
           >
             {t.mediaDataUrl && t.mediaKind === "audio" ? (
               <audio src={t.mediaDataUrl} controls className="mb-1 h-10 max-w-full" />
+            ) : t.mediaDataUrl && t.mediaKind === "video" ? (
+              <video src={t.mediaDataUrl} controls className="mb-1 max-h-64 rounded" />
             ) : t.mediaDataUrl ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img src={t.mediaDataUrl} alt="" className="mb-1 max-h-48 rounded" />
@@ -368,11 +380,11 @@ export default function Playground() {
         </div>
       ) : (
         <form onSubmit={send} className="mt-3 flex items-center gap-2">
-          <label className={`${secondaryButton} cursor-pointer whitespace-nowrap`} title="Attach a photo or an audio file">
-            {attachment ? (attachment.kind === "audio" ? "Audio ✓" : "Photo ✓") : "Attach"}
+          <label className={`${secondaryButton} cursor-pointer whitespace-nowrap`} title="Attach a photo, a video (e.g. a screen recording of a Reel) or an audio file">
+            {attachment ? (attachment.kind === "audio" ? "Audio ✓" : attachment.kind === "video" ? "Video ✓" : "Photo ✓") : "Attach"}
             <input
               type="file"
-              accept="image/*,audio/*"
+              accept="image/*,video/*,audio/*"
               className="hidden"
               onChange={(e) => {
                 pickFile(e.target.files?.[0]);

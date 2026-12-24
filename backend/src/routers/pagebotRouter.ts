@@ -22,6 +22,7 @@ import {
   FbMessagingEvent,
 } from "../services/pagebot/botEngine";
 import { ChatTurn } from "../services/pagebot/aiResponder";
+import { videoToFrames, VIDEO_FRAMES_NOTE } from "../services/pagebot/videoFrames";
 import { cancelOrder, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
 
@@ -495,15 +496,20 @@ shops.post(
   asyncHandler(async (req: ShopRequest, res) => {
     const body = parse(playgroundBody, req.body, res);
     if (!body) return;
-    const history: ChatTurn[] = body.history.map((turn) => {
-      // Recorders may add parameters, e.g. data:audio/webm;codecs=opus;base64,...
-      const match = turn.mediaDataUrl?.match(/^data:((?:image|video|audio)\/[\w.+-]+)(?:;[\w.+-]+=[\w.+-]+)*;base64,(.+)$/);
-      return {
-        role: turn.role,
-        text: turn.text ?? "",
-        media: match ? [{ mimeType: match[1], base64: match[2] }] : undefined,
-      };
-    });
+    const history: ChatTurn[] = await Promise.all(
+      body.history.map(async (turn) => {
+        // Recorders may add parameters, e.g. data:audio/webm;codecs=opus;base64,...
+        const match = turn.mediaDataUrl?.match(/^data:((?:image|video|audio)\/[\w.+-]+)(?:;[\w.+-]+=[\w.+-]+)*;base64,(.+)$/);
+        const media = match ? { mimeType: match[1], base64: match[2] } : null;
+        const text = turn.text ?? "";
+        if (media?.mimeType.startsWith("video/")) {
+          // A few sharp frames instead of the whole video, like on Messenger
+          const frames = await videoToFrames(media);
+          if (frames) return { role: turn.role, text: `${text} ${VIDEO_FRAMES_NOTE}`.trim(), media: frames };
+        }
+        return { role: turn.role, text, media: media ? [media] : undefined };
+      })
+    );
     try {
       res.json(await runAiTurn(req.shop!, history, {
           source: "playground",

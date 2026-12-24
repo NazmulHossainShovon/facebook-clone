@@ -8,6 +8,7 @@ import {
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
 import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply } from "./aiResponder";
+import { cachedFrames, videoToFrames, VIDEO_FRAMES_NOTE } from "./videoFrames";
 import {
   applyOrderEdit,
   cancelledMessage,
@@ -428,7 +429,9 @@ function handOff(result: TurnResult, text: string, reason: string) {
 // Messenger webhook processing
 // ---------------------------------------------------------------------------------------------
 
-type FbAttachment = { type: string; payload?: { url?: string } };
+type FbAttachment = { type: string; payload?: { url?: string; sticker_id?: number } };
+/** Messenger's thumbs-up "like" button, in its three sizes. It arrives as an image attachment. */
+const LIKE_STICKERS = new Set([369239263222822, 369239343222814, 369239383222810]);
 export type FbMessagingEvent = {
   sender: { id: string };
   recipient: { id: string };
@@ -438,6 +441,7 @@ export type FbMessagingEvent = {
     text?: string;
     is_echo?: boolean;
     attachments?: FbAttachment[];
+    sticker_id?: number;
     quick_reply?: { payload: string };
   };
   postback?: { title?: string; payload?: string; mid?: string };
@@ -525,9 +529,12 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
   if (mid && (await PagebotMessage.exists({ mid }))) return false; // retry, or the echo of our own reply
 
   const conversation = await getOrCreateConversation(shop, psid, token);
-  const text = msg?.text || event.postback?.title || "";
+  // Stickers (and the 👍 button) come as image attachments: they are not product photos
+  const sticker = msg?.sticker_id ?? msg?.attachments?.find((a) => a.payload?.sticker_id)?.payload?.sticker_id;
+  let text = msg?.text || event.postback?.title || "";
+  if (!text && sticker) text = LIKE_STICKERS.has(Number(sticker)) ? "👍" : "[sticker]";
   const attachments = (msg?.attachments || [])
-    .filter((a) => a.payload?.url)
+    .filter((a) => a.payload?.url && !a.payload.sticker_id)
     .map((a) => ({ type: a.type, url: a.payload!.url! }));
 
   if (msg?.is_echo) {
@@ -695,6 +702,8 @@ async function sendBotMessage(
  * "what color is the one I sent?" are answered from the photo, not guessed.
  */
 export const PHOTO_MEMORY_MESSAGES = 6;
+/** Attachments the photo memory keeps (a video is kept as its key frames). */
+const VISUAL = ["image", "video"];
 
 /**
  * Rebuilds the chat for the AI. Media is only downloaded for the latest customer messages, plus the
@@ -711,7 +720,7 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<Cha
   let lastPhoto = -1;
   for (let i = visible.length - 1; i >= 0 && lastPhoto < 0; i--) {
     const m = visible[i];
-    if (m.role === "customer" && m.attachments.some((a) => a.type === "image")) lastPhoto = i;
+    if (m.role === "customer" && m.attachments.some((a) => VISUAL.includes(a.type))) lastPhoto = i;
   }
   const keepPhoto = lastPhoto >= 0 && visible.length - lastPhoto <= PHOTO_MEMORY_MESSAGES ? lastPhoto : -1;
 
@@ -725,12 +734,24 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<Cha
         turn.skippedMedia = [];
         const older: string[] = [];
         for (const a of m.attachments) {
-          // From an older message only the photo itself comes back, not videos or voice clips sent with it
-          if (i < firstRecent && a.type !== "image") {
+          // From an older message only the photo or video comes back, not voice clips sent with it
+          if (i < firstRecent && !VISUAL.includes(a.type)) {
             older.push(a.type);
             continue;
           }
-          const media = ["image", "video", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
+          if (a.type === "video") {
+            // A few sharp frames instead of the whole video (cached by URL, so not downloaded again)
+            const cached = cachedFrames(a.url);
+            const video = cached ? null : await fetchMedia(a.url, undefined, a.type);
+            const frames = cached || (video && (await videoToFrames(video, a.url)));
+            if (frames) {
+              turn.media.push(...frames);
+              turn.text = `${turn.text} ${VIDEO_FRAMES_NOTE}`.trim();
+            } else if (video) turn.media.push(video);
+            else turn.skippedMedia.push(a.type);
+            continue;
+          }
+          const media = ["image", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
           if (media) turn.media.push(media);
           else turn.skippedMedia.push(a.type);
         }

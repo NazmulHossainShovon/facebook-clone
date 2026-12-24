@@ -200,7 +200,7 @@ ${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
 
 RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
-2. If the customer sends a photo, it may be a product photo or a screenshot from the shop's Reel or post, often a model wearing the item, with captions or app buttons on top. Compare only the clothing (cut, neckline, sleeves, embroidery or stone work, print, lace, color) with the catalog photos attached (each labelled with its product id; a product may have several photos). Then:
+2. If the customer sends a photo, it may be a product photo or a screenshot from the shop's Reel or post, often a model wearing the item, with captions or app buttons on top. A video comes to you as a few still frames from it (no sound); each frame may show a different design, so answer about each design the customer may mean, or ask which one. A message that is only "👍" or "[sticker]" is a reaction, not a photo: answer briefly. Compare only the clothing (cut, neckline, sleeves, embroidery or stone work, print, lace, color) with the catalog photos attached (each labelled with its product id; a product may have several photos). Then:
 - One product clearly matches: name it with its price and one detail you can see, and ask the customer to confirm it is the one (e.g. "এটা কি Black Stone Abaya (৳2450)? হাতায় স্টোনের কাজ করা টা?").
 - Two or three look alike: name each with its price and the detail that tells them apart, and ask which one.
 - Nothing clearly matches, or the item is not in the catalog: never guess a product or a price. Say you will check with the team, set handoff=true, and write handoffReason as "photo match: " and then the ids of your best guesses (up to 3, most likely first), or "photo match: none".
@@ -310,12 +310,15 @@ export async function generateReply(
   const contents = toContents(history);
   if (!contents.length) throw new Error("Nothing to reply to");
 
-  // When the customer's latest message has a photo, show the AI the catalog photos to match against
+  // While a customer photo is visible (the latest message, or still remembered for a follow-up such
+  // as "no, the other one"), show the AI the catalog photos to match against
   const latest = contents[contents.length - 1];
-  const customerSentImage =
+  const customerPhotoVisible =
     latest.role === "user" &&
-    latest.parts.some((p) => "inline_data" in p && p.inline_data.mime_type.startsWith("image/"));
-  if (customerSentImage) {
+    contents.some(
+      (c) => c.role === "user" && c.parts.some((p) => "inline_data" in p && p.inline_data.mime_type.startsWith("image/"))
+    );
+  if (customerPhotoVisible) {
     const { sheets, leftOutProducts } = await buildCatalogSheets(products, fetchMedia);
     if (sheets.length) {
       latest.parts.unshift(
