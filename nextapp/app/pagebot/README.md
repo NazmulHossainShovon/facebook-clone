@@ -35,6 +35,8 @@ This file is the running record of the product: what it does, how it works, how 
 | `/pagebot/[shopId]/orders` | Orders and status changes (polls every 15 s) |
 | `/pagebot/[shopId]/playground` | Talk to the bot as a customer, without Facebook |
 
+**"Upload failed" on Products → Upload photo**: the photo goes straight from the browser to local object storage (SeaweedFS, container `fb-storage`, `http://localhost:8333`). If that container is stopped, the backend prints `Object storage is not reachable` at start and every upload fails. Start it with `docker start fb-storage` (or `docker compose up -d storage`, with `export DOCKER_API_VERSION=1.44` first on this machine). It now has `restart: unless-stopped`, so it comes back after reboots (2026-12-24). Uploaded photos live on localhost, which is fine: only our backend reads them (for the catalog grids); the bot sends customers text, never the photo links.
+
 Frontend code: `nextapp/app/pagebot/**`, `nextapp/components/pagebot/**`.
 
 ## How a Message Flows
