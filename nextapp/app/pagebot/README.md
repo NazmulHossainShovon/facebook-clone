@@ -297,6 +297,16 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 6. In PageBot → shop → **Facebook Page**, paste the Page ID and token → **Connect Page**. This also subscribes the Page to the app.
 7. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
 
+### Our test setup (done 2026-12-24, works end to end)
+
+* **Page**: "Nilachol Fashion Test" (Clothing (Brand), Business type), Page ID `1542035982324952`, owned by the developer's personal profile. Connected to the demo shop in PageBot.
+* **Meta app**: "PageBot Test" (app ID `1931914158180350`), created in Meta's new app flow: use case **"Engage with customers on Messenger from Meta"**, no business portfolio. Permissions on: `pages_messaging`, `pages_manage_metadata`, `pages_show_list`, `pages_read_engagement`, Business Asset User Profile Access (customer names).
+* **Where things are in the new dashboard**: Use cases → Customize → **Messenger API Settings**: "1. Configure webhooks" (callback URL + verify token → Verify and save), "2. Generate access tokens" (Connect the Page in a Facebook popup → Add Subscriptions: `messages`, `message_echoes`, `messaging_postbacks` → Generate the Page token). App secret: App settings → Basic → Show.
+* **Tunnel**: `ngrok http 4000` (ngrok is installed as a snap and already has an auth token). The free ngrok address **changes on every restart**: then paste the new `https://…ngrok-free.app/api/pagebot/webhook` into "Configure webhooks" and Verify and save again (the verify token stays the same). The webhook check can be tried by hand: `curl "https://<tunnel>/api/pagebot/webhook?hub.mode=subscribe&hub.verify_token=<token>&hub.challenge=hi"` answers `hi`.
+* **Backend `.env`**: `PAGEBOT_VERIFY_TOKEN` (a random string we made) and `FB_APP_SECRET`. Restart the backend after changing `.env` (ts-node-dev only restarts on code changes).
+* **"Object does not exist … requires pages_read_engagement" on Connect Page**: a new app's Page token could not read the Page's name, even with the permission added. `getPageInfo` now falls back to `/me` and then to the name "Facebook Page <id>"; subscribing the Page still proves the token belongs to it (fixed 2026-12-24).
+* Safety notes from setting this up with Claude: the person signs in, reveals and pastes secrets (verify token, app secret, Page token) and clicks Facebook's login popups themselves; Claude did the rest in the browser pane.
+
 ### What works before App Review
 
 The app starts in Development mode with Standard Access. **Only people with a role on the Meta app (admins, developers, testers) get bot replies.** Messages from everyone else arrive in the Page's normal inbox and never reach PageBot. To answer real customers the app needs **Advanced Access to `pages_messaging`** through App Review, which needs **Business Verification** (a trade license is enough).

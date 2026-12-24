@@ -14,7 +14,17 @@ function graphError(error: any): Error {
   return new Error(fb ? `Facebook: ${fb.message} (code ${fb.code})` : error?.message || "Facebook request failed");
 }
 
-/** Checks the token really belongs to the Page and returns the Page's name. */
+/** Graph API "missing permission" style errors (e.g. no pages_read_engagement before App Review). */
+const PERMISSION_CODES = new Set([10, 100, 200]);
+
+/**
+ * Returns the Page's id and name for the given Page token.
+ *
+ * Reading the Page node needs pages_read_engagement (or a Page Public Access feature), which a new
+ * Meta app's Page token often lacks even when Messenger works. Then we try /me (a Page token's /me
+ * is the Page) and, failing that, use a placeholder name: the name is only for the dashboard. The
+ * caller's subscribePageToApp(pageId, token) still proves the token belongs to that Page.
+ */
 export async function getPageInfo(pageId: string, token: string): Promise<{ id: string; name: string }> {
   try {
     const res = await axios.get(`${GRAPH}/${encodeURIComponent(pageId)}`, {
@@ -22,9 +32,16 @@ export async function getPageInfo(pageId: string, token: string): Promise<{ id: 
       timeout: 15000,
     });
     return res.data;
-  } catch (error) {
-    throw graphError(error);
+  } catch (error: any) {
+    if (!PERMISSION_CODES.has(error?.response?.data?.error?.code)) throw graphError(error);
   }
+  try {
+    const me = await axios.get(`${GRAPH}/me`, { params: { fields: "id,name", access_token: token }, timeout: 15000 });
+    if (me.data?.id === pageId && me.data?.name) return { id: pageId, name: me.data.name };
+  } catch {
+    // fall through to the placeholder
+  }
+  return { id: pageId, name: `Facebook Page ${pageId}` };
 }
 
 /** Tells Facebook to send this Page's Messenger events to our app's webhook. */

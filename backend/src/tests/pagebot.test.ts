@@ -1275,3 +1275,22 @@ describe("videos become a few key frames", () => {
     expect(history().at(-1)!.text).toBe(`eta? ${VIDEO_FRAMES_NOTE}`);
   });
 });
+
+describe("connecting a Page without permission to read its name", () => {
+  const actualGraph = jest.requireActual("../services/pagebot/metaGraph") as typeof graph;
+  const fbError = (code: number) => ({ response: { data: { error: { message: "nope", code } } } });
+  afterEach(() => jest.restoreAllMocks());
+
+  it("falls back to /me, then to a placeholder name, when Facebook refuses the Page node", async () => {
+    jest.spyOn(axios, "get").mockRejectedValueOnce(fbError(100)).mockResolvedValueOnce({ data: { id: "42", name: "Test Shop" } } as any);
+    expect(await actualGraph.getPageInfo("42", "page-token")).toEqual({ id: "42", name: "Test Shop" });
+
+    jest.spyOn(axios, "get").mockRejectedValueOnce(fbError(100)).mockRejectedValueOnce(fbError(100));
+    expect(await actualGraph.getPageInfo("42", "page-token")).toEqual({ id: "42", name: "Facebook Page 42" });
+  });
+
+  it("still fails on a bad token", async () => {
+    jest.spyOn(axios, "get").mockRejectedValueOnce(fbError(190));
+    await expect(actualGraph.getPageInfo("42", "expired")).rejects.toThrow("code 190");
+  });
+});
