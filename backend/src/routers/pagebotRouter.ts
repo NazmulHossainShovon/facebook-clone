@@ -11,6 +11,7 @@ import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import {
   getPageInfo,
   isValidSignature,
+  parseWebhookJson,
   subscribePageToApp,
   unsubscribePageFromApp,
 } from "../services/pagebot/metaGraph";
@@ -66,7 +67,7 @@ pagebotRouter.post("/webhook", (req, res) => {
 
   let payload: any;
   try {
-    payload = JSON.parse(raw.toString("utf8"));
+    payload = parseWebhookJson(raw.toString("utf8"));
   } catch {
     res.sendStatus(400);
     return;

@@ -25,6 +25,10 @@ FROM node:22-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 
+# ffmpeg: PageBot turns customer videos into a few still frames (src/services/pagebot/videoFrames.ts).
+# Without it the bot can only send small videos (up to 15 MB) to the AI whole.
+RUN apk add --no-cache ffmpeg
+
 # Install production dependencies only (no TypeScript, jest, eslint...): a smaller, safer image.
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --legacy-peer-deps && npm cache clean --force

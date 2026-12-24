@@ -14,6 +14,19 @@ function graphError(error: any): Error {
   return new Error(fb ? `Facebook: ${fb.message} (code ${fb.code})` : error?.message || "Facebook request failed");
 }
 
+/**
+ * Parses a webhook body. Facebook sends some ids (e.g. a shared post's id) as bare numbers bigger than
+ * JavaScript can hold exactly (122106368439587848 would become ...840), so those stay as their text.
+ */
+export function parseWebhookJson(text: string): any {
+  type Reviver = (key: string, value: unknown, context?: { source?: string }) => unknown;
+  const keepBigNumbers: Reviver = (_key, value, context) =>
+    typeof value === "number" && !Number.isSafeInteger(value) && Number.isInteger(value) && context?.source
+      ? context.source
+      : value;
+  return JSON.parse(text, keepBigNumbers as Parameters<typeof JSON.parse>[1]);
+}
+
 /** Graph API "missing permission" style errors (e.g. no pages_read_engagement before App Review). */
 const PERMISSION_CODES = new Set([10, 100, 200]);
 
@@ -67,6 +80,22 @@ export async function unsubscribePageFromApp(pageId: string, token: string): Pro
     });
   } catch (error) {
     throw graphError(error);
+  }
+}
+
+/**
+ * The photo of a post the customer shared into the chat. Best effort: Facebook only lets us read
+ * the Page's own posts, and only with pages_read_engagement (not in a fresh app's token).
+ */
+export async function getPostPicture(pageId: string, postId: string, token: string): Promise<string | undefined> {
+  try {
+    const res = await axios.get(`${GRAPH}/${encodeURIComponent(`${pageId}_${postId}`)}`, {
+      params: { fields: "full_picture", access_token: token },
+      timeout: 10000,
+    });
+    return res.data?.full_picture || undefined;
+  } catch {
+    return undefined;
   }
 }
 

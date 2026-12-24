@@ -15,6 +15,7 @@ jest.mock("../services/pagebot/metaGraph", () => {
     subscribePageToApp: jest.fn(),
     unsubscribePageFromApp: jest.fn(),
     getCustomerName: jest.fn(),
+    getPostPicture: jest.fn(),
     sendTyping: jest.fn(),
     sendText: jest.fn(),
   };
@@ -24,6 +25,8 @@ jest.mock("../services/pagebot/aiResponder", () => {
   return { ...actual, generateReply: jest.fn() };
 });
 
+import { Readable } from "stream";
+import { parseWebhookJson } from "../services/pagebot/metaGraph";
 import { app } from "../index";
 import { generateToken } from "../utils";
 import * as graph from "../services/pagebot/metaGraph";
@@ -1192,6 +1195,9 @@ describe("videos become a few key frames", () => {
   const itFfmpeg = hasFfmpeg ? it : it.skip;
   let video: Buffer;
   const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  /** What axios gives for responseType "stream" (the video download), with a claimed size. */
+  const streamed = (data: Buffer, bytes = data.length) =>
+    ({ data: Readable.from([data]), headers: { "content-type": "video/mp4", "content-length": String(bytes) } }) as any;
 
   beforeAll(async () => {
     await PagebotShop.create({ ownerId: owner._id, name: "Video Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
@@ -1239,7 +1245,7 @@ describe("videos become a few key frames", () => {
   });
 
   itFfmpeg("sends a Messenger video to the AI as frames and remembers them without downloading again", async () => {
-    const get = jest.spyOn(axios, "get").mockResolvedValue({ data: video, headers: { "content-type": "video/mp4" } } as any);
+    const get = jest.spyOn(axios, "get").mockImplementation(async () => streamed(video));
     mockedAi.generateReply.mockResolvedValue({ reply: "কোন ডিজাইনটা নিতে চান?", handoff: false });
     const url = "https://cdn.fbsbx.com/v/reel-recording.mp4";
     await enqueueMessagingEvent(PAGE, { ...customerEvent("vid-1", "", [{ type: "video", payload: { url } }]), recipient: { id: PAGE } } as any);
@@ -1252,6 +1258,30 @@ describe("videos become a few key frames", () => {
     turn = history()[0];
     expect(turn.media).toHaveLength(3); // still visible for the follow-up
     expect(get).toHaveBeenCalledTimes(1);
+    mockedAi.generateReply.mockReset();
+  });
+
+  itFfmpeg("takes frames from a phone video bigger than 15 MB (streamed to disk, not sent whole)", async () => {
+    jest.spyOn(axios, "get").mockImplementation(async () => streamed(video, 40 * 1024 * 1024));
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি", handoff: false });
+    const url = "https://cdn.fbsbx.com/v/big-phone-video.mp4";
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("vid-2", "", [{ type: "video", payload: { url } }]), recipient: { id: PAGE } } as any);
+    expect(history().at(-1)!.media).toHaveLength(3);
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("tells the AI it could not see a video over 100 MB", async () => {
+    const get = jest.spyOn(axios, "get").mockImplementation(async (_url, config: any) => {
+      if (config?.responseType === "stream") return streamed(Buffer.alloc(10), 200 * 1024 * 1024);
+      throw new Error("maxContentLength size of 15728640 exceeded"); // the whole-video fallback
+    });
+    mockedAi.generateReply.mockResolvedValue({ reply: "ভিডিওটা অনেক বড়", handoff: false });
+    const url = "https://cdn.fbsbx.com/v/huge-video.mp4";
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("vid-3", "", [{ type: "video", payload: { url } }]), recipient: { id: PAGE } } as any);
+    const turn = history().at(-1)!;
+    expect(turn.media).toHaveLength(0);
+    expect(turn.skippedMedia).toEqual(["video"]);
+    expect(get).toHaveBeenCalled();
     mockedAi.generateReply.mockReset();
   });
 
@@ -1292,5 +1322,117 @@ describe("connecting a Page without permission to read its name", () => {
   it("still fails on a bad token", async () => {
     jest.spyOn(axios, "get").mockRejectedValueOnce(fbError(190));
     await expect(actualGraph.getPageInfo("42", "expired")).rejects.toThrow("code 190");
+  });
+});
+
+describe("replies to one earlier message", () => {
+  const PAGE = "1414141414";
+  const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  const send = (mid: string, text: string, extra: any = {}) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: "rep-1" }, recipient: { id: PAGE }, message: { mid, text, ...extra } } as any);
+
+  beforeAll(async () => {
+    await PagebotShop.create({ ownerId: owner._id, name: "Reply Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it("quotes the shop's message the customer replied to", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "আমাদের কাছে আছে: Red Kurti ৳850, Blue Kurti ৳900", handoff: false });
+    await send("rep-a", "kurti ache?");
+    const botMid = (await PagebotMessage.findOne({ role: "bot", text: /Red Kurti/ }).sort({ createdAt: -1 }))!.mid!;
+    mockedAi.generateReply.mockResolvedValue({ reply: "Blue Kurti ৳900", handoff: false });
+    await send("rep-b", "2 number ta", { reply_to: { mid: botMid } });
+    expect(history().at(-1)!.text).toBe('[replying to the shop\'s message: "আমাদের কাছে আছে: Red Kurti ৳850, Blue Kurti ৳900"] 2 number ta');
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("shows the old photo again when the customer replies to it after it left the photo memory", async () => {
+    jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("jpeg"), headers: { "content-type": "image/jpeg" } } as any);
+    mockedAi.generateReply.mockResolvedValue({ reply: "ঠিক আছে", handoff: false });
+    await send("rep-photo", "", { attachments: [{ type: "image", payload: { url: "https://cdn.fbsbx.com/v/old.jpg" } }] });
+    // Enough chat after it that the photo is no longer kept for the AI
+    for (let i = 0; i < 4; i++) await send(`rep-chat-${i}`, `question ${i}`);
+    expect(history().some((t) => t.media?.length)).toBe(false);
+
+    await send("rep-c", "eta koto?", { reply_to: { mid: "rep-photo" } });
+    const turn = history().at(-1)!;
+    expect(turn.text).toBe("[replying to their own earlier message: (image)] eta koto?");
+    expect(turn.media).toHaveLength(1);
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("still works when the replied message is unknown", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "কোনটা?", handoff: false });
+    await send("rep-d", "eta?", { reply_to: { mid: "not-in-our-db" } });
+    expect(history().at(-1)!.text).toBe("[replying to an earlier message] eta?");
+    mockedAi.generateReply.mockReset();
+  });
+});
+
+describe("shared Facebook posts", () => {
+  const PAGE = "1515151515";
+  const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  // Exactly what Facebook sent when a post was shared into the test Page's chat (2026-12-24)
+  const sharedPost = (mid: string, text: string) => ({
+    sender: { id: "share-1" },
+    recipient: { id: PAGE },
+    message: {
+      mid,
+      text,
+      attachments: [
+        {
+          type: "post",
+          payload: {
+            url: "https://www.facebook.com/permalink.php?story_fbid=pfbid0WrD&id=61597635466252",
+            title: "New arrival: Mesh Sleeve Black Dress, sizes M / L / XL. Inbox for price!",
+            id: "122106368439587848", // as parseWebhookJson gives it
+          },
+        },
+      ],
+    },
+  });
+  const NOTE = '[shared a Facebook post: "New arrival: Mesh Sleeve Black Dress, sizes M / L / XL. Inbox for price!"';
+
+  beforeAll(async () => {
+    await PagebotShop.create({ ownerId: owner._id, name: "Share Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    mockedGraph.getPostPicture.mockReset();
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("keeps Facebook's big post ids exact when reading the webhook", () => {
+    const body = parseWebhookJson('{"entry":[{"id":"1","time":1798123736944,"messaging":[{"message":{"attachments":[{"payload":{"id":122106368439587848}}]}}]}]}');
+    expect(body.entry[0].messaging[0].message.attachments[0].payload.id).toBe("122106368439587848");
+    expect(body.entry[0].time).toBe(1798123736944); // ordinary numbers stay numbers
+  });
+
+  it("gives the AI the post's caption when its photo can't be read", async () => {
+    mockedGraph.getPostPicture.mockResolvedValue(undefined); // no pages_read_engagement
+    mockedAi.generateReply.mockResolvedValue({ reply: "Mesh Sleeve Black Dress ৳1550", handoff: false });
+    await enqueueMessagingEvent(PAGE, sharedPost("share-a", "eta koto?") as any);
+    expect(mockedGraph.getPostPicture).toHaveBeenCalledWith(PAGE, "122106368439587848", "page-token");
+    const turn = history().at(-1)!;
+    expect(turn.text).toBe(`${NOTE}] eta koto?`);
+    expect(turn.media || []).toHaveLength(0);
+    expect(turn.skippedMedia || []).toHaveLength(0); // nothing "you cannot see"
+    const saved = await PagebotMessage.findOne({ mid: "share-a" });
+    expect(saved!.attachments[0].title).toContain("Mesh Sleeve");
+  });
+
+  it("attaches the post's photo when it can be read, and keeps it for follow-ups", async () => {
+    mockedGraph.getPostPicture.mockResolvedValue("https://scontent.xx.fbcdn.net/post-photo.jpg");
+    const get = jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("jpeg"), headers: { "content-type": "image/jpeg" } } as any);
+    mockedAi.generateReply.mockResolvedValue({ reply: "৳1550", handoff: false });
+    await enqueueMessagingEvent(PAGE, sharedPost("share-b", "") as any);
+    let turn = history().at(-1)!;
+    expect(turn.text).toBe(`${NOTE}, its photo is attached]`);
+    expect(turn.media).toHaveLength(1);
+    expect(get.mock.calls[0][0]).toBe("https://scontent.xx.fbcdn.net/post-photo.jpg");
+
+    await enqueueMessagingEvent(PAGE, { sender: { id: "share-1" }, recipient: { id: PAGE }, message: { mid: "share-c", text: "L size ache?" } } as any);
+    turn = history().filter((t) => t.text.startsWith(NOTE)).at(-1)!;
+    expect(turn.media).toHaveLength(1); // still visible, like a customer photo
   });
 });

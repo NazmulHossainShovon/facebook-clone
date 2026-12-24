@@ -21,6 +21,19 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
   }
   if (a.type === "video") return <video src={a.url} controls className="mt-1 max-h-48 rounded" />;
   if (a.type === "audio") return <audio src={a.url} controls className="mt-1" />;
+  if (a.title || a.imageUrl) {
+    // A post the customer shared into the chat
+    return (
+      <a href={a.url} target="_blank" rel="noreferrer" className="mt-1 block rounded border border-gray-300 p-2 text-sm">
+        {a.imageUrl && (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={a.imageUrl} alt="" className="mb-1 max-h-40 rounded" />
+        )}
+        <span className="block text-xs text-gray-500">Shared {a.type === "post" ? "post" : a.type}</span>
+        {a.title && <span className="block">{a.title}</span>}
+      </a>
+    );
+  }
   return (
     <a href={a.url} target="_blank" rel="noreferrer" className="mt-1 block underline">
       [{a.type}]

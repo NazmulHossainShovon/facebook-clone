@@ -42,7 +42,8 @@ export type Message = {
   _id: string;
   role: "customer" | "bot" | "owner";
   text: string;
-  attachments: { type: string; url: string }[];
+  /** title / imageUrl: a shared Facebook post's caption and (when readable) photo. */
+  attachments: { type: string; url: string; title?: string; imageUrl?: string }[];
   createdAt: string;
 };
 

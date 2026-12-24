@@ -3,12 +3,14 @@ import { IPagebotShop, PagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
 import { PagebotOrder, IPagebotOrder } from "../../models/pagebotOrderModel";
 import {
+  IPagebotAttachment,
   IPagebotConversation,
+  IPagebotMessage,
   PagebotConversation,
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
-import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply } from "./aiResponder";
-import { cachedFrames, videoToFrames, VIDEO_FRAMES_NOTE } from "./videoFrames";
+import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply, MAX_MEDIA_BYTES } from "./aiResponder";
+import { videoUrlToFrames, VIDEO_FRAMES_NOTE } from "./videoFrames";
 import {
   applyOrderEdit,
   cancelledMessage,
@@ -22,7 +24,7 @@ import {
   sameOrder,
 } from "./orderService";
 import { decryptToken } from "./tokenCrypto";
-import { getCustomerName, sendText, sendTyping } from "./metaGraph";
+import { getCustomerName, getPostPicture, sendText, sendTyping } from "./metaGraph";
 
 const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 /** Sent (once) when the AI can't answer at all, e.g. the Gemini quota ran out. */
@@ -429,7 +431,11 @@ function handOff(result: TurnResult, text: string, reason: string) {
 // Messenger webhook processing
 // ---------------------------------------------------------------------------------------------
 
-type FbAttachment = { type: string; payload?: { url?: string; sticker_id?: number } };
+type FbAttachment = {
+  type: string;
+  /** A shared post comes as type "post" with its link, caption (title) and post id, but no picture. */
+  payload?: { url?: string; sticker_id?: number; title?: string; id?: number | string };
+};
 /** Messenger's thumbs-up "like" button, in its three sizes. It arrives as an image attachment. */
 const LIKE_STICKERS = new Set([369239263222822, 369239343222814, 369239383222810]);
 export type FbMessagingEvent = {
@@ -443,6 +449,8 @@ export type FbMessagingEvent = {
     attachments?: FbAttachment[];
     sticker_id?: number;
     quick_reply?: { payload: string };
+    /** Set when the customer replied to one earlier message (long-press → Reply). */
+    reply_to?: { mid?: string };
   };
   postback?: { title?: string; payload?: string; mid?: string };
 };
@@ -533,9 +541,18 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
   const sticker = msg?.sticker_id ?? msg?.attachments?.find((a) => a.payload?.sticker_id)?.payload?.sticker_id;
   let text = msg?.text || event.postback?.title || "";
   if (!text && sticker) text = LIKE_STICKERS.has(Number(sticker)) ? "👍" : "[sticker]";
-  const attachments = (msg?.attachments || [])
-    .filter((a) => a.payload?.url && !a.payload.sticker_id)
-    .map((a) => ({ type: a.type, url: a.payload!.url! }));
+  const attachments: IPagebotAttachment[] = [];
+  for (const a of msg?.attachments || []) {
+    const p = a.payload;
+    if (!p || p.sticker_id || !(p.url || p.title)) continue;
+    const attachment: IPagebotAttachment = { type: a.type, url: p.url || "" };
+    if (isShared(attachment)) {
+      if (p.title) attachment.title = p.title;
+      const picture = p.id && !msg?.is_echo ? await getPostPicture(pageId, String(p.id), token) : undefined;
+      if (picture) attachment.imageUrl = picture;
+    }
+    attachments.push(attachment);
+  }
 
   if (msg?.is_echo) {
     // Sent from the Page but not by us: the owner answered by hand. Let them take over.
@@ -547,7 +564,8 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
     return false;
   }
 
-  await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid });
+  const replyToMid = msg?.reply_to?.mid;
+  await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid, replyToMid });
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     { lastMessageAt: new Date(), lastMessagePreview: text || `[${attachments.map((a) => a.type).join(", ")}]` }
@@ -704,6 +722,20 @@ async function sendBotMessage(
 export const PHOTO_MEMORY_MESSAGES = 6;
 /** Attachments the photo memory keeps (a video is kept as its key frames). */
 const VISUAL = ["image", "video"];
+const MEDIA = [...VISUAL, "audio", "file"];
+/** A shared Facebook post (or other shared link): it has a caption, and maybe the post's photo. */
+const isShared = (a: { type: string }) => !MEDIA.includes(a.type);
+/** Something the AI can look at: a photo, a video, or a shared post whose photo we could read. */
+const isVisual = (a: IPagebotAttachment) => VISUAL.includes(a.type) || Boolean(a.imageUrl);
+const SHARE_QUOTE = 300;
+
+/** "[shared a Facebook post: "New arrival: ..."]" */
+function shareNote(a: IPagebotAttachment): string {
+  const caption = (a.title || "").trim();
+  const quote = caption.length > SHARE_QUOTE ? `${caption.slice(0, SHARE_QUOTE)}…` : caption;
+  const kind = a.type === "post" ? "a Facebook post" : `a ${a.type}`;
+  return `[shared ${kind}${quote ? `: "${quote}"` : " (no caption)"}${a.imageUrl ? ", its photo is attached" : ""}]`;
+}
 
 /**
  * Rebuilds the chat for the AI. Media is only downloaded for the latest customer messages, plus the
@@ -720,49 +752,111 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<Cha
   let lastPhoto = -1;
   for (let i = visible.length - 1; i >= 0 && lastPhoto < 0; i--) {
     const m = visible[i];
-    if (m.role === "customer" && m.attachments.some((a) => VISUAL.includes(a.type))) lastPhoto = i;
+    if (m.role === "customer" && m.attachments.some(isVisual)) lastPhoto = i;
   }
   const keepPhoto = lastPhoto >= 0 && visible.length - lastPhoto <= PHOTO_MEMORY_MESSAGES ? lastPhoto : -1;
+  const replied = await repliedMessages(conversationId, visible);
 
   const turns: ChatTurn[] = [];
   for (let i = 0; i < visible.length; i++) {
     const m = visible[i];
-    const turn: ChatTurn = { role: m.role, text: m.text };
-    if (m.attachments.length) {
+    // A shared post's caption is plain text, so the AI always gets it, however old the message
+    const shares = m.attachments.filter(isShared);
+    const turn: ChatTurn = { role: m.role, text: [...shares.map(shareNote), m.text].filter(Boolean).join(" ") };
+    const files = m.attachments.filter((a) => !isShared(a) || a.imageUrl);
+    if (files.length) {
       if (i >= firstRecent || i === keepPhoto) {
         turn.media = [];
         turn.skippedMedia = [];
         const older: string[] = [];
-        for (const a of m.attachments) {
+        for (const a of files) {
           // From an older message only the photo or video comes back, not voice clips sent with it
-          if (i < firstRecent && !VISUAL.includes(a.type)) {
-            older.push(a.type);
-            continue;
-          }
-          if (a.type === "video") {
-            // A few sharp frames instead of the whole video (cached by URL, so not downloaded again)
-            const cached = cachedFrames(a.url);
-            const video = cached ? null : await fetchMedia(a.url, undefined, a.type);
-            const frames = cached || (video && (await videoToFrames(video, a.url)));
-            if (frames) {
-              turn.media.push(...frames);
-              turn.text = `${turn.text} ${VIDEO_FRAMES_NOTE}`.trim();
-            } else if (video) turn.media.push(video);
-            else turn.skippedMedia.push(a.type);
-            continue;
-          }
-          const media = ["image", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
-          if (media) turn.media.push(media);
-          else turn.skippedMedia.push(a.type);
+          if (i < firstRecent && !isVisual(a)) older.push(a.type);
+          else await addMedia(turn, a);
         }
         if (older.length) turn.text = `${turn.text} [earlier ${older.join(", ")}]`.trim();
       } else {
-        turn.text = `${turn.text} [earlier ${m.attachments.map((a) => a.type).join(", ")}]`.trim();
+        const older = files.filter((a) => !isShared(a)).map((a) => a.type);
+        if (older.length) turn.text = `${turn.text} [earlier ${older.join(", ")}]`.trim();
+      }
+    }
+    const target = m.replyToMid ? replied.get(m.replyToMid) : undefined;
+    if (m.replyToMid) {
+      turn.text = `${replyNote(target)} ${turn.text}`.trim();
+      // "this one?" in reply to a photo: show that photo again with the newest messages,
+      // unless it is already shown (the latest photo, or one of the newest messages)
+      const targetIndex = target ? visible.findIndex((v) => v._id.equals(target._id)) : -1;
+      const shown = targetIndex >= 0 && (targetIndex >= firstRecent || targetIndex === keepPhoto);
+      const photos = target?.attachments.filter(isVisual) || [];
+      if (i >= firstRecent && !shown && photos.length) {
+        turn.media ??= [];
+        turn.skippedMedia ??= [];
+        for (const a of photos) await addMedia(turn, a);
       }
     }
     turns.push(turn);
   }
   return turns;
+}
+
+/** Adds one attachment to the turn for the AI: images and voice as they are, a video as a few key frames. */
+async function addMedia(turn: ChatTurn, a: IPagebotAttachment) {
+  turn.media ??= [];
+  turn.skippedMedia ??= [];
+  if (isShared(a)) {
+    // The post's photo, when we could read it (its caption is already in the text)
+    const photo = a.imageUrl ? await fetchMedia(a.imageUrl, undefined, "image") : null;
+    if (photo) turn.media.push(photo);
+    return;
+  }
+  if (a.type === "video") {
+    // A few sharp frames instead of the whole video (cached by URL, so not downloaded again).
+    // Without ffmpeg, or if that fails, a small video (up to 15 MB) is sent whole.
+    const frames = await videoUrlToFrames(a.url);
+    const video = frames ? null : await fetchMedia(a.url, MAX_MEDIA_BYTES, a.type);
+    if (frames) {
+      turn.media.push(...frames);
+      if (!turn.text.includes(VIDEO_FRAMES_NOTE)) turn.text = `${turn.text} ${VIDEO_FRAMES_NOTE}`.trim();
+    } else if (video) turn.media.push(video);
+    else turn.skippedMedia.push(a.type);
+    return;
+  }
+  const media = ["image", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
+  if (media) turn.media.push(media);
+  else turn.skippedMedia.push(a.type);
+}
+
+/** The messages that customer replies point at (a long reply's later parts point at its first part). */
+async function repliedMessages(conversationId: mongoose.Types.ObjectId, messages: IPagebotMessage[]) {
+  const mids = [...new Set(messages.map((m) => m.replyToMid).filter((mid): mid is string => Boolean(mid)))];
+  const found = new Map<string, IPagebotMessage>();
+  if (!mids.length) return found;
+  for (const target of await PagebotMessage.find({ conversationId, mid: { $in: mids } })) {
+    let shown: IPagebotMessage | null = target;
+    if (!target.text && !target.attachments.length) {
+      // Our long replies are sent in parts; only the first part keeps the text
+      shown = await PagebotMessage.findOne({
+        conversationId,
+        role: target.role,
+        text: { $ne: "" },
+        createdAt: { $lte: target.createdAt },
+      }).sort({ createdAt: -1 });
+    }
+    if (shown) found.set(target.mid!, shown);
+  }
+  return found;
+}
+
+const REPLY_QUOTE = 160;
+
+/** "[replying to the shop's message: "..."]" so "eta" / "this one" can be understood. */
+function replyNote(target: IPagebotMessage | undefined): string {
+  if (!target) return "[replying to an earlier message]";
+  const who = target.role === "customer" ? "their own earlier message" : "the shop's message";
+  const kinds = target.attachments.map((a) => a.type);
+  const quote = target.text.length > REPLY_QUOTE ? `${target.text.slice(0, REPLY_QUOTE)}…` : target.text;
+  const parts = [quote && `"${quote}"`, kinds.length && `(${kinds.join(", ")})`].filter(Boolean);
+  return `[replying to ${who}${parts.length ? `: ${parts.join(" ")}` : ""}]`;
 }
 
 /** Owner replies from the dashboard inbox. */

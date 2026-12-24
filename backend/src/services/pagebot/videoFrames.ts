@@ -1,9 +1,12 @@
+import axios from "axios";
 import { spawn } from "child_process";
 import crypto from "crypto";
-import { promises as fs } from "fs";
+import { createWriteStream, promises as fs } from "fs";
 import os from "os";
 import path from "path";
 import sharp from "sharp";
+import { Transform } from "stream";
+import { pipeline } from "stream/promises";
 
 /**
  * Customer videos (often a screen recording of a shop's Reel) are turned into a few sharp still
@@ -22,6 +25,12 @@ const SAMPLES_PER_SECOND = 2;
 const MAX_SAMPLES = 120; // 60 seconds
 const FRAME_WIDTH = 768;
 const FFMPEG_TIMEOUT_MS = 30000;
+/**
+ * Biggest customer video we download (a 1-minute phone video is often 20-100 MB). It is streamed to
+ * a temp file, never held in memory; only the few frames we keep go to the AI.
+ */
+export const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT_MS = 60000;
 /** A cut: the picture changes this many times more than usual between two frames... */
 const JUMP = 1.6;
 /** ...and by at least this much (average difference of the 16×16 fingerprints, 0-255). */
@@ -123,27 +132,37 @@ function median(values: number[]): number {
 
 /** Runs ffmpeg and returns the chosen frames as JPEGs. Throws if ffmpeg is missing or the video is unreadable. */
 export async function extractKeyFrames(video: Buffer): Promise<Buffer[]> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pagebot-video-"));
-  try {
+  return inTempDir(async (dir) => {
     const input = path.join(dir, "input");
     await fs.writeFile(input, video);
-    await runFfmpeg([
-      "-hide_banner",
-      "-loglevel", "error",
-      "-i", input,
-      "-t", String(MAX_SAMPLES / SAMPLES_PER_SECOND),
-      "-vf", `fps=${SAMPLES_PER_SECOND},scale='min(${FRAME_WIDTH},iw)':-2`,
-      "-frames:v", String(MAX_SAMPLES),
-      "-q:v", "3",
-      path.join(dir, "frame%03d.jpg"),
-    ]);
-    const files = (await fs.readdir(dir)).filter((f) => f.startsWith("frame")).sort();
-    const buffers = await Promise.all(files.map((f) => fs.readFile(path.join(dir, f))));
-    const infos = await Promise.all(buffers.map(analyse));
-    return pickKeyFrames(infos).map((i) => buffers[i]);
+    return framesFromFile(input, dir);
+  });
+}
+
+async function inTempDir<T>(job: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pagebot-video-"));
+  try {
+    return await job(dir);
   } finally {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+async function framesFromFile(input: string, dir: string): Promise<Buffer[]> {
+  await runFfmpeg([
+    "-hide_banner",
+    "-loglevel", "error",
+    "-i", input,
+    "-t", String(MAX_SAMPLES / SAMPLES_PER_SECOND),
+    "-vf", `fps=${SAMPLES_PER_SECOND},scale='min(${FRAME_WIDTH},iw)':-2`,
+    "-frames:v", String(MAX_SAMPLES),
+    "-q:v", "3",
+    path.join(dir, "frame%03d.jpg"),
+  ]);
+  const files = (await fs.readdir(dir)).filter((f) => f.startsWith("frame")).sort();
+  const buffers = await Promise.all(files.map((f) => fs.readFile(path.join(dir, f))));
+  const infos = await Promise.all(buffers.map(analyse));
+  return pickKeyFrames(infos).map((i) => buffers[i]);
 }
 
 type Media = { mimeType: string; base64: string };
@@ -151,6 +170,69 @@ type Media = { mimeType: string; base64: string };
 // The same video is used for several turns (photo memory), so keep the result
 const cache = new Map<string, Media[]>();
 const CACHE_MAX = 20;
+
+let ffmpegCheck: Promise<boolean> | undefined;
+/** Whether ffmpeg can run here (checked once), so we don't download a big video we can't use. */
+export function hasFfmpeg(): Promise<boolean> {
+  ffmpegCheck ??= runFfmpeg(["-hide_banner", "-loglevel", "error", "-version"]).then(
+    () => true,
+    () => false
+  );
+  return ffmpegCheck;
+}
+
+/** Streams the file to disk, stopping once it passes maxBytes. */
+async function download(url: string, file: string, maxBytes: number): Promise<void> {
+  const res = await axios.get(url, {
+    responseType: "stream",
+    timeout: DOWNLOAD_TIMEOUT_MS,
+    headers: { "User-Agent": "PageBot/1.0 (shop assistant; fetches customer media and product photos)" },
+  });
+  if (Number(res.headers["content-length"]) > maxBytes) {
+    res.data.destroy();
+    throw new Error("video is too big");
+  }
+  let bytes = 0;
+  const limit = new Transform({
+    transform(chunk, _encoding, done) {
+      bytes += chunk.length;
+      done(bytes > maxBytes ? new Error("video is too big") : null, chunk);
+    },
+  });
+  await pipeline(res.data, limit, createWriteStream(file));
+}
+
+/**
+ * Key frames of a video at a URL (a customer's Messenger video). Null when ffmpeg is missing, the
+ * video is bigger than maxBytes or can't be read: then the caller may send the video whole.
+ */
+export async function videoUrlToFrames(url: string, maxBytes = MAX_VIDEO_BYTES): Promise<Media[] | null> {
+  const cached = cache.get(url);
+  if (cached) return cached;
+  if (!(await hasFfmpeg())) return null;
+  try {
+    const frames = await inTempDir(async (dir) => {
+      const input = path.join(dir, "input");
+      await download(url, input, maxBytes);
+      return framesFromFile(input, dir);
+    });
+    if (!frames.length) return null;
+    return remember(url, frames);
+  } catch (error: any) {
+    console.warn(`[pagebot] could not take frames from a video: ${error?.message}`);
+    return null;
+  }
+}
+
+function remember(key: string, frames: Buffer[]): Media[] {
+  const media = frames.map((f) => ({ mimeType: "image/jpeg", base64: f.toString("base64") }));
+  if (cache.size >= CACHE_MAX) {
+    const first = cache.keys().next().value;
+    if (first !== undefined) cache.delete(first);
+  }
+  cache.set(key, media);
+  return media;
+}
 
 /**
  * The frames to send instead of a video, or null if they could not be made (then the caller sends
@@ -164,13 +246,7 @@ export async function videoToFrames(video: Media, key?: string): Promise<Media[]
   try {
     const frames = await extractKeyFrames(Buffer.from(video.base64, "base64"));
     if (!frames.length) return null;
-    const media = frames.map((f) => ({ mimeType: "image/jpeg", base64: f.toString("base64") }));
-    if (cache.size >= CACHE_MAX) {
-      const first = cache.keys().next().value;
-      if (first !== undefined) cache.delete(first);
-    }
-    cache.set(cacheKey, media);
-    return media;
+    return remember(cacheKey, frames);
   } catch (error: any) {
     console.warn(`[pagebot] could not take frames from a video, sending it whole: ${error?.message}`);
     return null;

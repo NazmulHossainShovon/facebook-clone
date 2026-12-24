@@ -9,7 +9,8 @@ This file is the running record of the product: what it does, how it works, how 
 * **AI replies on Messenger**: Customers message the Page; the bot answers from the shop's own product list and business information, always in Bangla (see Business & Compliance Notes).
 * **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
 * **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product. The customer's latest photo stays visible to the model for the next few messages, so follow-ups like "what color is it?" are answered from the photo (see "Photo memory and colors").
-* **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well. Customers in Bangladesh often send a voice note instead of typing; the model listens to it directly (no separate speech-to-text step) and answers as if it had been typed (see "Voice messages").
+* **Video and voice messages**: Voice notes up to 15 MB are passed to the model. Customers in Bangladesh often send a voice note instead of typing; the model listens to it directly (no separate speech-to-text step) and answers as if it had been typed (see "Voice messages"). Videos up to 100 MB become a few key frames (see "Videos (key frames)").
+* **Shared posts and replies**: a post the customer shares into the chat reaches the AI as its caption (and photo when readable), and a reply to one message says which message (see "Shared posts", "Replies to one message").
 * **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order. If a price or the delivery charge changed between the review and the "yes", nothing is placed: a fresh review shows the new total ("⚠️ … মোট ছিল ৳560, এখন ৳610") and the customer confirms again.
 * **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
 * **Customer changes**: While an order is still **pending**, the customer can change it in the chat (address, phone, name, size, color, quantity, add or remove a product). The bot shows the new version for review (📋 "অর্ডার নং X বদলে এরকম হবে") and code changes the order on "কনফার্ম", moving stock only by the difference; the Orders page shows "changed by customer". Confirmed/shipped orders go to a human (see "How order changes work").
@@ -199,9 +200,32 @@ Added 2026-12-24. Customers often screen-record a shop's Reel instead of taking 
 * Tested on a Reel-like video (slow zoom, crossfades) of the Mesh Sleeve, Pearl Button, Sequin and floral dresses: all 4 designs came out as sharp frames, including the two near-twins (about 0.9 s on this laptop).
 * The frames reach the AI with the note "[still frames from the customer's video, in order; no sound]"; prompt rule 2 says each frame may be a different design. The sound is not used (rarely matters for Reel recordings).
 * Frames are cached (20 videos, by attachment URL on Messenger and by content hash in the playground). On Messenger, photo memory keeps them for the follow-ups without downloading the video again.
-* If ffmpeg is missing or the video can't be read, the video is sent whole, as before. ffmpeg comes from `FFMPEG_PATH` or `ffmpeg` on the PATH (same as dub). The backend Docker image does not install ffmpeg yet: add it before relying on this in production.
+* **Big videos (2026-12-24)**: a Messenger video is streamed to a temp file (`videoUrlToFrames`), never held in memory, and may be up to 100 MB (`MAX_VIDEO_BYTES`): a 1-minute phone video is often 20-100 MB, and before this anything over 15 MB was skipped. Only the few frames go to the AI.
+* If ffmpeg is missing or the frames can't be made, a video up to 15 MB is sent whole, as before; bigger ones become "customer also sent: video that you cannot see". ffmpeg comes from `FFMPEG_PATH` or `ffmpeg` on the PATH (same as dub); the backend Docker image installs it (`apk add ffmpeg`, 2026-12-24; image not rebuilt and checked yet).
 * Playground: "Attach" takes videos too (under 8 MB), shown with a player; the backend makes the frames the same way.
 * Not tuned for: one design filmed from several angles (may give a few frames of the same dress, which is fine), and two near-identical designs joined by a hard cut with the same framing (the cut may not be seen; the change from Mesh Sleeve to Pearl Button was found by its crossfade).
+
+### Shared posts
+
+Added 2026-12-24, from a real share on the test Page. Customers often tap **Send** on the shop's post and write "eta koto?". Facebook sends it as an attachment of type `post` with the post link, its caption (`title`) and the post `id`, **but no picture**:
+
+```json
+{ "type": "post", "payload": { "url": "https://www.facebook.com/permalink.php?story_fbid=…", "title": "New arrival: Mesh Sleeve Black Dress, sizes M / L / XL. Inbox for price!", "id": 122106368439587848 } }
+```
+
+* The AI always gets the caption: `[shared a Facebook post: "New arrival: …"] eta koto?` (rule 2 says to find the product from it, or ask which item if the caption names none). Before this the bot answered "I can't see the photo, please send it again"; now it answered with the Mesh Sleeve Black Dress price and sizes.
+* The post's photo is fetched with `getPostPicture` (`GET /{pageId}_{postId}?fields=full_picture`) and stored as the attachment's `imageUrl`; then it counts as a customer photo (photo matching, photo memory). This needs `pages_read_engagement`, which our test Page token does not have (Facebook answers code 10), so on the test Page only the caption is used. Real shops get it with App Review.
+* **The post id is bigger than JavaScript numbers can hold** (122106368439587848 would silently become …840), so the webhook body is parsed with `parseWebhookJson` (`metaGraph.ts`), which keeps such numbers as their text.
+* Other shared types (`share`, `fallback`, `ig_reel`, …) are handled the same way: any attachment that is not image/video/audio/file is treated as a shared link with its caption.
+* Inbox: a shared post shows as a small card with its caption (and photo when we have it).
+
+### Replies to one message
+
+Added 2026-12-24. A customer can long-press a message and reply to it ("2 number ta", "eta koto?" on an old photo). Facebook sends `message.reply_to.mid`; we save it as `replyToMid`.
+
+* The AI sees `[replying to the shop's message: "…"] 2 number ta` or `[replying to their own earlier message: (image)] eta koto?` (quotes up to 160 characters; our long replies are sent in parts, and a reply to a later part quotes the first part's text).
+* If the customer replies to a photo or video that has left photo memory, it is shown to the AI again with the newest messages.
+* If the replied message is not in our database: `[replying to an earlier message]`.
 
 ### Voice messages
 

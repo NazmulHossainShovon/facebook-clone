@@ -59,8 +59,12 @@ export const PagebotConversation = mongoose.model<IPagebotConversation>(
 export type PagebotRole = "customer" | "bot" | "owner";
 
 export interface IPagebotAttachment {
-  type: string; // image | video | audio | file | ...
+  type: string; // image | video | audio | file | post (a shared Facebook post) | ...
   url: string;
+  /** A shared post's caption, as Facebook sends it. */
+  title?: string;
+  /** A shared post's photo, when our Page token may read the post (needs pages_read_engagement). */
+  imageUrl?: string;
 }
 
 export interface IPagebotMessage extends Document {
@@ -72,6 +76,8 @@ export interface IPagebotMessage extends Document {
   attachments: IPagebotAttachment[];
   /** Facebook message id, used to ignore webhook retries. */
   mid?: string;
+  /** The customer long-pressed an earlier message and replied to it: that message's Facebook id. */
+  replyToMid?: string;
   createdAt: Date;
 }
 
@@ -82,10 +88,11 @@ const pagebotMessageSchema = new Schema<IPagebotMessage>(
     role: { type: String, enum: ["customer", "bot", "owner"], required: true },
     text: { type: String, default: "" },
     attachments: {
-      type: [{ type: { type: String }, url: { type: String }, _id: false }],
+      type: [{ type: { type: String }, url: { type: String }, title: { type: String }, imageUrl: { type: String }, _id: false }],
       default: [],
     },
     mid: { type: String, index: { unique: true, sparse: true } },
+    replyToMid: { type: String },
   },
   { timestamps: { createdAt: true, updatedAt: false } }
 );

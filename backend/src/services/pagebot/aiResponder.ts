@@ -15,7 +15,7 @@ import { buildCatalogSheets } from "./catalogSheets";
 const MODEL = process.env.PAGEBOT_GEMINI_MODEL || "gemini-flash-lite-latest";
 /** Used when the main model is overloaded. Slower, but a late answer beats no answer. Set to "none" to disable. */
 const FALLBACK_MODEL = process.env.PAGEBOT_GEMINI_FALLBACK_MODEL || "gemini-flash-latest";
-const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
+export const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
 const HISTORY_LIMIT = 24;
 
 export type ChatTurn = {
@@ -200,7 +200,7 @@ ${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
 
 RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
-2. If the customer sends a photo, it may be a product photo or a screenshot from the shop's Reel or post, often a model wearing the item, with captions or app buttons on top. A video comes to you as a few still frames from it (no sound); each frame may show a different design, so answer about each design the customer may mean, or ask which one. A message that is only "👍" or "[sticker]" is a reaction, not a photo: answer briefly. Compare only the clothing (cut, neckline, sleeves, embroidery or stone work, print, lace, color) with the catalog photos attached (each labelled with its product id; a product may have several photos). Then:
+2. If the customer sends a photo, it may be a product photo or a screenshot from the shop's Reel or post, often a model wearing the item, with captions or app buttons on top. A video comes to you as a few still frames from it (no sound); each frame may show a different design, so answer about each design the customer may mean, or ask which one. A message that is only "👍" or "[sticker]" is a reaction, not a photo: answer briefly. "[shared a Facebook post: "..."]" means the customer sent one of the shop's posts into the chat and is asking about it (e.g. "eta koto?" = how much is this one): find the product from the post's caption, and from its photo when one is attached. If the caption names no product and there is no photo, ask which item in the post they mean. "[replying to ...]" shows which earlier message the customer is answering. Compare only the clothing (cut, neckline, sleeves, embroidery or stone work, print, lace, color) with the catalog photos attached (each labelled with its product id; a product may have several photos). Then:
 - One product clearly matches: name it with its price and one detail you can see, and ask the customer to confirm it is the one (e.g. "এটা কি Black Stone Abaya (৳2450)? হাতায় স্টোনের কাজ করা টা?").
 - Two or three look alike: name each with its price and the detail that tells them apart, and ask which one.
 - Nothing clearly matches, or the item is not in the catalog: never guess a product or a price. Say you will check with the team, set handoff=true, and write handoffReason as "photo match: " and then the ids of your best guesses (up to 3, most likely first), or "photo match: none".
