@@ -37,6 +37,12 @@ Other:
  */
 const pexels = (id: number) => `https://images.pexels.com/photos/${id}/pexels-photo-${id}.jpeg?auto=compress&cs=tinysrgb&w=800`;
 
+/**
+ * Photos we edited ourselves (e.g. a Pexels photo with a small design change), served by the Next app
+ * from nextapp/public/pagebot-demo. The backend downloads them like any other catalog photo.
+ */
+const ownPhoto = (file: string) => `${process.env.FRONTEND_URL || "http://localhost:3000"}/pagebot-demo/${file}`;
+
 export const products = [
   {
     name: "Block Print Cotton Kurti",
@@ -137,6 +143,37 @@ export const products = [
     sizes: ["52", "54", "56"],
     colors: ["Black"],
     stock: 6,
+  },
+  // Two near-twin black dresses from the same studio shoot (same hanger, backdrop and angle), to test
+  // whether the AI can tell them apart by the design alone
+  {
+    name: "Mesh Sleeve Black Dress",
+    imageUrls: [pexels(19895964)],
+    description: "Plain black fitted knee-length dress, round neck, sheer mesh long sleeves.",
+    price: 1550,
+    sizes: ["M", "L", "XL"],
+    colors: ["Black"],
+    stock: 10,
+  },
+  {
+    name: "Sequin Black Dress",
+    imageUrls: [pexels(19895955)],
+    description: "Black fitted knee-length party dress, sleeveless, sheer mesh yoke, sequins all over the body.",
+    price: 1750,
+    sizes: ["M", "L", "XL"],
+    colors: ["Black"],
+    stock: 7,
+  },
+  // The Mesh Sleeve Black Dress photo with 5 small pearl buttons added down the front: the hardest
+  // lookalike, only that detail differs
+  {
+    name: "Pearl Button Black Dress",
+    imageUrls: [ownPhoto("button-front-black-dress.jpg")],
+    description: "Black fitted knee-length dress, round neck, sheer mesh long sleeves, 5 small pearl buttons down the front.",
+    price: 1650,
+    sizes: ["M", "L", "XL"],
+    colors: ["Black"],
+    stock: 9,
   },
 ];
 
