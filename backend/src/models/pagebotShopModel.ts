@@ -22,6 +22,9 @@ export interface IPagebotShop extends Document {
   /** Encrypted with services/pagebot/tokenCrypto. Never returned by the API. */
   fbPageAccessTokenEnc?: string;
   fbConnectedAt?: Date;
+  /** Set when Facebook rejected the Page token (see isDeadTokenError); cleared by reconnecting. */
+  fbTokenError?: string;
+  fbTokenErrorAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -45,6 +48,8 @@ const pagebotShopSchema = new Schema<IPagebotShop>(
     fbPageName: { type: String },
     fbPageAccessTokenEnc: { type: String, select: false },
     fbConnectedAt: { type: Date },
+    fbTokenError: { type: String },
+    fbTokenErrorAt: { type: Date },
   },
   { timestamps: true }
 );

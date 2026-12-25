@@ -10,6 +10,9 @@ export type Shop = {
   fbPageId?: string;
   fbPageName?: string;
   fbConnectedAt?: string;
+  /** Facebook rejected the Page token: the owner must reconnect. */
+  fbTokenError?: string;
+  fbTokenErrorAt?: string;
 };
 
 export type Product = {

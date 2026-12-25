@@ -9,9 +9,25 @@ const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 /** Facebook rejects text messages over 2000 characters. */
 const MAX_TEXT = 1900;
 
-function graphError(error: any): Error {
+/** A failed Graph API call, with Facebook's error code when there is one. */
+export type GraphError = Error & { code?: number; subcode?: number };
+
+function graphError(error: any): GraphError {
   const fb = error?.response?.data?.error;
-  return new Error(fb ? `Facebook: ${fb.message} (code ${fb.code})` : error?.message || "Facebook request failed");
+  const result: GraphError = new Error(fb ? `Facebook: ${fb.message} (code ${fb.code})` : error?.message || "Facebook request failed");
+  if (fb) {
+    result.code = fb.code;
+    result.subcode = fb.error_subcode;
+  }
+  return result;
+}
+
+/**
+ * The Page token no longer works: the admin changed their Facebook password, lost their role on
+ * the Page, or removed the app. Facebook answers code 190 (OAuthException). Only reconnecting helps.
+ */
+export function isDeadTokenError(error: any): boolean {
+  return error?.code === 190;
 }
 
 /**

@@ -42,6 +42,8 @@ import {
   MAX_PENDING_ORDERS,
   PHOTO_MEMORY_MESSAGES,
   REVIEW_DROPPED,
+  RESUME_WINDOW_MS,
+  resumeUnansweredChats,
   toEnglishDigits,
 } from "../services/pagebot/botEngine";
 import { buildCatalogSheets, pickPhotos, MAX_PHOTOS_PER_PRODUCT } from "../services/pagebot/catalogSheets";
@@ -1434,5 +1436,136 @@ describe("shared Facebook posts", () => {
     await enqueueMessagingEvent(PAGE, { sender: { id: "share-1" }, recipient: { id: PAGE }, message: { mid: "share-c", text: "L size ache?" } } as any);
     turn = history().filter((t) => t.text.startsWith(NOTE)).at(-1)!;
     expect(turn.media).toHaveLength(1); // still visible, like a customer photo
+  });
+});
+
+describe("chats a restart left unanswered", () => {
+  const PAGE = "1616161616";
+  let shopId: mongoose.Types.ObjectId;
+  const saveUnanswered = async (psid: string, text: string, at: Date) => {
+    const conversation = await PagebotConversation.create({ shopId, psid, lastMessageAt: at });
+    await PagebotMessage.create({ shopId, conversationId: conversation._id, role: "customer", text, mid: `${psid}-m`, createdAt: at });
+    return conversation;
+  };
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).length;
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Restart Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("answers a recent unanswered message once, and leaves old or paused chats alone", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি আপু, আছে", handoff: false });
+    await saveUnanswered("restart-recent", "black abaya ache?", new Date(Date.now() - 60_000));
+    await saveUnanswered("restart-old", "hello?", new Date(Date.now() - RESUME_WINDOW_MS - 60_000));
+    const paused = await saveUnanswered("restart-paused", "price?", new Date());
+    await PagebotConversation.updateOne({ _id: paused._id }, { botPaused: true });
+
+    expect(await resumeUnansweredChats()).toBeGreaterThanOrEqual(1);
+    expect(sentTo("restart-recent")).toBe(1);
+    expect(sentTo("restart-old")).toBe(0);
+    expect(sentTo("restart-paused")).toBe(0);
+
+    // Already answered: a second restart doesn't answer again
+    await resumeUnansweredChats();
+    expect(sentTo("restart-recent")).toBe(1);
+  });
+});
+
+describe("a Page token Facebook no longer accepts", () => {
+  const PAGE = "1717171717";
+  let shopId: mongoose.Types.ObjectId;
+  const send = (mid: string, text: string) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: "dead-1" }, recipient: { id: PAGE }, message: { mid, text } } as any);
+  const deadToken = () => Object.assign(new Error("Facebook: Error validating access token (code 190)"), { code: 190 });
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Dead Token Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("old-token") }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("flags the shop, stops calling the AI, and clears the flag on reconnect", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি আপু", handoff: false });
+    mockedGraph.sendText.mockRejectedValueOnce(deadToken());
+    await send("dead-a", "hi");
+    const shop = await PagebotShop.findById(shopId);
+    expect(shop?.fbTokenError).toContain("code 190");
+    expect(shop?.fbTokenErrorAt).toBeTruthy();
+
+    // Later messages are saved but no AI call is spent on a reply that can't be delivered
+    mockedAi.generateReply.mockClear();
+    await send("dead-b", "price koto?");
+    expect(mockedAi.generateReply).not.toHaveBeenCalled();
+    expect(await PagebotMessage.exists({ mid: "dead-b" })).toBeTruthy();
+
+    // The owner sees it in the API, and reconnecting clears it
+    const auth = { Authorization: `Bearer ${generateToken(owner)}` };
+    const before = await request(app).get(`/api/pagebot/shops/${shopId}`).set(auth);
+    expect(before.body.fbTokenError).toContain("code 190");
+    mockedGraph.getPageInfo.mockResolvedValueOnce({ id: PAGE, name: "Dead Token Page" });
+    mockedGraph.subscribePageToApp.mockResolvedValueOnce(undefined);
+    const after = await request(app)
+      .post(`/api/pagebot/shops/${shopId}/facebook`)
+      .set(auth)
+      .send({ pageId: PAGE, pageAccessToken: "new-token-new-token-new-token" });
+    expect(after.status).toBe(200);
+    expect(after.body.fbTokenError).toBeUndefined();
+    expect((await PagebotShop.findById(shopId))?.fbTokenError).toBeUndefined();
+  });
+
+  it("other Facebook errors (e.g. the customer blocked the Page) don't flag the shop", async () => {
+    await PagebotShop.updateOne({ _id: shopId }, { fbPageAccessTokenEnc: encryptToken("new-token") });
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি", handoff: false });
+    mockedGraph.sendText.mockRejectedValueOnce(Object.assign(new Error("Facebook: This person isn't available (code 551)"), { code: 551 }));
+    await send("dead-c", "hello");
+    expect((await PagebotShop.findById(shopId))?.fbTokenError).toBeUndefined();
+  });
+});
+
+describe("who sent a Page message (echoes)", () => {
+  const PAGE = "1818181818";
+  const OUR_APP = "1931914158180350";
+  const echo = (psid: string, mid: string, text: string, appId?: number) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: PAGE }, recipient: { id: psid }, message: { mid, text, is_echo: true, app_id: appId } } as any);
+  const chat = (psid: string) => PagebotConversation.findOne({ psid });
+
+  beforeAll(async () => {
+    process.env.FB_APP_ID = OUR_APP;
+    await PagebotShop.create({ ownerId: owner._id, name: "Echo Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+  afterAll(() => {
+    delete process.env.FB_APP_ID;
+  });
+
+  it("treats an unknown message from our own app as the bot's, without pausing", async () => {
+    // e.g. Facebook took too long to answer our send, so we never got this message id back
+    await echo("echo-us", "lost-mid", "জি আপু, আছে", Number(OUR_APP));
+    expect((await chat("echo-us"))?.botPaused).toBeFalsy();
+    expect((await PagebotMessage.findOne({ mid: "lost-mid" }))?.role).toBe("bot");
+  });
+
+  it("pauses the bot when a person replies from Meta's Page inbox", async () => {
+    await echo("echo-person", "inbox-mid", "Hand reply", 263902037430900);
+    expect((await chat("echo-person"))?.botPaused).toBe(true);
+    expect((await PagebotMessage.findOne({ mid: "inbox-mid" }))?.role).toBe("owner");
+  });
+});
+
+describe("automatic Page replies", () => {
+  const PAGE = "1919191919";
+  const AUTOMATION = "555000555000";
+  beforeAll(async () => {
+    process.env.PAGEBOT_AUTOMATION_APP_IDS = ` ${AUTOMATION} , 42`;
+    await PagebotShop.create({ ownerId: owner._id, name: "Automation Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+  afterAll(() => {
+    delete process.env.PAGEBOT_AUTOMATION_APP_IDS;
+  });
+
+  it("keeps an automatic reply in the chat without pausing the bot", async () => {
+    const echo = { sender: { id: PAGE }, recipient: { id: "auto-1" }, message: { mid: "auto-mid", text: "Thanks for messaging us!", is_echo: true, app_id: Number(AUTOMATION) } };
+    await enqueueMessagingEvent(PAGE, echo as any);
+    expect((await PagebotConversation.findOne({ psid: "auto-1" }))?.botPaused).toBeFalsy();
+    expect(await PagebotMessage.findOne({ mid: "auto-mid" })).toMatchObject({ role: "owner", appId: AUTOMATION });
   });
 });

@@ -58,7 +58,13 @@ export default function PagebotSidebar() {
             </div>
             {shop ? (
               <div className="mb-2 px-3 text-xs text-gray-600">
-                {shop.fbPageName ? `Page: ${shop.fbPageName}` : "No Facebook Page connected"}
+                {shop.fbTokenError ? (
+                  <span className="font-semibold text-red-700">⚠️ Page needs reconnecting</span>
+                ) : shop.fbPageName ? (
+                  `Page: ${shop.fbPageName}`
+                ) : (
+                  "No Facebook Page connected"
+                )}
                 {" · "}
                 <span className={shop.botEnabled ? "text-green-700" : "text-red-700"}>
                   Bot {shop.botEnabled ? "on" : "off"}

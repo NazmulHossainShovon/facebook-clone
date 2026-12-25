@@ -96,7 +96,14 @@ export default function PagebotShops() {
             <Link href={`/pagebot/${shop._id}`} className="block rounded border p-4 hover:bg-gray-50">
               <div className="font-semibold text-blue-700">{shop.name}</div>
               <div className="mt-1 text-xs text-gray-600">
-                {shop.fbPageName ? `Connected to “${shop.fbPageName}”` : "Facebook Page not connected"} · Bot{" "}
+                {shop.fbTokenError ? (
+                  <span className="font-semibold text-red-700">⚠️ Facebook Page needs reconnecting</span>
+                ) : shop.fbPageName ? (
+                  `Connected to “${shop.fbPageName}”`
+                ) : (
+                  "Facebook Page not connected"
+                )}{" "}
+                · Bot{" "}
                 {shop.botEnabled ? "on" : "off"}
               </div>
             </Link>

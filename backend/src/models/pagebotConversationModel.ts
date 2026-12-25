@@ -78,6 +78,8 @@ export interface IPagebotMessage extends Document {
   mid?: string;
   /** The customer long-pressed an earlier message and replied to it: that message's Facebook id. */
   replyToMid?: string;
+  /** On Page messages not sent by PageBot: the app Facebook says sent it (Page inbox, a phone app, an automation). */
+  appId?: string;
   createdAt: Date;
 }
 
@@ -93,6 +95,7 @@ const pagebotMessageSchema = new Schema<IPagebotMessage>(
     },
     mid: { type: String, index: { unique: true, sparse: true } },
     replyToMid: { type: String },
+    appId: { type: String },
   },
   { timestamps: { createdAt: true, updatedAt: false } }
 );

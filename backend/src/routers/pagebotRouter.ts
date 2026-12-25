@@ -221,6 +221,8 @@ shops.post(
       fbPageName: page.name,
       fbPageAccessTokenEnc: encryptToken(body.pageAccessToken),
       fbConnectedAt: new Date(),
+      fbTokenError: undefined,
+      fbTokenErrorAt: undefined,
     });
     await req.shop!.save();
     res.json(await PagebotShop.findById(req.shop!._id));
@@ -237,7 +239,7 @@ shops.delete(
     }
     await PagebotShop.updateOne(
       { _id: req.shop!._id },
-      { $unset: { fbPageId: 1, fbPageName: 1, fbPageAccessTokenEnc: 1, fbConnectedAt: 1 } }
+      { $unset: { fbPageId: 1, fbPageName: 1, fbPageAccessTokenEnc: 1, fbConnectedAt: 1, fbTokenError: 1, fbTokenErrorAt: 1 } }
     );
     res.json(await PagebotShop.findById(req.shop!._id));
   })

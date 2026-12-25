@@ -24,7 +24,7 @@ import {
   sameOrder,
 } from "./orderService";
 import { decryptToken } from "./tokenCrypto";
-import { getCustomerName, getPostPicture, sendText, sendTyping } from "./metaGraph";
+import { getCustomerName, getPostPicture, isDeadTokenError, sendText, sendTyping } from "./metaGraph";
 
 const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 /** Sent (once) when the AI can't answer at all, e.g. the Gemini quota ran out. */
@@ -446,6 +446,8 @@ export type FbMessagingEvent = {
     mid: string;
     text?: string;
     is_echo?: boolean;
+    /** On echoes: the app that sent the message (ours, Meta's Page inbox, Meta's automations, ...). */
+    app_id?: number | string;
     attachments?: FbAttachment[];
     sticker_id?: number;
     quick_reply?: { payload: string };
@@ -526,6 +528,20 @@ async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: 
   return conversation as IPagebotConversation;
 }
 
+/** Meta's Page inbox (Business Suite on the web): a person typed the message. Seen 2026-12-25. */
+export const META_PAGE_INBOX_APP_ID = "263902037430900";
+
+/** Apps whose Page messages are automatic, so they don't mean the owner took over (comma-separated env). */
+function automationAppIds(): Set<string> {
+  return new Set((process.env.PAGEBOT_AUTOMATION_APP_IDS || "").split(",").map((id) => id.trim()).filter(Boolean));
+}
+
+/** Our Meta app's id (FB_APP_ID): Facebook puts it on the echoes of messages this app sent. */
+function sentByUs(appId: number | string | undefined): boolean {
+  const ours = process.env.FB_APP_ID?.trim();
+  return Boolean(ours && appId !== undefined && String(appId) === ours);
+}
+
 /** Saves one incoming event. Returns true when the bot should answer the chat. */
 async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent): Promise<boolean> {
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
@@ -554,12 +570,26 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
     attachments.push(attachment);
   }
 
+  if (msg?.is_echo && sentByUs(msg.app_id)) {
+    // Our own message whose id we never got back (Facebook answered too slowly, or a long reply
+    // failed halfway). It is the bot's, not an owner reply, so the bot keeps going.
+    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text, attachments, mid });
+    return false;
+  }
   if (msg?.is_echo) {
-    // Sent from the Page but not by us: the owner answered by hand. Let them take over.
-    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid });
+    // Sent from the Page but not by us. Usually the owner answered by hand: let them take over.
+    // Messages from apps listed in PAGEBOT_AUTOMATION_APP_IDS (e.g. Meta's own automatic replies)
+    // are kept in the chat but don't pause the bot.
+    const appId = msg.app_id === undefined ? undefined : String(msg.app_id);
+    const automated = Boolean(appId && automationAppIds().has(appId));
+    if (appId && !automated && appId !== META_PAGE_INBOX_APP_ID) {
+      // Learn which apps send on a shop's behalf (a phone app, another tool, an automation)
+      console.log(`[pagebot] Page message from app ${appId} (not ours): treated as an owner reply`);
+    }
+    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid, appId });
     await PagebotConversation.updateOne(
       { _id: conversation._id },
-      { botPaused: true, lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
+      { ...(automated ? {} : { botPaused: true }), lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
     );
     return false;
   }
@@ -571,24 +601,68 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
     { lastMessageAt: new Date(), lastMessagePreview: text || `[${attachments.map((a) => a.type).join(", ")}]` }
   );
 
-  return Boolean(shop.botEnabled && !conversation.botPaused);
+  // With a dead token no reply could be delivered, so don't spend an AI call on it
+  return Boolean(shop.botEnabled && !conversation.botPaused && !shop.fbTokenError);
+}
+
+/** True when the chat's latest message (ignoring the empty extra parts of long replies) is the customer's. */
+async function waitsForReply(conversationId: mongoose.Types.ObjectId): Promise<boolean> {
+  const latest = await PagebotMessage.findOne({
+    conversationId,
+    $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
+  })
+    .sort({ createdAt: -1, _id: -1 })
+    .select("role");
+  return latest?.role === "customer";
+}
+
+/**
+ * The webhook says "got it" to Facebook before the bot answers (and the bot waits a few seconds to
+ * combine quick messages), so a restart in between leaves a saved message unanswered. On startup,
+ * chats whose customer wrote within this window and got no reply yet are answered.
+ */
+export const RESUME_WINDOW_MS = 2 * 60 * 60 * 1000;
+
+/** Answers the chats a restart left unanswered, one at a time. Returns how many were answered. */
+export async function resumeUnansweredChats(): Promise<number> {
+  const since = new Date(Date.now() - RESUME_WINDOW_MS);
+  const shops = await PagebotShop.find({
+    botEnabled: true,
+    fbPageId: { $exists: true },
+    fbPageAccessTokenEnc: { $exists: true },
+    fbTokenError: { $exists: false },
+  }).select("_id fbPageId");
+  let answered = 0;
+  for (const shop of shops) {
+    const chats = await PagebotConversation.find({ shopId: shop._id, botPaused: { $ne: true }, lastMessageAt: { $gte: since } }).select("_id psid");
+    for (const chat of chats) {
+      if (!(await waitsForReply(chat._id))) continue;
+      await inChain(`${shop.fbPageId}:${chat.psid}`, () => answerConversation(shop.fbPageId!, chat.psid));
+      answered++;
+    }
+  }
+  return answered;
+}
+
+/** Remembers on the shop that Facebook rejected its Page token, so the dashboard asks the owner to reconnect. */
+async function noteDeadToken(shopId: mongoose.Types.ObjectId, error: any) {
+  if (!isDeadTokenError(error)) return;
+  const result = await PagebotShop.updateOne(
+    { _id: shopId, fbTokenError: { $exists: false } },
+    { fbTokenError: error?.message || "Facebook rejected the Page token", fbTokenErrorAt: new Date() }
+  );
+  if (result.modifiedCount) console.error(`[pagebot] shop ${shopId}: the Page token no longer works, the owner must reconnect`);
 }
 
 /** One bot turn for the chat: answers every customer message since the bot's last reply. */
 async function answerConversation(pageId: string, psid: string) {
   // Read everything fresh: the owner may have paused the bot or replied during the wait
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
-  if (!shop || !shop.fbPageAccessTokenEnc || !shop.botEnabled) return;
+  if (!shop || !shop.fbPageAccessTokenEnc || !shop.botEnabled || shop.fbTokenError) return;
   const conversation = await PagebotConversation.findOne({ shopId: shop._id, psid });
   if (!conversation || conversation.botPaused) return;
   // Nothing new to answer (an earlier turn already covered these messages)
-  const latest = await PagebotMessage.findOne({
-    conversationId: conversation._id,
-    $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
-  })
-    .sort({ createdAt: -1, _id: -1 })
-    .select("role");
-  if (latest?.role !== "customer") return;
+  if (!(await waitsForReply(conversation._id))) return;
   const token = decryptToken(shop.fbPageAccessTokenEnc);
 
   await sendTyping(psid, token);
@@ -679,6 +753,7 @@ export async function notifyOrderStatus(
 
   const shop = await PagebotShop.findById(shopId).select("+fbPageAccessTokenEnc");
   if (!shop?.fbPageAccessTokenEnc || !shop.fbPageId) return record(false, "No Facebook Page is connected");
+  if (shop.fbTokenError) return record(false, "Facebook no longer accepts this shop's Page token. Reconnect the Page on the shop page.");
   const conversation = await PagebotConversation.findOne({ _id: order.conversationId, shopId });
   if (!conversation) return record(false, "The chat for this order was not found");
   const lastFromCustomer = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" })
@@ -707,7 +782,13 @@ async function sendBotMessage(
   text: string,
   token: string
 ) {
-  const mids = await sendText(psid, text, token);
+  let mids: string[];
+  try {
+    mids = await sendText(psid, text, token);
+  } catch (error) {
+    await noteDeadToken(shopId, error);
+    throw error;
+  }
   await PagebotMessage.create({ shopId, conversationId, role: "bot", text, mid: mids[0] });
   // Extra parts of a long message would come back as echoes too
   for (const extra of mids.slice(1)) {
@@ -866,7 +947,13 @@ export async function sendOwnerReply(shopId: string, conversationId: string, tex
   const conversation = await PagebotConversation.findOne({ _id: conversationId, shopId: shop._id });
   if (!conversation) throw new Error("Conversation not found");
   const token = decryptToken(shop.fbPageAccessTokenEnc);
-  const mids = await sendText(conversation.psid, text, token);
+  let mids: string[];
+  try {
+    mids = await sendText(conversation.psid, text, token);
+  } catch (error) {
+    await noteDeadToken(shop._id, error);
+    throw error;
+  }
   const message = await PagebotMessage.create({
     shopId: shop._id,
     conversationId: conversation._id,
