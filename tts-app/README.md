@@ -70,6 +70,42 @@ The instruction lives in `lib/prompts.ts`:
   older defaults ("photorealistic", "stylized 3D cartoon", then the plain
   "semi-realistic digital painting", listed in `OLD_DEFAULT_STYLES`) switch to
   the current default automatically.
+- Both Gemini routes share one helper, `lib/gemini.ts` (`generateJson`): a
+  `GEMINI_API_KEY` uses the free Gemini API, otherwise Vertex AI with
+  `GOOGLE_CLOUD_PROJECT`.
+
+## Reel Maker thumbnail
+
+The "Thumbnail" section (after step 2) makes **one** thumbnail prompt for the
+whole story, so there is nothing to compare or choose.
+"Make thumbnail prompt" sends all the voice cards to Gemini
+(`app/api/thumbnail-prompt/route.ts`, instruction `buildThumbnailInstruction` in
+`lib/prompts.ts`). Gemini answers with:
+
+- **kind**: the picture type, chosen by a fixed rule. "symbol" (an object or place,
+  or the glowing light) when the main figure is a Prophet or Companion, or the
+  story is mainly a lesson; this rule always wins. "face" (an emotional close-up)
+  when the story turns on one ordinary person's emotion. "scene" when it turns on
+  a big event.
+- **text**: 2–5 Bengali hook words to draw on the image (editable on the page).
+- **title**: a Bengali YouTube title in the channel's pattern
+  (`[hook] | [person or theme] | শিক্ষণীয় ইসলামিক গল্প | দ্বীনের দাওয়াত`).
+- **scene**: the picture in English, keeping the text area dark and empty, with
+  the same safety, niqab, clothing and Prophets rules as the story images.
+
+The page builds the final prompt itself (`thumbnailPrompt`): the current style,
+the shape, the scene, then the exact Bengali text in quotes, drawn large in
+bright yellow with a thick black outline. On a landscape video it is a 16:9
+YouTube thumbnail with the text in the left third; on a vertical video it is a
+9:16 reel cover with the text in the upper third. Editing the text updates the
+prompt at once.
+
+"Try again" sends the current thumbnail back as `previous`, and Gemini is asked
+for a clearly different moment and text (temperature 0.9). The thumbnail is
+saved with the rest of the text work and cleared by "Start over" or a fresh
+split. Without a Gemini key, the page offers a "Copy request for ChatGPT" button
+and reads back its four-line answer (`KIND:`, `TEXT:`, `TITLE:`, `SCENE:`,
+`parseThumbnailAnswer`).
 
 ## Voice
 

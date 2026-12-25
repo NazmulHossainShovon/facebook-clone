@@ -9,6 +9,7 @@ import {
   Check,
   ClipboardCopy,
   Film,
+  Image as ImageIcon,
   ImagePlus,
   Loader2,
   Merge,
@@ -21,7 +22,19 @@ import {
   Wand2,
 } from 'lucide-react';
 import { splitParagraphs, splitScript, charCount } from '@/lib/split';
-import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLES, parseNumberedList, withStyle } from '@/lib/prompts';
+import {
+  buildInstruction,
+  buildThumbnailInstruction,
+  DEFAULT_STYLE,
+  isThumbnail,
+  OLD_DEFAULT_STYLES,
+  parseNumberedList,
+  parseThumbnailAnswer,
+  THUMBNAIL_KINDS,
+  thumbnailPrompt,
+  withStyle,
+  type Thumbnail,
+} from '@/lib/prompts';
 import {
   DEFAULT_VOICE_NAME,
   DEFAULT_VOICE_PROMPT,
@@ -140,6 +153,10 @@ export default function ReelMaker() {
   const [promptsBusy, setPromptsBusy] = useState(false);
   const [manualPrompts, setManualPrompts] = useState(false);
   const [pasted, setPasted] = useState('');
+  const [thumbnail, setThumbnail] = useState<Thumbnail | null>(null);
+  const [thumbBusy, setThumbBusy] = useState(false);
+  const [manualThumb, setManualThumb] = useState(false);
+  const [pastedThumb, setPastedThumb] = useState('');
   const [voicesBusy, setVoicesBusy] = useState(false);
   const [buildStatus, setBuildStatus] = useState('');
   const [video, setVideoState] = useState<VideoResult | null>(null);
@@ -183,6 +200,7 @@ export default function ReelMaker() {
         setVoice(savedVoice);
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
         if (isOrientation(saved.orientation)) setOrientation(saved.orientation);
+        if (isThumbnail(saved.thumbnail)) setThumbnail(saved.thumbnail);
         /* eslint-enable react-hooks/set-state-in-effect */
       }
       setLogo(localStorage.getItem(LOGO_KEY));
@@ -208,9 +226,10 @@ export default function ReelMaker() {
         voice,
         orientation,
         cards: cards.map(({ text, prompt }) => ({ text, prompt })),
+        thumbnail,
       }),
     );
-  }, [loaded, script, style, voice, orientation, cards]);
+  }, [loaded, script, style, voice, orientation, cards, thumbnail]);
 
   // Learn the logo's shape whenever it changes (also after a refresh).
   useEffect(() => {
@@ -278,6 +297,8 @@ export default function ReelMaker() {
     setCards(splitParagraphs(script).map((text) => ({ id: newId(), text, prompt: '' })));
     setVideo(null);
     setManualPrompts(false);
+    setThumbnail(null);
+    setManualThumb(false);
   };
 
   const mergeWithNext = (i: number) =>
@@ -344,6 +365,42 @@ export default function ReelMaker() {
     setCards((cs) => cs.map((c, i) => ({ ...c, prompt: list[i] || c.prompt })));
     setPasted('');
     setManualPrompts(false);
+  };
+
+  // ---------- Thumbnail ----------
+  // One thumbnail chosen by the AI; "Try again" asks for a different one.
+  const writeThumbnail = async () => {
+    setThumbBusy(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/thumbnail-prompt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parts: cards.map((c) => c.text), orientation, previous: thumbnail }),
+      });
+      const data = await res.json();
+      if (res.status === 501 && data.error?.code === 'NO_KEY') {
+        setManualThumb(true);
+        return;
+      }
+      if (!res.ok) throw new Error(data.error?.message ?? 'Could not write the thumbnail prompt');
+      setThumbnail(data.thumbnail);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setThumbBusy(false);
+    }
+  };
+
+  const applyPastedThumb = () => {
+    const t = parseThumbnailAnswer(pastedThumb);
+    if (!t) {
+      setError('Could not read that answer. It needs TEXT: and SCENE: lines.');
+      return;
+    }
+    setThumbnail(t);
+    setPastedThumb('');
+    setManualThumb(false);
   };
 
   const allPrompts = cards.map((c, i) => `${i + 1}. ${c.prompt}`).join('\n\n');
@@ -524,6 +581,8 @@ export default function ReelMaker() {
     setCards([]);
     setScript('');
     setVideo(null);
+    setThumbnail(null);
+    setManualThumb(false);
   };
 
   return (
@@ -715,6 +774,94 @@ export default function ReelMaker() {
                   <button onClick={applyPasted} disabled={!pasted.trim()} className={btnPrimary}>
                     Use these prompts
                   </button>
+                </div>
+              )}
+            </section>
+
+            {/* Thumbnail */}
+            <section className="space-y-3">
+              <h2 className="font-semibold">Thumbnail</h2>
+              <p className="text-sm text-slate-400">
+                The AI reads the whole story and picks one thumbnail, with the Bengali text written into the prompt.
+                {orientation === 'landscape' ? ' Shape: 16:9 YouTube thumbnail.' : ' Shape: 9:16 reel cover.'}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {thumbnail ? (
+                  <button onClick={writeThumbnail} disabled={thumbBusy} className={btnGhost}>
+                    {thumbBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
+                    Try again
+                  </button>
+                ) : (
+                  <button onClick={writeThumbnail} disabled={thumbBusy} className={btnPrimary}>
+                    {thumbBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImageIcon className="w-4 h-4" />}
+                    Make thumbnail prompt
+                  </button>
+                )}
+              </div>
+              {manualThumb && (
+                <div className="space-y-2 p-4 rounded-xl border border-amber-500/30 bg-amber-500/5 text-sm">
+                  <p className="text-amber-200">
+                    Automatic prompts aren&apos;t set up yet. Copy this into ChatGPT, then paste its answer below.
+                  </p>
+                  <button
+                    onClick={() =>
+                      copy(buildThumbnailInstruction(cards.map((c) => c.text), orientation, thumbnail, true), 'thumb-chatgpt')
+                    }
+                    className={btnGhost}
+                  >
+                    {copied === 'thumb-chatgpt' ? <Check className="w-4 h-4" /> : <ClipboardCopy className="w-4 h-4" />}
+                    Copy request for ChatGPT
+                  </button>
+                  <textarea
+                    value={pastedThumb}
+                    onChange={(e) => setPastedThumb(e.target.value)}
+                    rows={4}
+                    placeholder={'KIND: ...\nTEXT: ...\nTITLE: ...\nSCENE: ...'}
+                    className={field}
+                  />
+                  <button onClick={applyPastedThumb} disabled={!pastedThumb.trim()} className={btnPrimary}>
+                    Use this thumbnail
+                  </button>
+                </div>
+              )}
+              {thumbnail && (
+                <div className="space-y-3 p-4 rounded-xl border border-slate-800 bg-slate-900/60 text-sm">
+                  <p className="text-xs text-slate-400">Picture: {THUMBNAIL_KINDS[thumbnail.kind]}</p>
+                  <label className="block space-y-1">
+                    <span className="text-slate-300">Text on the thumbnail</span>
+                    <input
+                      value={thumbnail.text}
+                      onChange={(e) => setThumbnail({ ...thumbnail, text: e.target.value })}
+                      className={`${field} text-base`}
+                    />
+                  </label>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-300">Image prompt</span>
+                      <button
+                        onClick={() => copy(thumbnailPrompt(thumbnail, style, orientation), 'thumb-prompt')}
+                        className={btnGhost}
+                      >
+                        {copied === 'thumb-prompt' ? <Check className="w-4 h-4" /> : <ClipboardCopy className="w-4 h-4" />}
+                        Copy prompt
+                      </button>
+                    </div>
+                    <p className="whitespace-pre-wrap rounded-lg bg-slate-950/80 border border-slate-800 p-3 text-slate-300">
+                      {thumbnailPrompt(thumbnail, style, orientation)}
+                    </p>
+                  </div>
+                  {thumbnail.title && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">YouTube title</span>
+                        <button onClick={() => copy(thumbnail.title, 'thumb-title')} className={btnGhost}>
+                          {copied === 'thumb-title' ? <Check className="w-4 h-4" /> : <ClipboardCopy className="w-4 h-4" />}
+                          Copy title
+                        </button>
+                      </div>
+                      <p className="rounded-lg bg-slate-950/80 border border-slate-800 p-3 text-slate-100">{thumbnail.title}</p>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
