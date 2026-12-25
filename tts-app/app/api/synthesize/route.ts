@@ -2,7 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/auth';
 import { convertWavToMp3 } from '@/lib/audio-converter';
 import { isSignedIn, notSignedIn } from '@/lib/session';
-import { DEFAULT_VOICE_NAME, DEFAULT_VOICE_PROMPT, speakable } from '@/lib/voice';
+import { DEFAULT_VOICE_NAME, DEFAULT_VOICE_PROMPT, FALLBACK_VOICE_PROMPT, speakable } from '@/lib/voice';
+
+// Gemini-TTS sometimes refuses a harmless paragraph with this message; the
+// same request usually works on a second try.
+const isUsageRefusal = (status: number, data: { error?: { message?: string } }) =>
+  status === 400 && /usage guidelines/i.test(data.error?.message ?? '');
 
 export async function POST(req: NextRequest) {
   if (!isSignedIn(req)) return notSignedIn();
@@ -53,13 +58,22 @@ export async function POST(req: NextRequest) {
       headers['x-goog-user-project'] = projectId;
     }
 
-    const googleResponse = await fetch('https://texttospeech.googleapis.com/v1beta1/text:synthesize', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(googlePayload),
-    });
+    const send = async (payload: typeof googlePayload) => {
+      const res = await fetch('https://texttospeech.googleapis.com/v1beta1/text:synthesize', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      return { res, data: await res.json().catch(() => ({})) };
+    };
 
-    const data = await googleResponse.json();
+    // Try once more with the same prompt, then once with a plain prompt.
+    let { res: googleResponse, data } = await send(googlePayload);
+    if (isUsageRefusal(googleResponse.status, data)) ({ res: googleResponse, data } = await send(googlePayload));
+    if (isUsageRefusal(googleResponse.status, data) && prompt !== FALLBACK_VOICE_PROMPT) {
+      googlePayload.input.prompt = FALLBACK_VOICE_PROMPT;
+      ({ res: googleResponse, data } = await send(googlePayload));
+    }
 
     if (!googleResponse.ok) {
       return NextResponse.json(

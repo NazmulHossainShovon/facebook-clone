@@ -120,22 +120,35 @@ The voice comes from Google Gemini-TTS (`gemini-3.1-flash-tts-preview`, Bengali
 
 - Voice `Charon` (Google: "informative"). Settings suggest other storyteller
   voices: Algieba, Gacrux, Sadaltager, Sulafat, Vindemiatrix and Achernar.
-- The voice prompt is written for Islamic storytelling in the "audio profile →
-  scene → director's notes" shape: a warm Bangladeshi storyteller in standard
-  Bengali, an unhurried pace with pauses, emotion that follows the story, each
-  paragraph continuing the previous one, and correct pronunciation of Arabic
-  and Islamic words. Settings have two buttons: "Moral stories" (the default)
-  and "Biography & history".
-- Saved settings still on the old defaults ("Read aloud in a warm, welcoming
-  tone." and the voice `Zubenelgenubi`) switch to the new ones automatically.
+- The voice prompt is short and plain: an experienced storyteller (or, for
+  "Biography & history", a history documentary narrator) with a full, clear,
+  resonant chest voice, steady volume to the last word of every sentence, a
+  calm pace, emotion shown through pace and pauses, and clear Arabic words.
+  Settings have two buttons: "Moral stories" (the default) and "Biography &
+  history".
+- Keep it short. The first storyteller prompt (Dec 2026) used a long "audio
+  profile → scene → director's notes" shape: Vertex AI refused about 1
+  paragraph in 4 with "the input text or prompt violates Vertex AI's usage
+  guidelines", and its "intimate, softer, quiet room at night" wording made
+  Charon airy and whispery at sentence ends. The short prompts passed 84 of 84
+  test paragraphs.
+- If Google still refuses a paragraph with that message, `/api/synthesize`
+  tries once more with the same prompt, then once with
+  `FALLBACK_VOICE_PROMPT` ("Read aloud in a warm, clear, confident storyteller
+  voice.").
+- Saved settings still on an old default (the original "Read aloud in a warm,
+  welcoming tone.", the two long storyteller prompts, or the voice
+  `Zubenelgenubi`; see `OLD_DEFAULT_VOICE_PROMPTS`) switch to the new ones
+  automatically.
 - Before the text goes to Google, `speakable` writes out the honorifics a
   voice reads badly: (সা.) and ﷺ become "সাল্লাল্লাহু আলাইহি ওয়া সাল্লাম", (রা.)
   "রাদিয়াল্লাহু আনহু" ("আনহা" after a woman's name such as ফাতেমা or খাদিজা),
   (আ.) "আলাইহিস সালাম" and (রহ.) "রাহিমাহুল্লাহ", also in their ঃ and bare
   forms. The script on screen is unchanged. Numbers are not converted: write
   them as words in the script.
-- Audio tags in square brackets, such as `[long pause]` or `[softly]`, can be
-  written in the script; the prompt tells the voice not to read them aloud.
+- Gemini-TTS understands audio tags in square brackets, such as
+  `[long pause]`, written in the script. Avoid `[softly]` or `[whispering]`:
+  they bring back the airy sound.
 
 ---
 
