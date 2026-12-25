@@ -38,9 +38,22 @@ Prompts written for one shape don't change when she switches; she taps
 (`app/api/image-prompts/route.ts`), which writes one English image prompt per card.
 The instruction lives in `lib/prompts.ts`:
 
-- Default style (`DEFAULT_STYLE`): semi-realistic digital painting, in between a
-  3D cartoon and a photo. People have natural proportions, but the image is
-  clearly a painting: never a photo, never a 3D cartoon.
+- Default style (`DEFAULT_STYLE`): cinematic semi-realistic digital painting, like
+  concept art for a historical epic film: dramatic directional light, haze and
+  dust, deep shadows, an earthy palette. People have natural proportions, but
+  the image is clearly a painting: never a photo, never a 3D cartoon.
+- Each prompt starts with a shot type (wide, medium, close-up, detail, low angle,
+  over the shoulder), never the same one twice in a row, and describes the
+  people's expressions and body language.
+- Lighting follows the mood of the narration (dawn for hope, firelight or moon
+  for tension, blue dusk or an oil lamp for sadness, light rays for a miracle).
+- Every prompt names the era and place, with matching buildings, clothes and
+  objects, and no modern things unless the story is set today.
+- No blood, wounds, corpses or weapons striking anyone: battles are wide shots
+  from a distance and death is shown symbolically. Reflective or lesson parts
+  show a meaningful object or place instead of people talking.
+- The corners stay free for the logo and the bottom fifth stays calm for
+  subtitles.
 - The app adds the full style and the video shape to the start of every prompt itself (`withStyle`),
   for Gemini answers and for lists pasted back from ChatGPT, because the AI
   tends to shorten it.
@@ -54,8 +67,33 @@ The instruction lives in `lib/prompts.ts`:
   drawn or named. In their place the prompt shows "a soft glowing vertical
   elliptical light".
 - The style can be changed in the page's settings. Saved settings still on the
-  older defaults ("photorealistic", then "stylized 3D cartoon", listed in
-  `OLD_DEFAULT_STYLES`) switch to the current default automatically.
+  older defaults ("photorealistic", "stylized 3D cartoon", then the plain
+  "semi-realistic digital painting", listed in `OLD_DEFAULT_STYLES`) switch to
+  the current default automatically.
+
+## Voice
+
+The voice comes from Google Gemini-TTS (`gemini-3.1-flash-tts-preview`, Bengali
+`bn-bd`). Its defaults live in `lib/voice.ts`:
+
+- Voice `Charon` (Google: "informative"). Settings suggest other storyteller
+  voices: Algieba, Gacrux, Sadaltager, Sulafat, Vindemiatrix and Achernar.
+- The voice prompt is written for Islamic storytelling in the "audio profile →
+  scene → director's notes" shape: a warm Bangladeshi storyteller in standard
+  Bengali, an unhurried pace with pauses, emotion that follows the story, each
+  paragraph continuing the previous one, and correct pronunciation of Arabic
+  and Islamic words. Settings have two buttons: "Moral stories" (the default)
+  and "Biography & history".
+- Saved settings still on the old defaults ("Read aloud in a warm, welcoming
+  tone." and the voice `Zubenelgenubi`) switch to the new ones automatically.
+- Before the text goes to Google, `speakable` writes out the honorifics a
+  voice reads badly: (সা.) and ﷺ become "সাল্লাল্লাহু আলাইহি ওয়া সাল্লাম", (রা.)
+  "রাদিয়াল্লাহু আনহু" ("আনহা" after a woman's name such as ফাতেমা or খাদিজা),
+  (আ.) "আলাইহিস সালাম" and (রহ.) "রাহিমাহুল্লাহ", also in their ঃ and bare
+  forms. The script on screen is unchanged. Numbers are not converted: write
+  them as words in the script.
+- Audio tags in square brackets, such as `[long pause]` or `[softly]`, can be
+  written in the script; the prompt tells the voice not to read them aloud.
 
 ---
 

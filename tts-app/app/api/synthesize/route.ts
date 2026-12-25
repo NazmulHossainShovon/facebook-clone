@@ -2,26 +2,28 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/auth';
 import { convertWavToMp3 } from '@/lib/audio-converter';
 import { isSignedIn, notSignedIn } from '@/lib/session';
+import { DEFAULT_VOICE_NAME, DEFAULT_VOICE_PROMPT, speakable } from '@/lib/voice';
 
 export async function POST(req: NextRequest) {
   if (!isSignedIn(req)) return notSignedIn();
   try {
     const body = await req.json().catch(() => ({}));
 
-    const text = body.input?.text?.trim();
+    // Honorifics like (সা.) and ﷺ are written out so the voice says them properly.
+    const text = speakable(String(body.input?.text ?? ''));
     if (!text) {
       return NextResponse.json(
         { error: { message: 'Input text is required to synthesize audio' } },
         { status: 400 }
       );
     }
-    const prompt = body.input?.prompt ?? "Read aloud in a warm, welcoming tone.";
+    const prompt = body.input?.prompt ?? DEFAULT_VOICE_PROMPT;
     const audioEncoding = body.audioConfig?.audioEncoding ?? "LINEAR16";
     const pitch = body.audioConfig?.pitch ?? 0;
     const speakingRate = body.audioConfig?.speakingRate ?? 1;
     const languageCode = body.voice?.languageCode ?? "bn-bd";
     const modelName = body.voice?.modelName ?? "gemini-3.1-flash-tts-preview";
-    const voiceName = body.voice?.name ?? "Zubenelgenubi";
+    const voiceName = body.voice?.name ?? DEFAULT_VOICE_NAME;
 
     const googlePayload = {
       audioConfig: {

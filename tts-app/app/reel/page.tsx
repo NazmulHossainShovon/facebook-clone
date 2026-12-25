@@ -23,6 +23,14 @@ import {
 import { splitParagraphs, splitScript, charCount } from '@/lib/split';
 import { buildInstruction, DEFAULT_STYLE, OLD_DEFAULT_STYLES, parseNumberedList, withStyle } from '@/lib/prompts';
 import {
+  DEFAULT_VOICE_NAME,
+  DEFAULT_VOICE_PROMPT,
+  OLD_DEFAULT_VOICE_NAMES,
+  OLD_DEFAULT_VOICE_PROMPTS,
+  STORYTELLER_VOICES,
+  VOICE_PROMPTS,
+} from '@/lib/voice';
+import {
   clampSettings,
   defaultLogoSettings,
   isOrientation,
@@ -91,8 +99,8 @@ interface VoiceSettings {
 }
 
 const DEFAULT_VOICE: VoiceSettings = {
-  prompt: 'Read aloud in a warm, welcoming tone.',
-  voiceName: 'Zubenelgenubi',
+  prompt: DEFAULT_VOICE_PROMPT,
+  voiceName: DEFAULT_VOICE_NAME,
   languageCode: 'bn-bd',
   speakingRate: 1,
 };
@@ -168,7 +176,11 @@ export default function ReelMaker() {
         /* eslint-disable react-hooks/set-state-in-effect */
         setScript(saved.script ?? '');
         setStyle(!saved.style || OLD_DEFAULT_STYLES.includes(saved.style) ? DEFAULT_STYLE : saved.style);
-        setVoice({ ...DEFAULT_VOICE, ...saved.voice });
+        // Settings still on the old defaults switch to the storyteller ones.
+        const savedVoice = { ...DEFAULT_VOICE, ...saved.voice };
+        if (OLD_DEFAULT_VOICE_PROMPTS.includes(savedVoice.prompt)) savedVoice.prompt = DEFAULT_VOICE_PROMPT;
+        if (OLD_DEFAULT_VOICE_NAMES.includes(savedVoice.voiceName)) savedVoice.voiceName = DEFAULT_VOICE_NAME;
+        setVoice(savedVoice);
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
         if (isOrientation(saved.orientation)) setOrientation(saved.orientation);
         /* eslint-enable react-hooks/set-state-in-effect */
@@ -603,19 +615,40 @@ export default function ReelMaker() {
               </label>
               <label className="space-y-1 sm:col-span-2">
                 <span className="text-xs text-slate-400">Voice tone instruction</span>
-                <input
+                <textarea
                   value={voice.prompt}
                   onChange={(e) => setVoice({ ...voice, prompt: e.target.value })}
+                  rows={6}
                   className={field}
                 />
+                <span className="flex flex-wrap gap-2 pt-1">
+                  {Object.values(VOICE_PROMPTS).map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => setVoice({ ...voice, prompt: p.prompt })}
+                      className={voice.prompt === p.prompt ? btnPrimary : btnGhost}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </span>
               </label>
               <label className="space-y-1">
                 <span className="text-xs text-slate-400">Voice name</span>
                 <input
                   value={voice.voiceName}
                   onChange={(e) => setVoice({ ...voice, voiceName: e.target.value })}
+                  list="storyteller-voices"
                   className={field}
                 />
+                <datalist id="storyteller-voices">
+                  {STORYTELLER_VOICES.map((v) => (
+                    <option key={v.name} value={v.name}>
+                      {v.note}
+                    </option>
+                  ))}
+                </datalist>
               </label>
               <label className="space-y-1">
                 <span className="text-xs text-slate-400">Language code</span>
