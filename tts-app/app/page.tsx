@@ -19,21 +19,14 @@ import {
   Check
 } from 'lucide-react';
 import SignOutButton from './SignOutButton';
-import { DEFAULT_VOICE_NAME, DEFAULT_VOICE_PROMPT } from '@/lib/voice';
+import { VOICE_MODEL, VOICE_NAME } from '@/lib/voice';
 
 export default function Home() {
   const sampleText = "Movies, oh my gosh, I just just absolutely love them. They're like time machines taking you to different worlds and landscapes, and um, and I just can't get enough of it.";
-  const defaultPrompt = DEFAULT_VOICE_PROMPT;
 
   const [text, setText] = useState("");
   const [downloadFileName, setDownloadFileName] = useState("");
-  const [prompt, setPrompt] = useState(defaultPrompt);
-  const [languageCode, setLanguageCode] = useState("bn-bd");
-  const [voiceName, setVoiceName] = useState(DEFAULT_VOICE_NAME);
-  const [modelName, setModelName] = useState("gemini-3.1-flash-tts-preview");
   const [audioEncoding, setAudioEncoding] = useState("LINEAR16");
-  const [pitch, setPitch] = useState(0);
-  const [speakingRate, setSpeakingRate] = useState(1);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -129,20 +122,9 @@ export default function Home() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          audioConfig: {
-            audioEncoding,
-            pitch: Number(pitch),
-            speakingRate: Number(speakingRate),
-          },
-          input: {
-            prompt,
-            text,
-          },
-          voice: {
-            languageCode,
-            modelName,
-            name: voiceName,
-          },
+          // The narrator voice is fixed on the server (lib/voice.ts).
+          audioConfig: { audioEncoding },
+          input: { text },
         }),
       });
 
@@ -169,20 +151,8 @@ export default function Home() {
   };
 
   const currentPayloadPreview = {
-    audioConfig: {
-      audioEncoding,
-      pitch: Number(pitch),
-      speakingRate: Number(speakingRate),
-    },
-    input: {
-      prompt,
-      text,
-    },
-    voice: {
-      languageCode,
-      modelName,
-      name: voiceName,
-    },
+    audioConfig: { audioEncoding },
+    input: { text },
   };
 
   const handleCopyPayload = () => {
@@ -213,7 +183,7 @@ export default function Home() {
                 </span>
               </h1>
               <p className="text-xs text-slate-400">
-                Model: <span className="font-mono text-slate-300">gemini-3.1-flash-tts-preview</span> | Voice: <span className="font-mono text-slate-300">{voiceName}</span>
+                Model: <span className="font-mono text-slate-300">{VOICE_MODEL}</span> | Voice: <span className="font-mono text-slate-300">{VOICE_NAME}</span> (fixed)
               </p>
             </div>
           </div>
@@ -306,54 +276,6 @@ export default function Home() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Prompt (Tone & Style Instruction)
-                    </label>
-                    <textarea
-                      rows={6}
-                      value={prompt}
-                      onChange={(e) => setPrompt(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Voice Name
-                    </label>
-                    <input
-                      type="text"
-                      value={voiceName}
-                      onChange={(e) => setVoiceName(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Language Code
-                    </label>
-                    <input
-                      type="text"
-                      value={languageCode}
-                      onChange={(e) => setLanguageCode(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Model Name
-                    </label>
-                    <input
-                      type="text"
-                      value={modelName}
-                      onChange={(e) => setModelName(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">
                       Target Audio Encoding
                     </label>
                     <select
@@ -366,36 +288,6 @@ export default function Home() {
                     </select>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-300 mb-1">
-                        Pitch ({pitch})
-                      </label>
-                      <input
-                        type="range"
-                        min="-10"
-                        max="10"
-                        step="0.5"
-                        value={pitch}
-                        onChange={(e) => setPitch(parseFloat(e.target.value))}
-                        className="w-full accent-indigo-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-300 mb-1">
-                        Rate ({speakingRate}x)
-                      </label>
-                      <input
-                        type="range"
-                        min="0.5"
-                        max="2.0"
-                        step="0.1"
-                        value={speakingRate}
-                        onChange={(e) => setSpeakingRate(parseFloat(e.target.value))}
-                        className="w-full accent-indigo-500"
-                      />
-                    </div>
-                  </div>
                 </div>
               </div>
             )}

@@ -115,27 +115,35 @@ then `DESCRIPTION:` running to the end; `parseThumbnailAnswer`).
 
 ## Voice
 
-The voice comes from Google Gemini-TTS (`gemini-3.1-flash-tts-preview`, Bengali
-`bn-bd`). Its defaults live in `lib/voice.ts`:
+The voice comes from Google Gemini-TTS. It is **fixed in code** (`lib/voice.ts`)
+and has no setting on either page: to change it, edit that file.
 
-- Voice `Charon` (Google: "informative"). Settings suggest other storyteller
-  voices: Algieba, Gacrux, Sadaltager, Sulafat, Vindemiatrix and Achernar.
-- The voice prompt is written for Islamic storytelling in the "audio profile →
-  scene → director's notes" shape: a warm Bangladeshi storyteller in standard
-  Bengali, an unhurried pace with pauses, emotion that follows the story, each
-  paragraph continuing the previous one, and correct pronunciation of Arabic
-  and Islamic words. Settings have two buttons: "Moral stories" (the default)
-  and "Biography & history".
-- Saved settings still on the old defaults ("Read aloud in a warm, welcoming
-  tone." and the voice `Zubenelgenubi`) switch to the new ones automatically.
+- Voice `Charon`, model `gemini-3.1-flash-tts-preview`, language `bn-bd`,
+  normal speed and pitch. `/api/synthesize` always uses these and ignores any
+  voice, prompt, model, language, pitch or speed a page sends.
+- `VOICE_PROMPT`: a neutral, factual history-documentary narrator (BBC /
+  National Geographic style): deep, solid, projected baritone, calm and
+  matter-of-fact, steady energy to the last word of every sentence, no
+  whispering or breathy endings. Chosen by ear in Dec 2026 after comparing
+  about a dozen male voices and several prompts.
+- What testing showed: a long "audio profile / scene / director's notes"
+  prompt made Vertex AI refuse about 1 paragraph in 4 ("violates Vertex AI's
+  usage guidelines"); "intimate, softer" or "low, slow, grave" wording made the
+  voice airy at sentence ends; "projected, steady energy" keeps it solid; and
+  "neutral, report the events" keeps the emotion down.
+- If Google still refuses a paragraph, `/api/synthesize` tries once more with
+  the same prompt, then once with `FALLBACK_VOICE_PROMPT`.
+- Each card is a separate take, so tone can differ a little between cards;
+  "Redo voice" on that card gives a new take.
 - Before the text goes to Google, `speakable` writes out the honorifics a
   voice reads badly: (সা.) and ﷺ become "সাল্লাল্লাহু আলাইহি ওয়া সাল্লাম", (রা.)
   "রাদিয়াল্লাহু আনহু" ("আনহা" after a woman's name such as ফাতেমা or খাদিজা),
   (আ.) "আলাইহিস সালাম" and (রহ.) "রাহিমাহুল্লাহ", also in their ঃ and bare
   forms. The script on screen is unchanged. Numbers are not converted: write
   them as words in the script.
-- Audio tags in square brackets, such as `[long pause]` or `[softly]`, can be
-  written in the script; the prompt tells the voice not to read them aloud.
+- Gemini-TTS understands audio tags in square brackets, such as
+  `[long pause]`, written in the script. Avoid `[softly]` or `[whispering]`:
+  they bring back the airy sound.
 
 ---
 
