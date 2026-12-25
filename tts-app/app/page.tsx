@@ -19,16 +19,17 @@ import {
   Check
 } from 'lucide-react';
 import SignOutButton from './SignOutButton';
+import { DEFAULT_VOICE_NAME, DEFAULT_VOICE_PROMPT } from '@/lib/voice';
 
 export default function Home() {
   const sampleText = "Movies, oh my gosh, I just just absolutely love them. They're like time machines taking you to different worlds and landscapes, and um, and I just can't get enough of it.";
-  const defaultPrompt = "Read aloud in a warm, welcoming tone.";
+  const defaultPrompt = DEFAULT_VOICE_PROMPT;
 
   const [text, setText] = useState("");
   const [downloadFileName, setDownloadFileName] = useState("");
   const [prompt, setPrompt] = useState(defaultPrompt);
   const [languageCode, setLanguageCode] = useState("bn-bd");
-  const [voiceName, setVoiceName] = useState("Zubenelgenubi");
+  const [voiceName, setVoiceName] = useState(DEFAULT_VOICE_NAME);
   const [modelName, setModelName] = useState("gemini-3.1-flash-tts-preview");
   const [audioEncoding, setAudioEncoding] = useState("LINEAR16");
   const [pitch, setPitch] = useState(0);
@@ -212,7 +213,7 @@ export default function Home() {
                 </span>
               </h1>
               <p className="text-xs text-slate-400">
-                Model: <span className="font-mono text-slate-300">gemini-3.1-flash-tts-preview</span> | Voice: <span className="font-mono text-slate-300">Zubenelgenubi</span>
+                Model: <span className="font-mono text-slate-300">gemini-3.1-flash-tts-preview</span> | Voice: <span className="font-mono text-slate-300">{voiceName}</span>
               </p>
             </div>
           </div>
@@ -307,8 +308,8 @@ export default function Home() {
                     <label className="block text-xs font-medium text-slate-300 mb-1">
                       Prompt (Tone & Style Instruction)
                     </label>
-                    <input
-                      type="text"
+                    <textarea
+                      rows={6}
                       value={prompt}
                       onChange={(e) => setPrompt(e.target.value)}
                       className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"

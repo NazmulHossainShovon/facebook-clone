@@ -20,6 +20,8 @@ services:
     image: chrislusf/seaweedfs:3.97
     container_name: fb-storage
     mem_limit: 512m
+    # Start again after reboots / Docker restarts: without it, photo uploads fail with "Upload failed"
+    restart: unless-stopped
     command: >
       server -dir=/data -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=512
       -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json

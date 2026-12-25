@@ -28,6 +28,7 @@ import { Server } from "socket.io";
 import { registerChatHandlers } from "./socketHandlers/chatHandler";
 import passport from "./config/passport";
 import { isAuth } from "./utils";
+import { resumeUnansweredChats } from "./services/pagebot/botEngine";
 
 export const userSocketMap = new Map<string, string>();
 
@@ -38,6 +39,10 @@ if (process.env.NODE_ENV !== "test") {
     .connect(MONGODB_URI)
     .then(() => {
       console.log("connected to mongodb");
+      // PageBot: answer Messenger chats a restart left unanswered
+      resumeUnansweredChats()
+        .then((count) => count && console.log(`[pagebot] answered ${count} chat(s) left unanswered by a restart`))
+        .catch((error) => console.error("[pagebot] could not resume unanswered chats:", error?.message || error));
     })
     .catch(() => {
       console.log("error mongodb");

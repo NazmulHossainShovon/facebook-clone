@@ -5,6 +5,7 @@
 import crypto from "crypto";
 import request from "supertest";
 import mongoose from "mongoose";
+import axios from "axios";
 
 jest.mock("../services/pagebot/metaGraph", () => {
   const actual = jest.requireActual("../services/pagebot/metaGraph");
@@ -14,6 +15,7 @@ jest.mock("../services/pagebot/metaGraph", () => {
     subscribePageToApp: jest.fn(),
     unsubscribePageFromApp: jest.fn(),
     getCustomerName: jest.fn(),
+    getPostPicture: jest.fn(),
     sendTyping: jest.fn(),
     sendText: jest.fn(),
   };
@@ -23,6 +25,8 @@ jest.mock("../services/pagebot/aiResponder", () => {
   return { ...actual, generateReply: jest.fn() };
 });
 
+import { Readable } from "stream";
+import { parseWebhookJson } from "../services/pagebot/metaGraph";
 import { app } from "../index";
 import { generateToken } from "../utils";
 import * as graph from "../services/pagebot/metaGraph";
@@ -36,9 +40,19 @@ import {
   OFF_TOPIC_REPLIES,
   AI_DOWN_REPLY,
   MAX_PENDING_ORDERS,
+  PHOTO_MEMORY_MESSAGES,
   REVIEW_DROPPED,
+  RESUME_WINDOW_MS,
+  resumeUnansweredChats,
   toEnglishDigits,
 } from "../services/pagebot/botEngine";
+import { buildCatalogSheets, pickPhotos, MAX_PHOTOS_PER_PRODUCT } from "../services/pagebot/catalogSheets";
+import sharp from "sharp";
+import { execFileSync } from "child_process";
+import os from "os";
+import path from "path";
+import fs from "fs";
+import { pickKeyFrames, extractKeyFrames, videoToFrames, VIDEO_FRAMES_NOTE, MAX_VIDEO_FRAMES } from "../services/pagebot/videoFrames";
 import { normalizeBdPhone } from "../services/pagebot/orderService";
 import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import { PagebotShop } from "../models/pagebotShopModel";
@@ -352,7 +366,7 @@ describe("conversation flow", () => {
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: true, handoffReason: "complaint" });
     await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-5", "my parcel is damaged!!") as any);
     const conversation = await PagebotConversation.findOne({ shopId, psid: "psid-5" });
-    expect(conversation).toMatchObject({ botPaused: true, needsHuman: true });
+    expect(conversation).toMatchObject({ botPaused: true, needsHuman: true, handoffReason: "complaint" });
     expect(mockedGraph.sendText).toHaveBeenCalledWith("psid-5", expect.stringContaining("টিমের একজন"), "page-token");
   });
 
@@ -962,5 +976,596 @@ describe("fake order guards", () => {
     expect(byName("g-3").phoneHistory).toEqual({ orders: 1, delivered: 0, cancelled: 0, returned: 1 });
     expect(byName("g-2").phoneHistory).toEqual({ orders: 1, delivered: 0, cancelled: 0, returned: 0 });
     expect(byName("g-4").phoneHistory).toEqual({ orders: 0, delivered: 0, cancelled: 0, returned: 0 });
+  });
+});
+
+describe("voice messages", () => {
+  const PAGE = "8888888888";
+  let shopId: mongoose.Types.ObjectId;
+  const event = (psid: string, attachments: any[]) => ({ ...customerEvent(psid, "", attachments), recipient: { id: PAGE } });
+  const lastTurn = () => {
+    const history = mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+    return history[history.length - 1];
+  };
+
+  beforeAll(async () => {
+    const shop = await PagebotShop.create({
+      ownerId: owner._id,
+      name: "Voice Shop",
+      fbPageId: PAGE,
+      fbPageAccessTokenEnc: encryptToken("page-token"),
+    });
+    shopId = shop._id;
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it("sends a Messenger voice clip to the AI as audio, even when the CDN gives a vague file type", async () => {
+    // Messenger voice clips are .mp4 files; the CDN may call them application/octet-stream
+    jest.spyOn(axios, "get").mockResolvedValueOnce({
+      data: Buffer.from("fake-aac-bytes"),
+      headers: { "content-type": "application/octet-stream" },
+    } as any);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু, লাল কুর্তি আছে ৳850", handoff: false });
+    await enqueueMessagingEvent(
+      PAGE,
+      event("v-1", [{ type: "audio", payload: { url: "https://cdn.fbsbx.com/v/audioclip-123.mp4?_nc=1" } }]) as any
+    );
+    expect(lastTurn().media).toEqual([{ mimeType: "audio/mp4", base64: Buffer.from("fake-aac-bytes").toString("base64") }]);
+    expect(lastTurn().skippedMedia).toEqual([]);
+    expect(mockedGraph.sendText.mock.calls.at(-1)![1]).toBe("জি আপু, লাল কুর্তি আছে ৳850");
+    const conversation = (await PagebotConversation.findOne({ shopId, psid: "v-1" }))!;
+    const saved = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" });
+    expect(saved!.attachments.map((a) => a.type)).toEqual(["audio"]); // the Inbox plays it for the owner
+  });
+
+  it("tells the AI about a voice clip it could not download instead of dropping it", async () => {
+    jest.spyOn(axios, "get").mockRejectedValueOnce(new Error("404"));
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "দুঃখিত, ভয়েসটা শুনতে পাইনি, একটু লিখে দিবেন?", handoff: false });
+    await enqueueMessagingEvent(PAGE, event("v-2", [{ type: "audio", payload: { url: "https://cdn.fbsbx.com/x.mp4" } }]) as any);
+    expect(lastTurn().media).toEqual([]);
+    expect(lastTurn().skippedMedia).toEqual(["audio"]);
+  });
+
+  it("accepts a recorded voice message in the playground", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আছে", handoff: false });
+    const res = await request(app)
+      .post(`/api/pagebot/shops/${shopId}/playground`)
+      .set("Authorization", `Bearer ${generateToken(owner)}`)
+      .send({ history: [{ role: "customer", text: "", mediaDataUrl: "data:audio/webm;codecs=opus;base64,AAAA" }] });
+    expect(res.status).toBe(200);
+    expect(lastTurn().media).toEqual([{ mimeType: "audio/webm", base64: "AAAA" }]);
+  });
+});
+
+describe("photo memory", () => {
+  const PAGE = "9999999999";
+  const event = (psid: string, text: string, attachments?: any[]) => ({ ...customerEvent(psid, text, attachments), recipient: { id: PAGE } });
+  const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  const say = async (psid: string, text: string) => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি", handoff: false });
+    await enqueueMessagingEvent(PAGE, event(psid, text) as any);
+  };
+
+  beforeAll(async () => {
+    await PagebotShop.create({ ownerId: owner._id, name: "Photo Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it(`keeps the customer's latest photo visible for ${PHOTO_MEMORY_MESSAGES} messages, then shows a placeholder`, async () => {
+    jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("jpeg-bytes"), headers: { "content-type": "image/jpeg" } } as any);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "এটা Jersey Hijab, কোন কালার নেবেন?", handoff: false });
+    await enqueueMessagingEvent(PAGE, event("pm-1", "", [{ type: "image", payload: { url: "https://cdn.example.com/hijab.jpg" } }]) as any);
+
+    await say("pm-1", "amar pathano chobir color ki?"); // photo, bot, this = 3 messages
+    expect(history()[0].media).toEqual([{ mimeType: "image/jpeg", base64: Buffer.from("jpeg-bytes").toString("base64") }]);
+    await say("pm-1", "ar kono color ache?"); // 5 messages: still visible
+    expect(history()[0].media).toHaveLength(1);
+
+    await say("pm-1", "thik ache"); // 7 messages: too old now
+    expect(history()[0].media).toBeUndefined();
+    expect(history()[0].text).toBe("[earlier image]");
+  });
+});
+
+describe("catalog photo grids", () => {
+  // Only the fields the grid code reads
+  const product = (name: string, photos: number, stock = 5, daysOld = 0) =>
+    ({
+      name,
+      stock,
+      createdAt: new Date(Date.now() - daysOld * 86400000),
+      imageUrls: Array.from({ length: photos }, (_, i) => `https://img.test/${name}-${i}.jpg`),
+    }) as any;
+
+  it("puts in-stock and newer products first, and gives every product one photo before extra ones", () => {
+    const products = [product("old", 3, 5, 10), product("new", 2, 5, 1), product("sold-out", 1, 0, 0), product("none", 0)];
+    const picked = pickPhotos(products, 4);
+    // Indexes stay the catalog's (P2 = "new"), so the labels match the ids in the prompt
+    expect(picked).toEqual([
+      { productIndex: 1, url: "https://img.test/new-0.jpg" },
+      { productIndex: 1, url: "https://img.test/new-1.jpg" },
+      { productIndex: 0, url: "https://img.test/old-0.jpg" },
+      { productIndex: 2, url: "https://img.test/sold-out-0.jpg" },
+    ]);
+    expect(pickPhotos([product("many", 10)]).length).toBe(MAX_PHOTOS_PER_PRODUCT);
+  });
+
+  it("combines many products into a few labelled grid images and skips broken photos", async () => {
+    const png = await sharp({ create: { width: 60, height: 90, channels: 3, background: "#884422" } }).png().toBuffer();
+    const fetcher = jest.fn(async (url: string) =>
+      url.includes("broken") ? null : { mimeType: "image/png", base64: png.toString("base64") }
+    );
+    const products = [...Array.from({ length: 14 }, (_, i) => product(`p${i}`, 1)), product("broken", 1)];
+    const result = await buildCatalogSheets(products, fetcher);
+    expect(result.sheets).toHaveLength(2); // 14 photos, 9 per grid
+    expect(result.shownProducts).toBe(14);
+    expect(result.leftOutProducts).toBe(1);
+    const meta = await sharp(Buffer.from(result.sheets[0].base64, "base64")).metadata();
+    expect(meta).toMatchObject({ format: "jpeg", width: 960 });
+  });
+
+  it("writes product names next to the ids in the handoff reason", () => {
+    const products = [{ name: "Red Kurti" }, { name: "Stone Work Black Abaya" }] as any;
+    expect(ai.withProductNames("photo match: P2, P1, P9", products)).toBe(
+      "photo match: P2 Stone Work Black Abaya, P1 Red Kurti, P9"
+    );
+    expect(ai.withProductNames("  ", products)).toBeUndefined();
+  });
+});
+
+describe("stickers", () => {
+  const PAGE = "1212121212";
+  const lastTurn = () => {
+    const history = mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+    return history[history.length - 1];
+  };
+  beforeAll(async () => {
+    await PagebotShop.create({ ownerId: owner._id, name: "Sticker Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+
+  it("treats the 👍 button as a 👍 message, not as a product photo", async () => {
+    const get = jest.spyOn(axios, "get");
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "ধন্যবাদ আপু!", handoff: false });
+    const like = { type: "image", payload: { url: "https://cdn.fbsbx.com/sticker.png", sticker_id: 369239263222822 } };
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("st-1", undefined as any, [like]), recipient: { id: PAGE } } as any);
+    expect(lastTurn()).toEqual({ role: "customer", text: "👍" });
+    expect(get).not.toHaveBeenCalled(); // nothing downloaded, so no catalog photos either
+    const saved = await PagebotMessage.findOne({ text: "👍" });
+    expect(saved!.attachments).toHaveLength(0);
+    get.mockRestore();
+  });
+
+  it("calls other stickers [sticker]", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু?", handoff: false });
+    const sticker = { type: "image", payload: { url: "https://cdn.fbsbx.com/cat.png", sticker_id: 126362187548578 } };
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("st-2", undefined as any, [sticker]), recipient: { id: PAGE } } as any);
+    expect(lastTurn()).toEqual({ role: "customer", text: "[sticker]" });
+  });
+});
+
+describe("catalog photos on follow-up turns", () => {
+  const actual = jest.requireActual("../services/pagebot/aiResponder") as typeof ai;
+  const shop = { name: "Grid Shop", tone: "polite", businessInfo: "", deliveryChargeInsideDhaka: 70, deliveryChargeOutsideDhaka: 130 } as any;
+  const products = [
+    { _id: new mongoose.Types.ObjectId(), name: "Black Dress", price: 1550, sizes: [], colors: ["Black"], stock: 3, imageUrls: ["https://img.test/follow-up-dress.jpg"] },
+  ] as any;
+  let png: Buffer;
+  beforeAll(async () => {
+    process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || "test-key";
+    png = await sharp({ create: { width: 40, height: 60, channels: 3, background: "#222222" } }).png().toBuffer();
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  const run = async (history: ai.ChatTurn[]) => {
+    jest.spyOn(axios, "get").mockResolvedValue({ data: png, headers: { "content-type": "image/png" } } as any);
+    const post = jest.spyOn(axios, "post").mockResolvedValue({
+      data: { candidates: [{ content: { parts: [{ text: JSON.stringify({ reply: "জি", handoff: false }) }] } }] },
+    } as any);
+    await actual.generateReply(shop, products, history);
+    const body = post.mock.calls[0][1] as any;
+    return JSON.stringify(body.contents.at(-1).parts);
+  };
+  const photo = { mimeType: "image/jpeg", base64: Buffer.from("customer-photo").toString("base64") };
+
+  it("sends the catalog grids again while the customer's photo is remembered", async () => {
+    const parts = await run([
+      { role: "customer", text: "eta ache?", media: [photo] },
+      { role: "bot", text: "এটা কি Black Dress (৳1550)?" },
+      { role: "customer", text: "na, onno ta" },
+    ]);
+    expect(parts).toContain("[Reference: the shop's catalog photos");
+  });
+
+  it("sends no catalog photos when no customer photo is visible", async () => {
+    const parts = await run([{ role: "customer", text: "black dress er dam koto? [earlier image]" }]);
+    expect(parts).not.toContain("[Reference");
+  });
+});
+
+describe("videos become a few key frames", () => {
+  const PAGE = "1313131313";
+  const hasFfmpeg = (() => {
+    try {
+      execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-version"], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  const itFfmpeg = hasFfmpeg ? it : it.skip;
+  let video: Buffer;
+  const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  /** What axios gives for responseType "stream" (the video download), with a claimed size. */
+  const streamed = (data: Buffer, bytes = data.length) =>
+    ({ data: Readable.from([data]), headers: { "content-type": "video/mp4", "content-length": String(bytes) } }) as any;
+
+  beforeAll(async () => {
+    await PagebotShop.create({ ownerId: owner._id, name: "Video Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+    if (!hasFfmpeg) return;
+    // Three clearly different 2-second scenes, like three designs in a Reel
+    const file = path.join(os.tmpdir(), `pagebot-test-${process.pid}.mp4`);
+    execFileSync("ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc2=s=320x426:d=2",
+      "-f", "lavfi", "-i", "smptebars=s=320x426:d=2",
+      "-f", "lavfi", "-i", "mandelbrot=s=320x426",
+      "-filter_complex", "[2]trim=duration=2,setpts=PTS-STARTPTS[m];[0][1][m]concat=n=3:v=1[v]",
+      "-map", "[v]", "-pix_fmt", "yuv420p", file,
+    ]);
+    video = fs.readFileSync(file);
+    fs.unlinkSync(file);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it("picks the sharpest frame of each scene, skips crossfade frames, and keeps the longest scenes", () => {
+    const print = (v: number) => Array(256).fill(v);
+    // Scene A drifts slowly (a zoom), a blurry crossfade frame, then scene B, a 1-frame flash, scene C
+    const frames = [
+      { sharpness: 100, print: print(50) },
+      { sharpness: 140, print: print(53) },
+      { sharpness: 120, print: print(56) },
+      { sharpness: 30, print: print(80) }, // crossfade: much blurrier than both neighbours
+      { sharpness: 200, print: print(110) },
+      { sharpness: 260, print: print(113) },
+      { sharpness: 250, print: print(200) }, // a single flashed frame
+      { sharpness: 90, print: print(20) },
+      { sharpness: 95, print: print(23) },
+    ];
+    expect(pickKeyFrames(frames)).toEqual([1, 5, 8]);
+    expect(pickKeyFrames(frames, 2)).toEqual([1, 5]); // equal lengths: the earlier scenes
+    expect(pickKeyFrames([])).toEqual([]);
+  });
+
+  itFfmpeg("takes one frame per scene from a real video", async () => {
+    const frames = await extractKeyFrames(video);
+    expect(frames).toHaveLength(3);
+    expect(frames.length).toBeLessThanOrEqual(MAX_VIDEO_FRAMES);
+    const meta = await sharp(frames[0]).metadata();
+    expect(meta.format).toBe("jpeg");
+  });
+
+  itFfmpeg("sends a Messenger video to the AI as frames and remembers them without downloading again", async () => {
+    const get = jest.spyOn(axios, "get").mockImplementation(async () => streamed(video));
+    mockedAi.generateReply.mockResolvedValue({ reply: "কোন ডিজাইনটা নিতে চান?", handoff: false });
+    const url = "https://cdn.fbsbx.com/v/reel-recording.mp4";
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("vid-1", "", [{ type: "video", payload: { url } }]), recipient: { id: PAGE } } as any);
+    let turn = history().at(-1)!;
+    expect(turn.media).toHaveLength(3);
+    expect(turn.media!.every((m) => m.mimeType === "image/jpeg")).toBe(true);
+    expect(turn.text).toBe(VIDEO_FRAMES_NOTE);
+
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("vid-1", "2 number ta koto?"), recipient: { id: PAGE } } as any);
+    turn = history()[0];
+    expect(turn.media).toHaveLength(3); // still visible for the follow-up
+    expect(get).toHaveBeenCalledTimes(1);
+    mockedAi.generateReply.mockReset();
+  });
+
+  itFfmpeg("takes frames from a phone video bigger than 15 MB (streamed to disk, not sent whole)", async () => {
+    jest.spyOn(axios, "get").mockImplementation(async () => streamed(video, 40 * 1024 * 1024));
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি", handoff: false });
+    const url = "https://cdn.fbsbx.com/v/big-phone-video.mp4";
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("vid-2", "", [{ type: "video", payload: { url } }]), recipient: { id: PAGE } } as any);
+    expect(history().at(-1)!.media).toHaveLength(3);
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("tells the AI it could not see a video over 100 MB", async () => {
+    const get = jest.spyOn(axios, "get").mockImplementation(async (_url, config: any) => {
+      if (config?.responseType === "stream") return streamed(Buffer.alloc(10), 200 * 1024 * 1024);
+      throw new Error("maxContentLength size of 15728640 exceeded"); // the whole-video fallback
+    });
+    mockedAi.generateReply.mockResolvedValue({ reply: "ভিডিওটা অনেক বড়", handoff: false });
+    const url = "https://cdn.fbsbx.com/v/huge-video.mp4";
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("vid-3", "", [{ type: "video", payload: { url } }]), recipient: { id: PAGE } } as any);
+    const turn = history().at(-1)!;
+    expect(turn.media).toHaveLength(0);
+    expect(turn.skippedMedia).toEqual(["video"]);
+    expect(get).toHaveBeenCalled();
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("sends the video itself when frames cannot be made", async () => {
+    expect(await videoToFrames({ mimeType: "video/mp4", base64: Buffer.from("not a video").toString("base64") })).toBeNull();
+    jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("not a video"), headers: { "content-type": "video/mp4" } } as any);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি", handoff: false });
+    await enqueueMessagingEvent(PAGE, { ...customerEvent("vid-2", "", [{ type: "video", payload: { url: "https://cdn.fbsbx.com/bad.mp4" } }]), recipient: { id: PAGE } } as any);
+    expect(history().at(-1)!.media).toEqual([{ mimeType: "video/mp4", base64: Buffer.from("not a video").toString("base64") }]);
+  });
+
+  itFfmpeg("turns a playground video into frames too", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি", handoff: false });
+    const shop = await PagebotShop.findOne({ fbPageId: PAGE });
+    const res = await request(app)
+      .post(`/api/pagebot/shops/${shop!._id}/playground`)
+      .set("Authorization", `Bearer ${generateToken(owner)}`)
+      .send({ history: [{ role: "customer", text: "eta?", mediaDataUrl: `data:video/mp4;base64,${video.toString("base64")}` }] });
+    expect(res.status).toBe(200);
+    expect(history().at(-1)!.media).toHaveLength(3);
+    expect(history().at(-1)!.text).toBe(`eta? ${VIDEO_FRAMES_NOTE}`);
+  });
+});
+
+describe("connecting a Page without permission to read its name", () => {
+  const actualGraph = jest.requireActual("../services/pagebot/metaGraph") as typeof graph;
+  const fbError = (code: number) => ({ response: { data: { error: { message: "nope", code } } } });
+  afterEach(() => jest.restoreAllMocks());
+
+  it("falls back to /me, then to a placeholder name, when Facebook refuses the Page node", async () => {
+    jest.spyOn(axios, "get").mockRejectedValueOnce(fbError(100)).mockResolvedValueOnce({ data: { id: "42", name: "Test Shop" } } as any);
+    expect(await actualGraph.getPageInfo("42", "page-token")).toEqual({ id: "42", name: "Test Shop" });
+
+    jest.spyOn(axios, "get").mockRejectedValueOnce(fbError(100)).mockRejectedValueOnce(fbError(100));
+    expect(await actualGraph.getPageInfo("42", "page-token")).toEqual({ id: "42", name: "Facebook Page 42" });
+  });
+
+  it("still fails on a bad token", async () => {
+    jest.spyOn(axios, "get").mockRejectedValueOnce(fbError(190));
+    await expect(actualGraph.getPageInfo("42", "expired")).rejects.toThrow("code 190");
+  });
+});
+
+describe("replies to one earlier message", () => {
+  const PAGE = "1414141414";
+  const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  const send = (mid: string, text: string, extra: any = {}) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: "rep-1" }, recipient: { id: PAGE }, message: { mid, text, ...extra } } as any);
+
+  beforeAll(async () => {
+    await PagebotShop.create({ ownerId: owner._id, name: "Reply Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it("quotes the shop's message the customer replied to", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "আমাদের কাছে আছে: Red Kurti ৳850, Blue Kurti ৳900", handoff: false });
+    await send("rep-a", "kurti ache?");
+    const botMid = (await PagebotMessage.findOne({ role: "bot", text: /Red Kurti/ }).sort({ createdAt: -1 }))!.mid!;
+    mockedAi.generateReply.mockResolvedValue({ reply: "Blue Kurti ৳900", handoff: false });
+    await send("rep-b", "2 number ta", { reply_to: { mid: botMid } });
+    expect(history().at(-1)!.text).toBe('[replying to the shop\'s message: "আমাদের কাছে আছে: Red Kurti ৳850, Blue Kurti ৳900"] 2 number ta');
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("shows the old photo again when the customer replies to it after it left the photo memory", async () => {
+    jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("jpeg"), headers: { "content-type": "image/jpeg" } } as any);
+    mockedAi.generateReply.mockResolvedValue({ reply: "ঠিক আছে", handoff: false });
+    await send("rep-photo", "", { attachments: [{ type: "image", payload: { url: "https://cdn.fbsbx.com/v/old.jpg" } }] });
+    // Enough chat after it that the photo is no longer kept for the AI
+    for (let i = 0; i < 4; i++) await send(`rep-chat-${i}`, `question ${i}`);
+    expect(history().some((t) => t.media?.length)).toBe(false);
+
+    await send("rep-c", "eta koto?", { reply_to: { mid: "rep-photo" } });
+    const turn = history().at(-1)!;
+    expect(turn.text).toBe("[replying to their own earlier message: (image)] eta koto?");
+    expect(turn.media).toHaveLength(1);
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("still works when the replied message is unknown", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "কোনটা?", handoff: false });
+    await send("rep-d", "eta?", { reply_to: { mid: "not-in-our-db" } });
+    expect(history().at(-1)!.text).toBe("[replying to an earlier message] eta?");
+    mockedAi.generateReply.mockReset();
+  });
+});
+
+describe("shared Facebook posts", () => {
+  const PAGE = "1515151515";
+  const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  // Exactly what Facebook sent when a post was shared into the test Page's chat (2026-12-24)
+  const sharedPost = (mid: string, text: string) => ({
+    sender: { id: "share-1" },
+    recipient: { id: PAGE },
+    message: {
+      mid,
+      text,
+      attachments: [
+        {
+          type: "post",
+          payload: {
+            url: "https://www.facebook.com/permalink.php?story_fbid=pfbid0WrD&id=61597635466252",
+            title: "New arrival: Mesh Sleeve Black Dress, sizes M / L / XL. Inbox for price!",
+            id: "122106368439587848", // as parseWebhookJson gives it
+          },
+        },
+      ],
+    },
+  });
+  const NOTE = '[shared a Facebook post: "New arrival: Mesh Sleeve Black Dress, sizes M / L / XL. Inbox for price!"';
+
+  beforeAll(async () => {
+    await PagebotShop.create({ ownerId: owner._id, name: "Share Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    mockedGraph.getPostPicture.mockReset();
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("keeps Facebook's big post ids exact when reading the webhook", () => {
+    const body = parseWebhookJson('{"entry":[{"id":"1","time":1798123736944,"messaging":[{"message":{"attachments":[{"payload":{"id":122106368439587848}}]}}]}]}');
+    expect(body.entry[0].messaging[0].message.attachments[0].payload.id).toBe("122106368439587848");
+    expect(body.entry[0].time).toBe(1798123736944); // ordinary numbers stay numbers
+  });
+
+  it("gives the AI the post's caption when its photo can't be read", async () => {
+    mockedGraph.getPostPicture.mockResolvedValue(undefined); // no pages_read_engagement
+    mockedAi.generateReply.mockResolvedValue({ reply: "Mesh Sleeve Black Dress ৳1550", handoff: false });
+    await enqueueMessagingEvent(PAGE, sharedPost("share-a", "eta koto?") as any);
+    expect(mockedGraph.getPostPicture).toHaveBeenCalledWith(PAGE, "122106368439587848", "page-token");
+    const turn = history().at(-1)!;
+    expect(turn.text).toBe(`${NOTE}] eta koto?`);
+    expect(turn.media || []).toHaveLength(0);
+    expect(turn.skippedMedia || []).toHaveLength(0); // nothing "you cannot see"
+    const saved = await PagebotMessage.findOne({ mid: "share-a" });
+    expect(saved!.attachments[0].title).toContain("Mesh Sleeve");
+  });
+
+  it("attaches the post's photo when it can be read, and keeps it for follow-ups", async () => {
+    mockedGraph.getPostPicture.mockResolvedValue("https://scontent.xx.fbcdn.net/post-photo.jpg");
+    const get = jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("jpeg"), headers: { "content-type": "image/jpeg" } } as any);
+    mockedAi.generateReply.mockResolvedValue({ reply: "৳1550", handoff: false });
+    await enqueueMessagingEvent(PAGE, sharedPost("share-b", "") as any);
+    let turn = history().at(-1)!;
+    expect(turn.text).toBe(`${NOTE}, its photo is attached]`);
+    expect(turn.media).toHaveLength(1);
+    expect(get.mock.calls[0][0]).toBe("https://scontent.xx.fbcdn.net/post-photo.jpg");
+
+    await enqueueMessagingEvent(PAGE, { sender: { id: "share-1" }, recipient: { id: PAGE }, message: { mid: "share-c", text: "L size ache?" } } as any);
+    turn = history().filter((t) => t.text.startsWith(NOTE)).at(-1)!;
+    expect(turn.media).toHaveLength(1); // still visible, like a customer photo
+  });
+});
+
+describe("chats a restart left unanswered", () => {
+  const PAGE = "1616161616";
+  let shopId: mongoose.Types.ObjectId;
+  const saveUnanswered = async (psid: string, text: string, at: Date) => {
+    const conversation = await PagebotConversation.create({ shopId, psid, lastMessageAt: at });
+    await PagebotMessage.create({ shopId, conversationId: conversation._id, role: "customer", text, mid: `${psid}-m`, createdAt: at });
+    return conversation;
+  };
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).length;
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Restart Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("answers a recent unanswered message once, and leaves old or paused chats alone", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি আপু, আছে", handoff: false });
+    await saveUnanswered("restart-recent", "black abaya ache?", new Date(Date.now() - 60_000));
+    await saveUnanswered("restart-old", "hello?", new Date(Date.now() - RESUME_WINDOW_MS - 60_000));
+    const paused = await saveUnanswered("restart-paused", "price?", new Date());
+    await PagebotConversation.updateOne({ _id: paused._id }, { botPaused: true });
+
+    expect(await resumeUnansweredChats()).toBeGreaterThanOrEqual(1);
+    expect(sentTo("restart-recent")).toBe(1);
+    expect(sentTo("restart-old")).toBe(0);
+    expect(sentTo("restart-paused")).toBe(0);
+
+    // Already answered: a second restart doesn't answer again
+    await resumeUnansweredChats();
+    expect(sentTo("restart-recent")).toBe(1);
+  });
+});
+
+describe("a Page token Facebook no longer accepts", () => {
+  const PAGE = "1717171717";
+  let shopId: mongoose.Types.ObjectId;
+  const send = (mid: string, text: string) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: "dead-1" }, recipient: { id: PAGE }, message: { mid, text } } as any);
+  const deadToken = () => Object.assign(new Error("Facebook: Error validating access token (code 190)"), { code: 190 });
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Dead Token Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("old-token") }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("flags the shop, stops calling the AI, and clears the flag on reconnect", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি আপু", handoff: false });
+    mockedGraph.sendText.mockRejectedValueOnce(deadToken());
+    await send("dead-a", "hi");
+    const shop = await PagebotShop.findById(shopId);
+    expect(shop?.fbTokenError).toContain("code 190");
+    expect(shop?.fbTokenErrorAt).toBeTruthy();
+
+    // Later messages are saved but no AI call is spent on a reply that can't be delivered
+    mockedAi.generateReply.mockClear();
+    await send("dead-b", "price koto?");
+    expect(mockedAi.generateReply).not.toHaveBeenCalled();
+    expect(await PagebotMessage.exists({ mid: "dead-b" })).toBeTruthy();
+
+    // The owner sees it in the API, and reconnecting clears it
+    const auth = { Authorization: `Bearer ${generateToken(owner)}` };
+    const before = await request(app).get(`/api/pagebot/shops/${shopId}`).set(auth);
+    expect(before.body.fbTokenError).toContain("code 190");
+    mockedGraph.getPageInfo.mockResolvedValueOnce({ id: PAGE, name: "Dead Token Page" });
+    mockedGraph.subscribePageToApp.mockResolvedValueOnce(undefined);
+    const after = await request(app)
+      .post(`/api/pagebot/shops/${shopId}/facebook`)
+      .set(auth)
+      .send({ pageId: PAGE, pageAccessToken: "new-token-new-token-new-token" });
+    expect(after.status).toBe(200);
+    expect(after.body.fbTokenError).toBeUndefined();
+    expect((await PagebotShop.findById(shopId))?.fbTokenError).toBeUndefined();
+  });
+
+  it("other Facebook errors (e.g. the customer blocked the Page) don't flag the shop", async () => {
+    await PagebotShop.updateOne({ _id: shopId }, { fbPageAccessTokenEnc: encryptToken("new-token") });
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি", handoff: false });
+    mockedGraph.sendText.mockRejectedValueOnce(Object.assign(new Error("Facebook: This person isn't available (code 551)"), { code: 551 }));
+    await send("dead-c", "hello");
+    expect((await PagebotShop.findById(shopId))?.fbTokenError).toBeUndefined();
+  });
+});
+
+describe("who sent a Page message (echoes)", () => {
+  const PAGE = "1818181818";
+  const OUR_APP = "1931914158180350";
+  const echo = (psid: string, mid: string, text: string, appId?: number) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: PAGE }, recipient: { id: psid }, message: { mid, text, is_echo: true, app_id: appId } } as any);
+  const chat = (psid: string) => PagebotConversation.findOne({ psid });
+
+  beforeAll(async () => {
+    process.env.FB_APP_ID = OUR_APP;
+    await PagebotShop.create({ ownerId: owner._id, name: "Echo Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+  afterAll(() => {
+    delete process.env.FB_APP_ID;
+  });
+
+  it("treats an unknown message from our own app as the bot's, without pausing", async () => {
+    // e.g. Facebook took too long to answer our send, so we never got this message id back
+    await echo("echo-us", "lost-mid", "জি আপু, আছে", Number(OUR_APP));
+    expect((await chat("echo-us"))?.botPaused).toBeFalsy();
+    expect((await PagebotMessage.findOne({ mid: "lost-mid" }))?.role).toBe("bot");
+  });
+
+  it("pauses the bot when a person replies from Meta's Page inbox", async () => {
+    await echo("echo-person", "inbox-mid", "Hand reply", 263902037430900);
+    expect((await chat("echo-person"))?.botPaused).toBe(true);
+    expect((await PagebotMessage.findOne({ mid: "inbox-mid" }))?.role).toBe("owner");
+  });
+});
+
+describe("automatic Page replies", () => {
+  const PAGE = "1919191919";
+  const AUTOMATION = "555000555000";
+  beforeAll(async () => {
+    process.env.PAGEBOT_AUTOMATION_APP_IDS = ` ${AUTOMATION} , 42`;
+    await PagebotShop.create({ ownerId: owner._id, name: "Automation Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+  });
+  afterAll(() => {
+    delete process.env.PAGEBOT_AUTOMATION_APP_IDS;
+  });
+
+  it("keeps an automatic reply in the chat without pausing the bot", async () => {
+    const echo = { sender: { id: PAGE }, recipient: { id: "auto-1" }, message: { mid: "auto-mid", text: "Thanks for messaging us!", is_echo: true, app_id: Number(AUTOMATION) } };
+    await enqueueMessagingEvent(PAGE, echo as any);
+    expect((await PagebotConversation.findOne({ psid: "auto-1" }))?.botPaused).toBeFalsy();
+    expect(await PagebotMessage.findOne({ mid: "auto-mid" })).toMatchObject({ role: "owner", appId: AUTOMATION });
   });
 });

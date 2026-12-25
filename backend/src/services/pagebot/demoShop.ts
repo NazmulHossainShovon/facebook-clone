@@ -31,9 +31,22 @@ Other:
 - No wholesale for now.
 - Customers can check the product in front of the delivery person before paying (inside Dhaka only).`;
 
+/**
+ * Catalog photos: product-only photos (no people) of similar clothes, so photo matching can be tested
+ * in the playground. Free photos from Pexels (pexels.com/license), about 100-250 KB at w=800.
+ */
+const pexels = (id: number) => `https://images.pexels.com/photos/${id}/pexels-photo-${id}.jpeg?auto=compress&cs=tinysrgb&w=800`;
+
+/**
+ * Photos we edited ourselves (e.g. a Pexels photo with a small design change), served by the Next app
+ * from nextapp/public/pagebot-demo. The backend downloads them like any other catalog photo.
+ */
+const ownPhoto = (file: string) => `${process.env.FRONTEND_URL || "http://localhost:3000"}/pagebot-demo/${file}`;
+
 export const products = [
   {
     name: "Block Print Cotton Kurti",
+    imageUrls: [pexels(19895954)],
     description: "Soft cotton, hand block print, 3/4 sleeves, side pockets. Good for daily and office wear.",
     price: 850,
     sizes: ["M", "L", "XL", "XXL"],
@@ -42,6 +55,7 @@ export const products = [
   },
   {
     name: "Embroidered Linen Kurti",
+    imageUrls: [pexels(13623433)],
     description: "Linen blend with neck embroidery, full sleeves. Slightly see-through in light colors.",
     price: 1250,
     sizes: ["M", "L", "XL"],
@@ -50,6 +64,7 @@ export const products = [
   },
   {
     name: "Printed Georgette Kurti",
+    imageUrls: [pexels(19895960)],
     description: "Light georgette with digital print and inner lining. Party and casual wear.",
     price: 990,
     sizes: ["M", "L", "XL"],
@@ -58,6 +73,7 @@ export const products = [
   },
   {
     name: "Cotton Three-Piece (Unstitched)",
+    imageUrls: [pexels(37608687)],
     description: "Unstitched three-piece: printed cotton kameez fabric 2.5 yards, salwar fabric 2.5 yards, cotton orna. Free size.",
     price: 1450,
     sizes: [],
@@ -66,6 +82,7 @@ export const products = [
   },
   {
     name: "Ready-made Lawn Three-Piece",
+    imageUrls: [pexels(37608685)],
     description: "Stitched Pakistani-style lawn three-piece with chiffon orna.",
     price: 2350,
     sizes: ["M", "L", "XL"],
@@ -74,6 +91,7 @@ export const products = [
   },
   {
     name: "Tangail Cotton Saree",
+    imageUrls: [pexels(39866194)],
     description: "Handloom Tangail cotton saree, 12 haat, without blouse piece. Comfortable for daily wear.",
     price: 1800,
     sizes: [],
@@ -82,6 +100,7 @@ export const products = [
   },
   {
     name: "Jamdani Half Silk Saree",
+    imageUrls: [pexels(39866211)],
     description: "Half silk jamdani saree with blouse piece. For weddings and festivals.",
     price: 4500,
     sizes: [],
@@ -90,11 +109,71 @@ export const products = [
   },
   {
     name: "Jersey Hijab",
+    imageUrls: [pexels(6070106)],
     description: "Stretchy jersey hijab, 180 x 70 cm, does not need pins.",
     price: 350,
     sizes: [],
     colors: ["Black", "Beige", "Grey", "Navy Blue"],
     stock: 30,
+  },
+  // Three black lookalikes, to test photo matching between similar designs (and more than 10 products)
+  {
+    name: "Stone Work Black Abaya",
+    imageUrls: [pexels(39399650)],
+    description: "Black abaya with a V neck, silver stone and thread work down the front and on the cuffs. Zip front.",
+    price: 2450,
+    sizes: ["52", "54", "56"],
+    colors: ["Black"],
+    stock: 8,
+  },
+  {
+    name: "Butterfly Kaftan Abaya",
+    imageUrls: [pexels(19895958)],
+    description: "Plain black kaftan style abaya with wide butterfly sleeves and an elastic waist. Soft nida fabric.",
+    price: 1850,
+    sizes: ["52", "54", "56"],
+    colors: ["Black"],
+    stock: 12,
+  },
+  {
+    name: "High Neck Black Abaya",
+    imageUrls: [pexels(5507238)],
+    description: "Plain black straight cut abaya with a high neck and shoulder cut-outs (wear with an inner).",
+    price: 1650,
+    sizes: ["52", "54", "56"],
+    colors: ["Black"],
+    stock: 6,
+  },
+  // Two near-twin black dresses from the same studio shoot (same hanger, backdrop and angle), to test
+  // whether the AI can tell them apart by the design alone
+  {
+    name: "Mesh Sleeve Black Dress",
+    imageUrls: [pexels(19895964)],
+    description: "Plain black fitted knee-length dress, round neck, sheer mesh long sleeves.",
+    price: 1550,
+    sizes: ["M", "L", "XL"],
+    colors: ["Black"],
+    stock: 10,
+  },
+  {
+    name: "Sequin Black Dress",
+    imageUrls: [pexels(19895955)],
+    description: "Black fitted knee-length party dress, sleeveless, sheer mesh yoke, sequins all over the body.",
+    price: 1750,
+    sizes: ["M", "L", "XL"],
+    colors: ["Black"],
+    stock: 7,
+  },
+  // The Mesh Sleeve Black Dress photo with 5 small pearl buttons added down the front: the hardest
+  // lookalike, only that detail differs
+  {
+    name: "Pearl Button Black Dress",
+    imageUrls: [ownPhoto("button-front-black-dress.jpg")],
+    description: "Black fitted knee-length dress, round neck, sheer mesh long sleeves, 5 small pearl buttons down the front.",
+    price: 1650,
+    sizes: ["M", "L", "XL"],
+    colors: ["Black"],
+    stock: 9,
   },
 ];
 

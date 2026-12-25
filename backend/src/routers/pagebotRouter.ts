@@ -11,6 +11,7 @@ import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import {
   getPageInfo,
   isValidSignature,
+  parseWebhookJson,
   subscribePageToApp,
   unsubscribePageFromApp,
 } from "../services/pagebot/metaGraph";
@@ -22,6 +23,7 @@ import {
   FbMessagingEvent,
 } from "../services/pagebot/botEngine";
 import { ChatTurn } from "../services/pagebot/aiResponder";
+import { videoToFrames, VIDEO_FRAMES_NOTE } from "../services/pagebot/videoFrames";
 import { cancelOrder, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
 
@@ -65,7 +67,7 @@ pagebotRouter.post("/webhook", (req, res) => {
 
   let payload: any;
   try {
-    payload = JSON.parse(raw.toString("utf8"));
+    payload = parseWebhookJson(raw.toString("utf8"));
   } catch {
     res.sendStatus(400);
     return;
@@ -219,6 +221,8 @@ shops.post(
       fbPageName: page.name,
       fbPageAccessTokenEnc: encryptToken(body.pageAccessToken),
       fbConnectedAt: new Date(),
+      fbTokenError: undefined,
+      fbTokenErrorAt: undefined,
     });
     await req.shop!.save();
     res.json(await PagebotShop.findById(req.shop!._id));
@@ -235,7 +239,7 @@ shops.delete(
     }
     await PagebotShop.updateOne(
       { _id: req.shop!._id },
-      { $unset: { fbPageId: 1, fbPageName: 1, fbPageAccessTokenEnc: 1, fbConnectedAt: 1 } }
+      { $unset: { fbPageId: 1, fbPageName: 1, fbPageAccessTokenEnc: 1, fbConnectedAt: 1, fbTokenError: 1, fbTokenErrorAt: 1 } }
     );
     res.json(await PagebotShop.findById(req.shop!._id));
   })
@@ -350,7 +354,7 @@ shops.patch(
       // Resuming the bot also clears the "needs a human" flag and the off-topic strikes
       body.botPaused
         ? { botPaused: true }
-        : { botPaused: false, needsHuman: false, aiFailed: false, offTopicStrikes: 0, botStoppedOffTopic: false },
+        : { botPaused: false, needsHuman: false, handoffReason: "", aiFailed: false, offTopicStrikes: 0, botStoppedOffTopic: false },
       { new: true }
     );
     if (!conversation) {
@@ -451,8 +455,8 @@ const playgroundBody = z.object({
       z.object({
         role: z.enum(["customer", "bot", "owner"]),
         text: z.string().max(5000).default(""),
-        /** data:image/...;base64,... for photos the tester attaches */
-        imageDataUrl: z.string().max(12 * 1024 * 1024).optional(),
+        /** data:image/...;base64,... or data:audio/...;base64,... for a photo or voice message the tester sends */
+        mediaDataUrl: z.string().max(12 * 1024 * 1024).optional(),
       })
     )
     .min(1)
@@ -495,14 +499,20 @@ shops.post(
   asyncHandler(async (req: ShopRequest, res) => {
     const body = parse(playgroundBody, req.body, res);
     if (!body) return;
-    const history: ChatTurn[] = body.history.map((turn) => {
-      const match = turn.imageDataUrl?.match(/^data:((?:image|video|audio)\/[\w.+-]+);base64,(.+)$/);
-      return {
-        role: turn.role,
-        text: turn.text ?? "",
-        media: match ? [{ mimeType: match[1], base64: match[2] }] : undefined,
-      };
-    });
+    const history: ChatTurn[] = await Promise.all(
+      body.history.map(async (turn) => {
+        // Recorders may add parameters, e.g. data:audio/webm;codecs=opus;base64,...
+        const match = turn.mediaDataUrl?.match(/^data:((?:image|video|audio)\/[\w.+-]+)(?:;[\w.+-]+=[\w.+-]+)*;base64,(.+)$/);
+        const media = match ? { mimeType: match[1], base64: match[2] } : null;
+        const text = turn.text ?? "";
+        if (media?.mimeType.startsWith("video/")) {
+          // A few sharp frames instead of the whole video, like on Messenger
+          const frames = await videoToFrames(media);
+          if (frames) return { role: turn.role, text: `${text} ${VIDEO_FRAMES_NOTE}`.trim(), media: frames };
+        }
+        return { role: turn.role, text, media: media ? [media] : undefined };
+      })
+    );
     try {
       res.json(await runAiTurn(req.shop!, history, {
           source: "playground",

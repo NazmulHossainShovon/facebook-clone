@@ -9,12 +9,51 @@ const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 /** Facebook rejects text messages over 2000 characters. */
 const MAX_TEXT = 1900;
 
-function graphError(error: any): Error {
+/** A failed Graph API call, with Facebook's error code when there is one. */
+export type GraphError = Error & { code?: number; subcode?: number };
+
+function graphError(error: any): GraphError {
   const fb = error?.response?.data?.error;
-  return new Error(fb ? `Facebook: ${fb.message} (code ${fb.code})` : error?.message || "Facebook request failed");
+  const result: GraphError = new Error(fb ? `Facebook: ${fb.message} (code ${fb.code})` : error?.message || "Facebook request failed");
+  if (fb) {
+    result.code = fb.code;
+    result.subcode = fb.error_subcode;
+  }
+  return result;
 }
 
-/** Checks the token really belongs to the Page and returns the Page's name. */
+/**
+ * The Page token no longer works: the admin changed their Facebook password, lost their role on
+ * the Page, or removed the app. Facebook answers code 190 (OAuthException). Only reconnecting helps.
+ */
+export function isDeadTokenError(error: any): boolean {
+  return error?.code === 190;
+}
+
+/**
+ * Parses a webhook body. Facebook sends some ids (e.g. a shared post's id) as bare numbers bigger than
+ * JavaScript can hold exactly (122106368439587848 would become ...840), so those stay as their text.
+ */
+export function parseWebhookJson(text: string): any {
+  type Reviver = (key: string, value: unknown, context?: { source?: string }) => unknown;
+  const keepBigNumbers: Reviver = (_key, value, context) =>
+    typeof value === "number" && !Number.isSafeInteger(value) && Number.isInteger(value) && context?.source
+      ? context.source
+      : value;
+  return JSON.parse(text, keepBigNumbers as Parameters<typeof JSON.parse>[1]);
+}
+
+/** Graph API "missing permission" style errors (e.g. no pages_read_engagement before App Review). */
+const PERMISSION_CODES = new Set([10, 100, 200]);
+
+/**
+ * Returns the Page's id and name for the given Page token.
+ *
+ * Reading the Page node needs pages_read_engagement (or a Page Public Access feature), which a new
+ * Meta app's Page token often lacks even when Messenger works. Then we try /me (a Page token's /me
+ * is the Page) and, failing that, use a placeholder name: the name is only for the dashboard. The
+ * caller's subscribePageToApp(pageId, token) still proves the token belongs to that Page.
+ */
 export async function getPageInfo(pageId: string, token: string): Promise<{ id: string; name: string }> {
   try {
     const res = await axios.get(`${GRAPH}/${encodeURIComponent(pageId)}`, {
@@ -22,9 +61,16 @@ export async function getPageInfo(pageId: string, token: string): Promise<{ id: 
       timeout: 15000,
     });
     return res.data;
-  } catch (error) {
-    throw graphError(error);
+  } catch (error: any) {
+    if (!PERMISSION_CODES.has(error?.response?.data?.error?.code)) throw graphError(error);
   }
+  try {
+    const me = await axios.get(`${GRAPH}/me`, { params: { fields: "id,name", access_token: token }, timeout: 15000 });
+    if (me.data?.id === pageId && me.data?.name) return { id: pageId, name: me.data.name };
+  } catch {
+    // fall through to the placeholder
+  }
+  return { id: pageId, name: `Facebook Page ${pageId}` };
 }
 
 /** Tells Facebook to send this Page's Messenger events to our app's webhook. */
@@ -50,6 +96,22 @@ export async function unsubscribePageFromApp(pageId: string, token: string): Pro
     });
   } catch (error) {
     throw graphError(error);
+  }
+}
+
+/**
+ * The photo of a post the customer shared into the chat. Best effort: Facebook only lets us read
+ * the Page's own posts, and only with pages_read_engagement (not in a fresh app's token).
+ */
+export async function getPostPicture(pageId: string, postId: string, token: string): Promise<string | undefined> {
+  try {
+    const res = await axios.get(`${GRAPH}/${encodeURIComponent(`${pageId}_${postId}`)}`, {
+      params: { fields: "full_picture", access_token: token },
+      timeout: 10000,
+    });
+    return res.data?.full_picture || undefined;
+  } catch {
+    return undefined;
   }
 }
 

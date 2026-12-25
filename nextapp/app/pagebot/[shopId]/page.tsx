@@ -34,6 +34,7 @@ export default function ShopSettings() {
       .then((res) => {
         setShop(res.data);
         setForm(res.data);
+        if (res.data.fbTokenError) setPageId(res.data.fbPageId || "");
       })
       .catch((e) => setNotice({ kind: "error", text: errorMessage(e) }));
   }, [shopId]);
@@ -130,7 +131,17 @@ export default function ShopSettings() {
       {/* ---------------- Facebook connection ---------------- */}
       <section className="rounded border p-4">
         <h2 className="mb-2 text-lg font-semibold">Facebook Page</h2>
-        {shop.fbPageId ? (
+        {shop.fbTokenError ? (
+          <div className="mb-3 rounded bg-red-50 p-3 text-sm text-red-700">
+            <strong>The bot can&apos;t reply on “{shop.fbPageName}” any more.</strong> Facebook stopped accepting this
+            Page&apos;s access token
+            {shop.fbTokenErrorAt ? ` on ${new Date(shop.fbTokenErrorAt).toLocaleString()}` : ""}. This happens when the
+            Page admin changes their Facebook password, loses their role on the Page, or removes the app. Customer
+            messages are still saved in the Inbox. Generate a new Page token in the Meta app and connect again below.
+            <span className="mt-1 block text-xs text-red-600">{shop.fbTokenError}</span>
+          </div>
+        ) : null}
+        {shop.fbPageId && !shop.fbTokenError ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-sm">
               Connected to <strong>{shop.fbPageName}</strong> <span className="text-gray-500">(ID {shop.fbPageId})</span>

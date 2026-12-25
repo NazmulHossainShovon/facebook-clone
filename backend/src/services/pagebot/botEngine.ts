@@ -3,11 +3,14 @@ import { IPagebotShop, PagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
 import { PagebotOrder, IPagebotOrder } from "../../models/pagebotOrderModel";
 import {
+  IPagebotAttachment,
   IPagebotConversation,
+  IPagebotMessage,
   PagebotConversation,
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
-import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply } from "./aiResponder";
+import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply, MAX_MEDIA_BYTES } from "./aiResponder";
+import { videoUrlToFrames, VIDEO_FRAMES_NOTE } from "./videoFrames";
 import {
   applyOrderEdit,
   cancelledMessage,
@@ -21,7 +24,7 @@ import {
   sameOrder,
 } from "./orderService";
 import { decryptToken } from "./tokenCrypto";
-import { getCustomerName, sendText, sendTyping } from "./metaGraph";
+import { getCustomerName, getPostPicture, isDeadTokenError, sendText, sendTyping } from "./metaGraph";
 
 const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 /** Sent (once) when the AI can't answer at all, e.g. the Gemini quota ran out. */
@@ -428,7 +431,13 @@ function handOff(result: TurnResult, text: string, reason: string) {
 // Messenger webhook processing
 // ---------------------------------------------------------------------------------------------
 
-type FbAttachment = { type: string; payload?: { url?: string } };
+type FbAttachment = {
+  type: string;
+  /** A shared post comes as type "post" with its link, caption (title) and post id, but no picture. */
+  payload?: { url?: string; sticker_id?: number; title?: string; id?: number | string };
+};
+/** Messenger's thumbs-up "like" button, in its three sizes. It arrives as an image attachment. */
+const LIKE_STICKERS = new Set([369239263222822, 369239343222814, 369239383222810]);
 export type FbMessagingEvent = {
   sender: { id: string };
   recipient: { id: string };
@@ -437,8 +446,13 @@ export type FbMessagingEvent = {
     mid: string;
     text?: string;
     is_echo?: boolean;
+    /** On echoes: the app that sent the message (ours, Meta's Page inbox, Meta's automations, ...). */
+    app_id?: number | string;
     attachments?: FbAttachment[];
+    sticker_id?: number;
     quick_reply?: { payload: string };
+    /** Set when the customer replied to one earlier message (long-press → Reply). */
+    reply_to?: { mid?: string };
   };
   postback?: { title?: string; payload?: string; mid?: string };
 };
@@ -514,6 +528,20 @@ async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: 
   return conversation as IPagebotConversation;
 }
 
+/** Meta's Page inbox (Business Suite on the web): a person typed the message. Seen 2026-12-25. */
+export const META_PAGE_INBOX_APP_ID = "263902037430900";
+
+/** Apps whose Page messages are automatic, so they don't mean the owner took over (comma-separated env). */
+function automationAppIds(): Set<string> {
+  return new Set((process.env.PAGEBOT_AUTOMATION_APP_IDS || "").split(",").map((id) => id.trim()).filter(Boolean));
+}
+
+/** Our Meta app's id (FB_APP_ID): Facebook puts it on the echoes of messages this app sent. */
+function sentByUs(appId: number | string | undefined): boolean {
+  const ours = process.env.FB_APP_ID?.trim();
+  return Boolean(ours && appId !== undefined && String(appId) === ours);
+}
+
 /** Saves one incoming event. Returns true when the bot should answer the chat. */
 async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent): Promise<boolean> {
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
@@ -525,45 +553,116 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
   if (mid && (await PagebotMessage.exists({ mid }))) return false; // retry, or the echo of our own reply
 
   const conversation = await getOrCreateConversation(shop, psid, token);
-  const text = msg?.text || event.postback?.title || "";
-  const attachments = (msg?.attachments || [])
-    .filter((a) => a.payload?.url)
-    .map((a) => ({ type: a.type, url: a.payload!.url! }));
+  // Stickers (and the 👍 button) come as image attachments: they are not product photos
+  const sticker = msg?.sticker_id ?? msg?.attachments?.find((a) => a.payload?.sticker_id)?.payload?.sticker_id;
+  let text = msg?.text || event.postback?.title || "";
+  if (!text && sticker) text = LIKE_STICKERS.has(Number(sticker)) ? "👍" : "[sticker]";
+  const attachments: IPagebotAttachment[] = [];
+  for (const a of msg?.attachments || []) {
+    const p = a.payload;
+    if (!p || p.sticker_id || !(p.url || p.title)) continue;
+    const attachment: IPagebotAttachment = { type: a.type, url: p.url || "" };
+    if (isShared(attachment)) {
+      if (p.title) attachment.title = p.title;
+      const picture = p.id && !msg?.is_echo ? await getPostPicture(pageId, String(p.id), token) : undefined;
+      if (picture) attachment.imageUrl = picture;
+    }
+    attachments.push(attachment);
+  }
 
+  if (msg?.is_echo && sentByUs(msg.app_id)) {
+    // Our own message whose id we never got back (Facebook answered too slowly, or a long reply
+    // failed halfway). It is the bot's, not an owner reply, so the bot keeps going.
+    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text, attachments, mid });
+    return false;
+  }
   if (msg?.is_echo) {
-    // Sent from the Page but not by us: the owner answered by hand. Let them take over.
-    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid });
+    // Sent from the Page but not by us. Usually the owner answered by hand: let them take over.
+    // Messages from apps listed in PAGEBOT_AUTOMATION_APP_IDS (e.g. Meta's own automatic replies)
+    // are kept in the chat but don't pause the bot.
+    const appId = msg.app_id === undefined ? undefined : String(msg.app_id);
+    const automated = Boolean(appId && automationAppIds().has(appId));
+    if (appId && !automated && appId !== META_PAGE_INBOX_APP_ID) {
+      // Learn which apps send on a shop's behalf (a phone app, another tool, an automation)
+      console.log(`[pagebot] Page message from app ${appId} (not ours): treated as an owner reply`);
+    }
+    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid, appId });
     await PagebotConversation.updateOne(
       { _id: conversation._id },
-      { botPaused: true, lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
+      { ...(automated ? {} : { botPaused: true }), lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
     );
     return false;
   }
 
-  await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid });
+  const replyToMid = msg?.reply_to?.mid;
+  await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid, replyToMid });
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     { lastMessageAt: new Date(), lastMessagePreview: text || `[${attachments.map((a) => a.type).join(", ")}]` }
   );
 
-  return Boolean(shop.botEnabled && !conversation.botPaused);
+  // With a dead token no reply could be delivered, so don't spend an AI call on it
+  return Boolean(shop.botEnabled && !conversation.botPaused && !shop.fbTokenError);
+}
+
+/** True when the chat's latest message (ignoring the empty extra parts of long replies) is the customer's. */
+async function waitsForReply(conversationId: mongoose.Types.ObjectId): Promise<boolean> {
+  const latest = await PagebotMessage.findOne({
+    conversationId,
+    $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
+  })
+    .sort({ createdAt: -1, _id: -1 })
+    .select("role");
+  return latest?.role === "customer";
+}
+
+/**
+ * The webhook says "got it" to Facebook before the bot answers (and the bot waits a few seconds to
+ * combine quick messages), so a restart in between leaves a saved message unanswered. On startup,
+ * chats whose customer wrote within this window and got no reply yet are answered.
+ */
+export const RESUME_WINDOW_MS = 2 * 60 * 60 * 1000;
+
+/** Answers the chats a restart left unanswered, one at a time. Returns how many were answered. */
+export async function resumeUnansweredChats(): Promise<number> {
+  const since = new Date(Date.now() - RESUME_WINDOW_MS);
+  const shops = await PagebotShop.find({
+    botEnabled: true,
+    fbPageId: { $exists: true },
+    fbPageAccessTokenEnc: { $exists: true },
+    fbTokenError: { $exists: false },
+  }).select("_id fbPageId");
+  let answered = 0;
+  for (const shop of shops) {
+    const chats = await PagebotConversation.find({ shopId: shop._id, botPaused: { $ne: true }, lastMessageAt: { $gte: since } }).select("_id psid");
+    for (const chat of chats) {
+      if (!(await waitsForReply(chat._id))) continue;
+      await inChain(`${shop.fbPageId}:${chat.psid}`, () => answerConversation(shop.fbPageId!, chat.psid));
+      answered++;
+    }
+  }
+  return answered;
+}
+
+/** Remembers on the shop that Facebook rejected its Page token, so the dashboard asks the owner to reconnect. */
+async function noteDeadToken(shopId: mongoose.Types.ObjectId, error: any) {
+  if (!isDeadTokenError(error)) return;
+  const result = await PagebotShop.updateOne(
+    { _id: shopId, fbTokenError: { $exists: false } },
+    { fbTokenError: error?.message || "Facebook rejected the Page token", fbTokenErrorAt: new Date() }
+  );
+  if (result.modifiedCount) console.error(`[pagebot] shop ${shopId}: the Page token no longer works, the owner must reconnect`);
 }
 
 /** One bot turn for the chat: answers every customer message since the bot's last reply. */
 async function answerConversation(pageId: string, psid: string) {
   // Read everything fresh: the owner may have paused the bot or replied during the wait
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
-  if (!shop || !shop.fbPageAccessTokenEnc || !shop.botEnabled) return;
+  if (!shop || !shop.fbPageAccessTokenEnc || !shop.botEnabled || shop.fbTokenError) return;
   const conversation = await PagebotConversation.findOne({ shopId: shop._id, psid });
   if (!conversation || conversation.botPaused) return;
   // Nothing new to answer (an earlier turn already covered these messages)
-  const latest = await PagebotMessage.findOne({
-    conversationId: conversation._id,
-    $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
-  })
-    .sort({ createdAt: -1, _id: -1 })
-    .select("role");
-  if (latest?.role !== "customer") return;
+  if (!(await waitsForReply(conversation._id))) return;
   const token = decryptToken(shop.fbPageAccessTokenEnc);
 
   await sendTyping(psid, token);
@@ -616,7 +715,7 @@ async function answerConversation(pageId: string, psid: string) {
       offTopicStrikes: turn.offTopicStrikes,
       // Off-topic limit reached: the bot goes quiet for this customer until the owner resumes it
       ...(turn.botStopped ? { botPaused: true, botStoppedOffTopic: true } : {}),
-      ...(turn.handoff ? { botPaused: true, needsHuman: true } : {}),
+      ...(turn.handoff ? { botPaused: true, needsHuman: true, handoffReason: turn.handoffReason || "" } : {}),
     }
   );
 }
@@ -654,6 +753,7 @@ export async function notifyOrderStatus(
 
   const shop = await PagebotShop.findById(shopId).select("+fbPageAccessTokenEnc");
   if (!shop?.fbPageAccessTokenEnc || !shop.fbPageId) return record(false, "No Facebook Page is connected");
+  if (shop.fbTokenError) return record(false, "Facebook no longer accepts this shop's Page token. Reconnect the Page on the shop page.");
   const conversation = await PagebotConversation.findOne({ _id: order.conversationId, shopId });
   if (!conversation) return record(false, "The chat for this order was not found");
   const lastFromCustomer = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" })
@@ -682,7 +782,13 @@ async function sendBotMessage(
   text: string,
   token: string
 ) {
-  const mids = await sendText(psid, text, token);
+  let mids: string[];
+  try {
+    mids = await sendText(psid, text, token);
+  } catch (error) {
+    await noteDeadToken(shopId, error);
+    throw error;
+  }
   await PagebotMessage.create({ shopId, conversationId, role: "bot", text, mid: mids[0] });
   // Extra parts of a long message would come back as echoes too
   for (const extra of mids.slice(1)) {
@@ -690,34 +796,148 @@ async function sendBotMessage(
   }
 }
 
-/** Rebuilds the chat for the AI. Media is only downloaded for the latest customer messages. */
+/**
+ * The customer's latest photo stays visible to the AI for this many messages, so follow-ups like
+ * "what color is the one I sent?" are answered from the photo, not guessed.
+ */
+export const PHOTO_MEMORY_MESSAGES = 6;
+/** Attachments the photo memory keeps (a video is kept as its key frames). */
+const VISUAL = ["image", "video"];
+const MEDIA = [...VISUAL, "audio", "file"];
+/** A shared Facebook post (or other shared link): it has a caption, and maybe the post's photo. */
+const isShared = (a: { type: string }) => !MEDIA.includes(a.type);
+/** Something the AI can look at: a photo, a video, or a shared post whose photo we could read. */
+const isVisual = (a: IPagebotAttachment) => VISUAL.includes(a.type) || Boolean(a.imageUrl);
+const SHARE_QUOTE = 300;
+
+/** "[shared a Facebook post: "New arrival: ..."]" */
+function shareNote(a: IPagebotAttachment): string {
+  const caption = (a.title || "").trim();
+  const quote = caption.length > SHARE_QUOTE ? `${caption.slice(0, SHARE_QUOTE)}…` : caption;
+  const kind = a.type === "post" ? "a Facebook post" : `a ${a.type}`;
+  return `[shared ${kind}${quote ? `: "${quote}"` : " (no caption)"}${a.imageUrl ? ", its photo is attached" : ""}]`;
+}
+
+/**
+ * Rebuilds the chat for the AI. Media is only downloaded for the latest customer messages, plus the
+ * customer's latest photo while it is among the last PHOTO_MEMORY_MESSAGES messages. Older media
+ * becomes a placeholder such as "[earlier image]".
+ */
 async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<ChatTurn[]> {
   const messages = (await PagebotMessage.find({ conversationId }).sort({ createdAt: -1 }).limit(24)).reverse();
   const visible = messages.filter((m) => m.text || m.attachments.length);
   // Media from the customer's latest run of messages (after the last reply)
   let firstRecent = visible.length;
   while (firstRecent > 0 && visible[firstRecent - 1].role === "customer") firstRecent--;
+  // ...and the customer's latest photo, if it is recent enough
+  let lastPhoto = -1;
+  for (let i = visible.length - 1; i >= 0 && lastPhoto < 0; i--) {
+    const m = visible[i];
+    if (m.role === "customer" && m.attachments.some(isVisual)) lastPhoto = i;
+  }
+  const keepPhoto = lastPhoto >= 0 && visible.length - lastPhoto <= PHOTO_MEMORY_MESSAGES ? lastPhoto : -1;
+  const replied = await repliedMessages(conversationId, visible);
 
   const turns: ChatTurn[] = [];
   for (let i = 0; i < visible.length; i++) {
     const m = visible[i];
-    const turn: ChatTurn = { role: m.role, text: m.text };
-    if (m.attachments.length) {
-      if (i >= firstRecent) {
+    // A shared post's caption is plain text, so the AI always gets it, however old the message
+    const shares = m.attachments.filter(isShared);
+    const turn: ChatTurn = { role: m.role, text: [...shares.map(shareNote), m.text].filter(Boolean).join(" ") };
+    const files = m.attachments.filter((a) => !isShared(a) || a.imageUrl);
+    if (files.length) {
+      if (i >= firstRecent || i === keepPhoto) {
         turn.media = [];
         turn.skippedMedia = [];
-        for (const a of m.attachments) {
-          const media = ["image", "video", "audio"].includes(a.type) ? await fetchMedia(a.url) : null;
-          if (media) turn.media.push(media);
-          else turn.skippedMedia.push(a.type);
+        const older: string[] = [];
+        for (const a of files) {
+          // From an older message only the photo or video comes back, not voice clips sent with it
+          if (i < firstRecent && !isVisual(a)) older.push(a.type);
+          else await addMedia(turn, a);
         }
+        if (older.length) turn.text = `${turn.text} [earlier ${older.join(", ")}]`.trim();
       } else {
-        turn.text = `${turn.text} [earlier ${m.attachments.map((a) => a.type).join(", ")}]`.trim();
+        const older = files.filter((a) => !isShared(a)).map((a) => a.type);
+        if (older.length) turn.text = `${turn.text} [earlier ${older.join(", ")}]`.trim();
+      }
+    }
+    const target = m.replyToMid ? replied.get(m.replyToMid) : undefined;
+    if (m.replyToMid) {
+      turn.text = `${replyNote(target)} ${turn.text}`.trim();
+      // "this one?" in reply to a photo: show that photo again with the newest messages,
+      // unless it is already shown (the latest photo, or one of the newest messages)
+      const targetIndex = target ? visible.findIndex((v) => v._id.equals(target._id)) : -1;
+      const shown = targetIndex >= 0 && (targetIndex >= firstRecent || targetIndex === keepPhoto);
+      const photos = target?.attachments.filter(isVisual) || [];
+      if (i >= firstRecent && !shown && photos.length) {
+        turn.media ??= [];
+        turn.skippedMedia ??= [];
+        for (const a of photos) await addMedia(turn, a);
       }
     }
     turns.push(turn);
   }
   return turns;
+}
+
+/** Adds one attachment to the turn for the AI: images and voice as they are, a video as a few key frames. */
+async function addMedia(turn: ChatTurn, a: IPagebotAttachment) {
+  turn.media ??= [];
+  turn.skippedMedia ??= [];
+  if (isShared(a)) {
+    // The post's photo, when we could read it (its caption is already in the text)
+    const photo = a.imageUrl ? await fetchMedia(a.imageUrl, undefined, "image") : null;
+    if (photo) turn.media.push(photo);
+    return;
+  }
+  if (a.type === "video") {
+    // A few sharp frames instead of the whole video (cached by URL, so not downloaded again).
+    // Without ffmpeg, or if that fails, a small video (up to 15 MB) is sent whole.
+    const frames = await videoUrlToFrames(a.url);
+    const video = frames ? null : await fetchMedia(a.url, MAX_MEDIA_BYTES, a.type);
+    if (frames) {
+      turn.media.push(...frames);
+      if (!turn.text.includes(VIDEO_FRAMES_NOTE)) turn.text = `${turn.text} ${VIDEO_FRAMES_NOTE}`.trim();
+    } else if (video) turn.media.push(video);
+    else turn.skippedMedia.push(a.type);
+    return;
+  }
+  const media = ["image", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
+  if (media) turn.media.push(media);
+  else turn.skippedMedia.push(a.type);
+}
+
+/** The messages that customer replies point at (a long reply's later parts point at its first part). */
+async function repliedMessages(conversationId: mongoose.Types.ObjectId, messages: IPagebotMessage[]) {
+  const mids = [...new Set(messages.map((m) => m.replyToMid).filter((mid): mid is string => Boolean(mid)))];
+  const found = new Map<string, IPagebotMessage>();
+  if (!mids.length) return found;
+  for (const target of await PagebotMessage.find({ conversationId, mid: { $in: mids } })) {
+    let shown: IPagebotMessage | null = target;
+    if (!target.text && !target.attachments.length) {
+      // Our long replies are sent in parts; only the first part keeps the text
+      shown = await PagebotMessage.findOne({
+        conversationId,
+        role: target.role,
+        text: { $ne: "" },
+        createdAt: { $lte: target.createdAt },
+      }).sort({ createdAt: -1 });
+    }
+    if (shown) found.set(target.mid!, shown);
+  }
+  return found;
+}
+
+const REPLY_QUOTE = 160;
+
+/** "[replying to the shop's message: "..."]" so "eta" / "this one" can be understood. */
+function replyNote(target: IPagebotMessage | undefined): string {
+  if (!target) return "[replying to an earlier message]";
+  const who = target.role === "customer" ? "their own earlier message" : "the shop's message";
+  const kinds = target.attachments.map((a) => a.type);
+  const quote = target.text.length > REPLY_QUOTE ? `${target.text.slice(0, REPLY_QUOTE)}…` : target.text;
+  const parts = [quote && `"${quote}"`, kinds.length && `(${kinds.join(", ")})`].filter(Boolean);
+  return `[replying to ${who}${parts.length ? `: ${parts.join(" ")}` : ""}]`;
 }
 
 /** Owner replies from the dashboard inbox. */
@@ -727,7 +947,13 @@ export async function sendOwnerReply(shopId: string, conversationId: string, tex
   const conversation = await PagebotConversation.findOne({ _id: conversationId, shopId: shop._id });
   if (!conversation) throw new Error("Conversation not found");
   const token = decryptToken(shop.fbPageAccessTokenEnc);
-  const mids = await sendText(conversation.psid, text, token);
+  let mids: string[];
+  try {
+    mids = await sendText(conversation.psid, text, token);
+  } catch (error) {
+    await noteDeadToken(shop._id, error);
+    throw error;
+  }
   const message = await PagebotMessage.create({
     shopId: shop._id,
     conversationId: conversation._id,

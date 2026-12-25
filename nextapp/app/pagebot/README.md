@@ -8,20 +8,23 @@ This file is the running record of the product: what it does, how it works, how 
 
 * **AI replies on Messenger**: Customers message the Page; the bot answers from the shop's own product list and business information, always in Bangla (see Business & Compliance Notes).
 * **Grounded answers only**: The bot may only state prices, products, stock, delivery charges and policies that the owner entered. Anything else is handed to a human instead of guessed.
-* **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product.
-* **Video and voice messages**: Videos and audio up to 15 MB are passed to the model as well.
+* **Photo understanding**: Customers often send a screenshot and ask "eta ache?". The customer's photo and the shop's catalog photos go to the model together, so it can match the product. The customer's latest photo stays visible to the model for the next few messages, so follow-ups like "what color is it?" are answered from the photo (see "Photo memory and colors").
+* **Video and voice messages**: Voice notes up to 15 MB are passed to the model. Customers in Bangladesh often send a voice note instead of typing; the model listens to it directly (no separate speech-to-text step) and answers as if it had been typed (see "Voice messages"). Videos up to 100 MB become a few key frames (see "Videos (key frames)").
+* **Shared posts and replies**: a post the customer shares into the chat reaches the AI as its caption (and photo when readable), and a reply to one message says which message (see "Shared posts", "Replies to one message").
 * **Order taking with a review step**: The bot collects product, size/color, quantity, name, phone, address and inside/outside Dhaka. Once it has everything, the system (not the AI) sends a 📋 review: name, phone, address, area, items, delivery charge and total, built from the database, with "সব ঠিক থাকলে কনফার্ম লিখুন". The order is created only when the customer confirms that review, and it is exactly the reviewed order. If a price or the delivery charge changed between the review and the "yes", nothing is placed: a fresh review shows the new total ("⚠️ … মোট ছিল ৳560, এখন ৳610") and the customer confirms again.
 * **Customer self-cancel**: A customer can cancel their own order in the chat while it is still **pending**. The bot shows the order (❌ "এই অর্ডারটি বাতিল করতে চান?") and code cancels it on "হ্যাঁ", returning the stock; the Orders page shows "cancelled by customer". Confirmed/shipped orders are handed to a human (see "How cancelling works").
 * **Customer changes**: While an order is still **pending**, the customer can change it in the chat (address, phone, name, size, color, quantity, add or remove a product). The bot shows the new version for review (📋 "অর্ডার নং X বদলে এরকম হবে") and code changes the order on "কনফার্ম", moving stock only by the difference; the Orders page shows "changed by customer". Confirmed/shipped orders go to a human (see "How order changes work").
 * **Off-topic limit**: Messages clearly unrelated to the shop (poems, homework, spam) get fixed replies from code: a nudge, then a warning, and on the 3rd in a row the bot stops for that customer and never calls the AI for them again, so nobody can burn the shop's AI quota. The owner sees "bot stopped: off-topic" in the Inbox and can resume it (see "Off-topic messages").
 * **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
-* **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox.
+* **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox. The bot's own messages are told apart by our app id, and apps listed as automatic don't pause it (see "Who sent a Page message").
+* **Survives restarts**: Chats a backend restart left unanswered are answered when the server starts (see "After a restart").
+* **Dead Page token warning**: When Facebook stops accepting the Page token, the dashboard shows "Page needs reconnecting" (see "When the Page token stops working").
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
 * **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered; or cancelled; or **returned** when the customer refused the parcel).
 * **Fake order guards**: at most 2 pending orders per chat (a third goes to the owner), a "returned" status that puts the stock back, and a phone history badge on every order ("new customer", or "⚠️ 2 other orders · 1 returned") so the owner can spot fake cash-on-delivery orders (see "Fake order guards").
 * **Status messages to the customer**: When the owner marks a Messenger order confirmed, shipped or delivered, the bot sends the customer a short fixed message (✅ / 🚚 / 📦 with the order number). The Orders page shows whether it was sent, or why not (see "Order status messages").
-* **Test Playground**: Chat with the bot as a customer (including photos) without Facebook. It uses exactly the same prompt and order logic as Messenger.
+* **Test Playground**: Chat with the bot as a customer (including photos, recorded voice messages and audio files) without Facebook. It uses exactly the same prompt and order logic as Messenger.
 * **Encrypted Page tokens**: Facebook Page access tokens are stored AES-256-GCM encrypted and never returned by the API.
 
 ## Dashboard Pages
@@ -34,6 +37,8 @@ This file is the running record of the product: what it does, how it works, how 
 | `/pagebot/[shopId]/inbox` | Messenger conversations, manual reply, pause/resume bot per customer (polls every 5 s) |
 | `/pagebot/[shopId]/orders` | Orders and status changes (polls every 15 s) |
 | `/pagebot/[shopId]/playground` | Talk to the bot as a customer, without Facebook |
+
+**"Upload failed" on Products → Upload photo**: the photo goes straight from the browser to local object storage (SeaweedFS, container `fb-storage`, `http://localhost:8333`). If that container is stopped, the backend prints `Object storage is not reachable` at start and every upload fails. Start it with `docker start fb-storage` (or `docker compose up -d storage`, with `export DOCKER_API_VERSION=1.44` first on this machine). It now has `restart: unless-stopped`, so it comes back after reboots (2026-12-24). Uploaded photos live on localhost, which is fine: only our backend reads them (for the catalog grids); the bot sends customers text, never the photo links.
 
 Frontend code: `nextapp/app/pagebot/**`, `nextapp/components/pagebot/**`.
 
@@ -165,6 +170,76 @@ Added 2026-12-22. The review is remembered as the AI's draft (no prices), and th
 * On confirm, `priceChanged` (`botEngine.ts`) re-checks the order. If the total differs, nothing is placed or changed: the customer gets a fresh 📋 review with a "⚠️ … মোট ছিল ৳X, এখন ৳Y" line, and the new total becomes the reviewed one. The next "yes" places it.
 * This covers new orders and changes to placed orders, product prices and the delivery charge. Reviews remembered before this existed have no `reviewedTotal` and are placed as before.
 
+### Photo memory and colors
+
+Added 2026-12-23, after a playground test: the customer sent the hijab photo, the bot matched it and asked which color, the customer asked "what color is the one I sent?", and the bot said "black" for a grey-blue hijab. The cause: on the follow-up, the photo was no longer sent (only media from the customer's latest messages was), so the model saw "[earlier photo]" and guessed the first listed color.
+
+* **Photo memory**: the customer's latest photo is sent again while it is among the last `PHOTO_MEMORY_MESSAGES` (6) messages, customer and bot together (`loadHistory` in `botEngine.ts`; the same rule in the playground). A video counts as a photo here (its key frames come back, cached by URL, so the video is not downloaded again); a voice clip sent with it does not. On Messenger a photo is downloaded from Facebook again for each of those turns (no cache yet). The catalog grids are attached on every turn while the customer's photo is visible (since 2026-12-24), so a follow-up like "না, অন্যটা" (no, the other one) is compared again, not guessed.
+* **Prompt** (rule 2): asked about the photo's color, say what it looks like ("ছবিতে ধূসর-নীল লাগছে"), then offer the closest listed colors and let the customer choose; never claim a listed color the photo doesn't show, never default to the first one. A placeholder like "[earlier photo]" means the photo can't be seen: never describe it, ask the customer to send it again.
+* Not in the AI eval yet (it has no photo cases). Test in the playground: send a screenshot of the Jersey Hijab photo (grey-blue), then ask "amar pathano hijab er color ki?". It should not say black.
+
+### Matching photos and Reel screenshots
+
+Added 2026-12-23. Bangladeshi abaya and clothing shops show 5 to 10 new designs per Reel, with no codes or prices on screen, and customers send a screenshot of a scene. So matching works from the picture alone, against a catalog that is large and keeps changing.
+
+* **Photo grids** (`services/pagebot/catalogSheets.ts`, uses `sharp`): when the customer's latest message has a photo, the catalog photos go to the AI as a few grid images ("contact sheets"), 3 × 3 photos each, every photo labelled with its product id (P1, P2…). Up to 6 grids = 54 photos, about the cost of the old 10 single photos. Before this, only the first photo of the first 10 products was sent.
+* **Which photos**: in-stock products first, newest first. Every product gets its first photo before any product gets a second one; at most 3 photos per product (e.g. hanger + model + Reel frame). If products are left out, the AI is told how many. Photos that can't be downloaded or read are skipped. Small tiles (320 px) are cached in memory, not the full downloads.
+* **Worn photos are welcome**: a frame from the shop's own Reel is the best reference for a customer's Reel screenshot (same model, light and angle). Owners can add several photo URLs per product.
+* **Prompt** (rule 2): the photo may be a Reel screenshot with a model, captions and app buttons; compare only the clothing (cut, neckline, sleeves, stone or embroidery work, print, color). One clear match → name it with price and one visible detail and ask the customer to confirm. Two or three lookalikes → name each with the detail that tells them apart, and ask. Nothing clear → never guess a product or price; hand off with `handoffReason` "photo match: P3, P7" (best guesses first) or "photo match: none".
+* **Owner sees the guesses**: code turns "P3" into "P3 Stone Work Black Abaya" (`withProductNames`), the conversation stores `handoffReason` (cleared when the bot is resumed), and the Inbox shows it as "Bot's note: …". The playground shows it next to the handoff flag. So the owner can answer in seconds.
+* Not in the AI eval yet (no photo cases). Next steps: "Add from Reel" on the Products page (owner uploads the Reel video, we cut one frame per design, owner tags each frame to a product), then embeddings search for shops with hundreds of designs.
+
+### Stickers and the 👍 button
+
+Messenger sends stickers, and the 👍 button, as image attachments with a `sticker_id`. Before 2026-12-24 the bot treated a 👍 as a product photo, attached the catalog grids, found no match and could hand off. Now (`saveMessagingEvent` in `botEngine.ts`) sticker attachments are dropped and the message text becomes "👍" (the like button, 3 sizes of ids) or "[sticker]"; the prompt says these are reactions, not photos. Whether a 👍 after the 📋 review counts as "confirm" is left to the AI (rule 5), like a typed "ok".
+
+### Videos (key frames)
+
+Added 2026-12-24. Customers often screen-record a shop's Reel instead of taking a screenshot. A video is not sent to the AI whole: `services/pagebot/videoFrames.ts` turns it into at most 6 sharp still frames, one per scene, and they go through the same catalog photo matching as screenshots.
+
+* ffmpeg takes 2 frames per second (first 60 s, max 768 px wide). Each frame gets a sharpness score (variance of a Laplacian edge filter, via `sharp`) and a 16×16 grey fingerprint.
+* **Scene cuts are judged against the video's own motion**, because Reels zoom and pan all the time (in our test every frame changed by about 5-6 points just from zooming): a cut is a frame that changes 1.6× more than the usual change (and at least 5), or a frame much blurrier than both neighbours (the middle of a crossfade). Cut frames are never picked. The sharpest frame of each scene is kept; 1-frame scenes are skipped when there are others; with more than 6 scenes the longest win.
+* Tested on a Reel-like video (slow zoom, crossfades) of the Mesh Sleeve, Pearl Button, Sequin and floral dresses: all 4 designs came out as sharp frames, including the two near-twins (about 0.9 s on this laptop).
+* The frames reach the AI with the note "[still frames from the customer's video, in order; no sound]"; prompt rule 2 says each frame may be a different design. The sound is not used (rarely matters for Reel recordings).
+* Frames are cached (20 videos, by attachment URL on Messenger and by content hash in the playground). On Messenger, photo memory keeps them for the follow-ups without downloading the video again.
+* **Big videos (2026-12-24)**: a Messenger video is streamed to a temp file (`videoUrlToFrames`), never held in memory, and may be up to 100 MB (`MAX_VIDEO_BYTES`): a 1-minute phone video is often 20-100 MB, and before this anything over 15 MB was skipped. Only the few frames go to the AI.
+* If ffmpeg is missing or the frames can't be made, a video up to 15 MB is sent whole, as before; bigger ones become "customer also sent: video that you cannot see". ffmpeg comes from `FFMPEG_PATH` or `ffmpeg` on the PATH (same as dub); the backend Docker image installs it (`apk add ffmpeg`, 2026-12-24; image not rebuilt and checked yet).
+* Playground: "Attach" takes videos too (under 8 MB), shown with a player; the backend makes the frames the same way.
+* Not tuned for: one design filmed from several angles (may give a few frames of the same dress, which is fine), and two near-identical designs joined by a hard cut with the same framing (the cut may not be seen; the change from Mesh Sleeve to Pearl Button was found by its crossfade).
+
+### Shared posts
+
+Added 2026-12-24, from a real share on the test Page. Customers often tap **Send** on the shop's post and write "eta koto?". Facebook sends it as an attachment of type `post` with the post link, its caption (`title`) and the post `id`, **but no picture**:
+
+```json
+{ "type": "post", "payload": { "url": "https://www.facebook.com/permalink.php?story_fbid=…", "title": "New arrival: Mesh Sleeve Black Dress, sizes M / L / XL. Inbox for price!", "id": 122106368439587848 } }
+```
+
+* The AI always gets the caption: `[shared a Facebook post: "New arrival: …"] eta koto?` (rule 2 says to find the product from it, or ask which item if the caption names none). Before this the bot answered "I can't see the photo, please send it again"; now it answered with the Mesh Sleeve Black Dress price and sizes.
+* The post's photo is fetched with `getPostPicture` (`GET /{pageId}_{postId}?fields=full_picture`) and stored as the attachment's `imageUrl`; then it counts as a customer photo (photo matching, photo memory). This needs `pages_read_engagement`, which our test Page token does not have (Facebook answers code 10), so on the test Page only the caption is used. Real shops get it with App Review.
+* **The post id is bigger than JavaScript numbers can hold** (122106368439587848 would silently become …840), so the webhook body is parsed with `parseWebhookJson` (`metaGraph.ts`), which keeps such numbers as their text.
+* Other shared types (`share`, `fallback`, `ig_reel`, …) are handled the same way: any attachment that is not image/video/audio/file is treated as a shared link with its caption.
+* Inbox: a shared post shows as a small card with its caption (and photo when we have it).
+
+### Replies to one message
+
+Added 2026-12-24. A customer can long-press a message and reply to it ("2 number ta", "eta koto?" on an old photo). Facebook sends `message.reply_to.mid`; we save it as `replyToMid`.
+
+* The AI sees `[replying to the shop's message: "…"] 2 number ta` or `[replying to their own earlier message: (image)] eta koto?` (quotes up to 160 characters; our long replies are sent in parts, and a reply to a later part quotes the first part's text).
+* If the customer replies to a photo or video that has left photo memory, it is shown to the AI again with the newest messages.
+* If the replied message is not in our database: `[replying to an earlier message]`.
+
+### Voice messages
+
+Added 2026-12-23. Voice notes reach the AI the same way photos do: as audio sent inline to Gemini, which understands Bangla speech. There is no separate transcription service.
+
+* **Messenger**: a voice note arrives as an `audio` attachment, an `.mp4` file on Facebook's CDN. `fetchMedia` (`aiResponder.ts`) downloads it (up to 15 MB) only for the customer's latest messages. If the CDN gives a vague type such as `application/octet-stream`, the type is guessed from the file name and the attachment type (a voice `.mp4` → `audio/mp4`). If it cannot be downloaded, the AI is told "customer also sent: audio that you cannot see" instead of the clip being dropped silently.
+* **Prompt** (rule 2): answer what the customer said as if typed; if it is unclear, ask them to type it; never guess a name, phone, address or size that was not clearly heard. The phone number is still checked by code, as always.
+* **Inbox**: the owner can play the clip (it already showed an audio player).
+* **Playground**: **🎤 Voice** records from the microphone (up to 2 minutes); **Stop & send** sends it like Messenger's mic button, and **Cancel** throws it away. The recording is turned into 16 kHz mono WAV in the browser (`components/pagebot/voice.ts`), since every model accepts WAV while browser WebM support varies. **Attach** also takes an audio file (e.g. an `.m4a` voice note saved from a phone), up to 8 MB. Recording needs `http://localhost:3000` or https; the browser blocks the microphone on a plain LAN address.
+* Like Messenger, the playground resends media only from the customer's messages since the bot's last reply (plus the latest photo, see "Photo memory and colors"); older photos and voice notes become "[earlier photo]" / "[earlier voice message]".
+* Not covered by the AI eval yet (it has no audio cases). Test by hand in the playground: ask a price, give an address by voice, mumble on purpose.
+
 ### When the AI is down
 
 If Gemini still fails after the retries and the fallback model (often the free daily quota ran out), the customer is not left in silence (added 2026-12-21):
@@ -174,6 +249,31 @@ If Gemini still fails after the retries and the fallback model (often the free d
 * The bot is **not** paused: the next customer message tries the AI again. While it keeps failing, the message is not repeated (only sent if the bot's last message was something else).
 * When the AI answers again, `aiFailed` clears; "needs you" stays until the owner resumes the bot, because the customer's earlier question went unanswered.
 * There is no push or email alert to the owner yet (roadmap). The playground still shows the raw error, which is more useful while testing.
+
+### Who sent a Page message (echoes)
+
+Facebook sends every message the Page sends back to us as an "echo", whoever sent it. Each echo carries `app_id`, the app that sent it (seen on the test Page, 2026-12-25):
+
+| Sender | `app_id` | What the bot does |
+|---|---|---|
+| PageBot itself | our app (`FB_APP_ID`, `1931914158180350`) | Saved as the bot's message, never pauses. Covers replies whose message id we never got back (Facebook answered our send too slowly, or a long reply failed halfway), which used to pause the bot by mistake |
+| A person in Meta's Page inbox (Business Suite on the web) | `263902037430900` | Owner reply: the bot pauses for that customer |
+| An app in `PAGEBOT_AUTOMATION_APP_IDS` | that id | Kept in the chat, the bot keeps going |
+| Any other app (a phone app, another tool, an automation we don't know yet) | other | Treated as an owner reply (pauses), and the id is logged as `[pagebot] Page message from app …` so it can be added to the list |
+
+Page messages from other apps keep their `appId` on the message. **Meta's own automations** (Instant reply, Away message, keyword replies in Business Suite → Inbox → Automations) still need checking: on the test Page a keyword automation did not answer our own profile, likely because it is the Page's admin. Until their app id is known and listed, a shop using them would see the bot pause after Meta's auto-reply, so shops should turn Meta's greeting automations off (PageBot greets anyway).
+
+### After a restart
+
+The webhook tells Facebook "got it" before the bot answers, and the bot waits a few seconds to combine quick messages, so a restart in between used to leave a saved message unanswered for good. Now `resumeUnansweredChats()` runs once the server connects to MongoDB: every chat on a connected shop (bot on, token working) whose last message is the customer's, written within the last **2 hours** (`RESUME_WINDOW_MS`), and not paused, gets its answer, one chat at a time. A chat that already got its reply is skipped, so a second restart answers nothing twice. This assumes one backend process (the per-customer queue lives in memory).
+
+### When the Page token stops working
+
+A Page token stops working when the admin changes their Facebook password, loses their role on the Page, or removes the app. Facebook then answers code 190. On the first such failure (a bot reply, an owner reply from the PageBot inbox) the shop gets `fbTokenError` and `fbTokenErrorAt`:
+
+* The dashboard shows "⚠️ Page needs reconnecting" in the shop list and sidebar, and on the shop page a red box with the reason plus the connect form (Page ID filled in).
+* Customer messages are still saved, but no AI call is made for a reply that could not be delivered, and order status messages are recorded as not sent with the reason.
+* Connecting again with a new token clears it. Other Facebook errors (a customer who blocked the Page, the 24-hour window) don't flag the shop.
 
 ### Why the AI does not retype the order on "confirm"
 
@@ -188,11 +288,13 @@ Code lives in `backend/src`:
 | `routers/pagebotRouter.ts` | All `/api/pagebot` routes (webhook + dashboard API) |
 | `services/pagebot/botEngine.ts` | Webhook event processing, per-customer queue, AI turn, owner replies |
 | `services/pagebot/aiResponder.ts` | System prompt, Gemini call, media download, catalog photo matching |
+| `services/pagebot/catalogSheets.ts` | Labelled catalog photo grids sent to the AI with a customer photo |
+| `services/pagebot/videoFrames.ts` | Customer videos → a few sharp key frames (ffmpeg + sharp) |
 | `services/pagebot/orderService.ts` | Order validation, stock reservation, phone normalisation, summary text |
 | `services/pagebot/metaGraph.ts` | Graph API calls (Page info, subscribe, send, typing) and webhook signature check |
 | `services/pagebot/tokenCrypto.ts` | AES-256-GCM encryption of Page access tokens |
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
-| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards |
+| `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards, voice messages, photo memory, catalog photo grids, stickers, catalog photos on follow-ups, video key frames |
 
 `index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
 
@@ -222,7 +324,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
 | GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders, each with `phoneHistory` (the shop's other orders from that phone) |
 | PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock, and so does `returned` (only from shipped/delivered); cancelled and returned are final (409 if it was cancelled meanwhile, e.g. by the customer). Confirmed / shipped / delivered also message the customer on Messenger when allowed; the order's `customerNotice` says whether it was sent |
-| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, imageDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
+| POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, mediaDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
 
 ### Environment Variables (backend `.env`)
 
@@ -232,10 +334,13 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `PAGEBOT_GEMINI_MODEL` | no | Default `gemini-flash-lite-latest`: about 1 s per reply. `gemini-flash-latest` is smarter but took 40–60 s per reply on the free tier in our test (Dec 2026), too slow for chat |
 | `PAGEBOT_COMBINE_MS` | no | Default `3000`. How long the bot waits for more messages before answering (capped at 10 s from the first message). `0` answers at once (the unit tests use this) |
 | `PAGEBOT_GEMINI_FALLBACK_MODEL` | no | Default `gemini-flash-latest`. Tried once after the main model fails 3 times with overload/rate-limit errors (the free tier often answers 503 "high demand"). `none` disables it |
+| `FB_APP_ID` | for Messenger | The Meta app's id (App settings → Basic). Echoes carrying it are the bot's own messages, so they never pause the bot. Not secret |
+| `PAGEBOT_AUTOMATION_APP_IDS` | no | Comma-separated app ids whose Page messages are automatic (e.g. Meta's own auto-replies, once their id is known): kept in the chat but they don't pause the bot |
 | `FB_APP_SECRET` | for Messenger | Meta app → App settings → Basic → App secret. Webhooks are rejected without it |
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
 | `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
 | `FB_GRAPH_VERSION` | no | Default `v23.0` |
+| `FFMPEG_PATH` | no | Default `ffmpeg`. Used to take key frames from customer videos; without it videos are sent whole |
 
 ## Setting Up Facebook (development, no App Review needed)
 
@@ -246,6 +351,16 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 5. Messenger → **Access tokens**: add the Page (you need full control of the Page) and **Generate token**. Copy the Page ID and token.
 6. In PageBot → shop → **Facebook Page**, paste the Page ID and token → **Connect Page**. This also subscribes the Page to the app.
 7. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
+
+### Our test setup (done 2026-12-24, works end to end)
+
+* **Page**: "Nilachol Fashion Test" (Clothing (Brand), Business type), Page ID `1542035982324952`, owned by the developer's personal profile. Connected to the demo shop in PageBot.
+* **Meta app**: "PageBot Test" (app ID `1931914158180350`), created in Meta's new app flow: use case **"Engage with customers on Messenger from Meta"**, no business portfolio. Permissions on: `pages_messaging`, `pages_manage_metadata`, `pages_show_list`, `pages_read_engagement`, Business Asset User Profile Access (customer names).
+* **Where things are in the new dashboard**: Use cases → Customize → **Messenger API Settings**: "1. Configure webhooks" (callback URL + verify token → Verify and save), "2. Generate access tokens" (Connect the Page in a Facebook popup → Add Subscriptions: `messages`, `message_echoes`, `messaging_postbacks` → Generate the Page token). App secret: App settings → Basic → Show.
+* **Tunnel**: `ngrok http --url=preparatorily-coriaceous-nathaniel.ngrok-free.dev 4000` (ngrok is installed as a snap and already has an auth token). This is the account's free fixed "dev domain" (dashboard.ngrok.com → Domains), so the webhook URL `https://preparatorily-coriaceous-nathaniel.ngrok-free.dev/api/pagebot/webhook` stays the same across restarts and never needs re-saving in Meta. (Plain `ngrok http 4000` gives a new random address each time.) The webhook check can be tried by hand: `curl "https://<tunnel>/api/pagebot/webhook?hub.mode=subscribe&hub.verify_token=<token>&hub.challenge=hi"` answers `hi`.
+* **Backend `.env`**: `PAGEBOT_VERIFY_TOKEN` (a random string we made) and `FB_APP_SECRET`. Restart the backend after changing `.env` (ts-node-dev only restarts on code changes).
+* **"Object does not exist … requires pages_read_engagement" on Connect Page**: a new app's Page token could not read the Page's name, even with the permission added. `getPageInfo` now falls back to `/me` and then to the name "Facebook Page <id>"; subscribing the Page still proves the token belongs to it (fixed 2026-12-24).
+* Safety notes from setting this up with Claude: the person signs in, reveals and pastes secrets (verify token, app secret, Page token) and clicks Facebook's login popups themselves; Claude did the rest in the browser pane.
 
 ### What works before App Review
 
@@ -266,7 +381,7 @@ The app starts in Development mode with Standard Access. **Only people with a ro
 
 `backend/src/scripts/seedPagebotDemo.ts` creates **Nilachol Fashion (Demo)**, a small fictional women's clothing shop for trying the AI in the Test Playground without Facebook:
 
-* 8 products: 3 kurtis (one **out of stock**), 2 three-pieces (one unstitched with no sizes), 2 sarees, 1 hijab. Prices from ৳350 to ৳4500. No photos.
+* 14 products: 3 kurtis (one **out of stock**), 2 three-pieces (one unstitched with no sizes), 2 sarees, 1 hijab, and 3 black abayas that look alike (Stone Work, Butterfly Kaftan, High Neck; added 2026-12-23 to test lookalike matching and more than 10 products). Plus near-twin black dresses (Mesh Sleeve, Sequin; added 2026-12-24) from the same studio shoot as the Butterfly Kaftan Abaya: same hanger, blue backdrop and angle, so only the design tells them apart (sequins and sleeveless vs plain with sheer long sleeves). Stock photo sites have no truly identical pairs without people, so the difference is a bit bigger than "minor". For the hardest case there is a third one, Pearl Button Black Dress: the Mesh Sleeve photo with 5 small pearl buttons added down the front (our own edit, so it is the same photo apart from that detail). Edited photos live in `nextapp/public/pagebot-demo/` and are linked as `FRONTEND_URL/pagebot-demo/…` (`ownPhoto` in `demoShop.ts`), so the backend downloads them from the Next app; the Next app must be running. That folder is in `nextapp/.gitignore` (decided 2026-12-24: no images in the repo), so the photo exists only on the machine where it was made. On a fresh checkout the Pearl Button product has a broken photo (the bot just skips it in the grid) until the image is recreated: download Pexels photo 19895964 at w=800 and add 5 small pearl buttons down the centre front, below the neckline. Later option: let the backend draw the buttons on the Pexels photo itself, so no file is needed. Prices from ৳350 to ৳4500. Each product has one catalog photo: a product-only photo with no people (clothes on a hanger, a folded saree, a fabric set), a free Pexels photo of similar clothing, linked by URL (added 2026-12-23).
 * Business info: online only, open 10am–10pm, cash on delivery inside Dhaka, bKash advance of the delivery charge outside Dhaka, 3-day exchange with conditions, no refunds, size guide.
 * Delivery ৳70 inside Dhaka and ৳130 outside. 1–2 days inside Dhaka, 3–5 days outside.
 
@@ -280,6 +395,8 @@ npm run seed:pagebot -- you@example.com   # the email you log in to the dashboar
 The script prints the playground link. A shop only opens for the account that owns it; any other login gets "Shop not found". Running it again deletes that user's previous demo shop (with its test orders and chats) and recreates it, which is also how you reset stock after test orders.
 
 Good things to try: prices and sizes, the out-of-stock georgette kurti, a product that doesn't exist, bargaining, the exchange policy, a question the info doesn't answer (e.g. "showroom kothay?"), a full order inside and outside Dhaka, and a wrong phone number.
+
+**Photo matching:** test photos are not kept in the repo. To try it, attach a phone screenshot of a catalog photo (open it from the Products page), ideally cropped, as a customer would send it. Good harder cases: a different photo of the same lawn set (Pexels 37608684), a lookalike in a color the shop doesn't sell (yellow unstitched set, Pexels 38892118), a saree the shop doesn't sell (blue Banarasi, Pexels 38890438) and something unrelated such as shoes. The bot should match the first, and ask, say "not available" or hand off for the others, never invent a price. Demo shops created before 2026-12-23 got the photo links added in the database. Media downloads send a `PageBot/1.0` user agent, because some image hosts (e.g. Wikimedia) refuse the default `axios` one. The AI sees up to 54 catalog photos in labelled grids (see "Matching photos and Reel screenshots").
 
 ## Testing
 
@@ -323,8 +440,11 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Facebook Login connect flow** instead of pasting a Page token (needs `pages_show_list` etc.; long-lived Page tokens from the user token).
 * **Comment replies**: answer "price?" comments publicly and send a private reply (`feed` webhook + `pages_manage_engagement`).
 * **Send product photos** back to customers (needs publicly reachable image URLs).
-* **Durable queue**: processing is in-process. A restart during an AI call drops that reply, and the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.
-* **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses the first 10 products with photos. Beyond that: search / embeddings.
+* **Durable queue**: processing is in-process. A restart no longer loses replies (unanswered chats from the last 2 hours are answered on startup), but the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.
+* **Meta's automation app id**: test Instant reply / Away message from a non-admin tester account, then add its `app_id` to `PAGEBOT_AUTOMATION_APP_IDS`.
+* **Auto-resume after an owner reply**: one owner reply pauses the bot for that customer until someone clicks Resume. Consider resuming after some quiet hours.
+* **A failed send after an order**: if the order is placed but the reply can't be sent (customer blocked the Page), the customer isn't told.
+* **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses up to 54 photos in labelled grids (in-stock and newest first). Beyond that: search / embeddings.
 * **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, a cross-shop COD fraud check (our phone history only covers this shop).
 * **Usage limits & billing** per shop (AI replies per month), plus a per-shop daily AI cap and per-customer rate limits against quota abuse from many accounts.
 * **Status updates after 24 hours**: use Facebook's allowed message tags / utility templates so "shipped" can reach a customer who last wrote days ago. Needs checking against current Meta rules and App Review.

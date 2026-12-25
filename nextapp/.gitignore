@@ -39,3 +39,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# PageBot demo photos we edited ourselves: kept on this machine only, never committed
+/public/pagebot-demo/

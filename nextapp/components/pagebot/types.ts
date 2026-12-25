@@ -10,6 +10,9 @@ export type Shop = {
   fbPageId?: string;
   fbPageName?: string;
   fbConnectedAt?: string;
+  /** Facebook rejected the Page token: the owner must reconnect. */
+  fbTokenError?: string;
+  fbTokenErrorAt?: string;
 };
 
 export type Product = {
@@ -30,6 +33,7 @@ export type Conversation = {
   customerName?: string;
   botPaused: boolean;
   needsHuman: boolean;
+  handoffReason?: string;
   /** The bot stopped itself after 3 off-topic messages in a row. */
   botStoppedOffTopic?: boolean;
   aiFailed?: boolean;
@@ -41,7 +45,8 @@ export type Message = {
   _id: string;
   role: "customer" | "bot" | "owner";
   text: string;
-  attachments: { type: string; url: string }[];
+  /** title / imageUrl: a shared Facebook post's caption and (when readable) photo. */
+  attachments: { type: string; url: string; title?: string; imageUrl?: string }[];
   createdAt: string;
 };
 

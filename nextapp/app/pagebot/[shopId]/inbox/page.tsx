@@ -21,6 +21,19 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
   }
   if (a.type === "video") return <video src={a.url} controls className="mt-1 max-h-48 rounded" />;
   if (a.type === "audio") return <audio src={a.url} controls className="mt-1" />;
+  if (a.title || a.imageUrl) {
+    // A post the customer shared into the chat
+    return (
+      <a href={a.url} target="_blank" rel="noreferrer" className="mt-1 block rounded border border-gray-300 p-2 text-sm">
+        {a.imageUrl && (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={a.imageUrl} alt="" className="mb-1 max-h-40 rounded" />
+        )}
+        <span className="block text-xs text-gray-500">Shared {a.type === "post" ? "post" : a.type}</span>
+        {a.title && <span className="block">{a.title}</span>}
+      </a>
+    );
+  }
   return (
     <a href={a.url} target="_blank" rel="noreferrer" className="mt-1 block underline">
       [{a.type}]
@@ -153,6 +166,9 @@ export default function Inbox() {
                       The AI could not answer the last message (often the Gemini quota ran out). The customer was told
                       the team will reply. Please answer them; the bot tries again on their next message.
                     </div>
+                  ) : null}
+                  {selected.needsHuman && selected.handoffReason ? (
+                    <div className="text-xs text-red-700">Bot&apos;s note: {selected.handoffReason}</div>
                   ) : null}
                   {selected.botStoppedOffTopic ? (
                     <div className="text-xs text-gray-500">
