@@ -92,6 +92,12 @@ whole story, so there is nothing to compare or choose.
   (`[hook] | [person or theme] | শিক্ষণীয় ইসলামিক গল্প | দ্বীনের দাওয়াত`).
 - **scene**: the picture in English, keeping the text area dark and empty, with
   the same safety, niqab, clothing and Prophets rules as the story images.
+- **description** and **hashtags**: a Bengali YouTube description (a hook that
+  doesn't give away the ending, the lesson, and a question that invites
+  comments) and 3–5 hashtags. "Copy description" (`youtubeDescription`) adds the
+  fixed subscribe line (`DESCRIPTION_FOOTER`) and always includes
+  `#দ্বীনের_দাওয়াত`. Thumbnails saved before this field existed show no
+  description; "Try again" makes one.
 
 The page builds the final prompt itself (`thumbnailPrompt`): the current style,
 the shape, the scene, then the exact Bengali text in quotes, drawn large in
@@ -104,8 +110,8 @@ prompt at once.
 for a clearly different moment and text (temperature 0.9). The thumbnail is
 saved with the rest of the text work and cleared by "Start over" or a fresh
 split. Without a Gemini key, the page offers a "Copy request for ChatGPT" button
-and reads back its four-line answer (`KIND:`, `TEXT:`, `TITLE:`, `SCENE:`,
-`parseThumbnailAnswer`).
+and reads back its answer (`KIND:`, `TEXT:`, `TITLE:`, `SCENE:`, `HASHTAGS:`,
+then `DESCRIPTION:` running to the end; `parseThumbnailAnswer`).
 
 ## Voice
 

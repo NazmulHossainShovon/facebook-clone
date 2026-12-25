@@ -7,7 +7,8 @@ import { isOrientation } from '@/lib/logo';
 export const maxDuration = 60;
 
 // Reads the whole story and returns one thumbnail: the kind of picture, the
-// Bengali text to draw on it, a YouTube title and the picture description.
+// Bengali text to draw on it, the picture description, and a YouTube title,
+// description and hashtags.
 // The browser turns that into the final image prompt (see thumbnailPrompt).
 export async function POST(req: Request) {
   if (!isSignedIn(req)) return notSignedIn();
@@ -30,6 +31,16 @@ export async function POST(req: Request) {
   if (!isThumbnail(result.value) || !result.value.text.trim() || !result.value.scene.trim()) {
     return NextResponse.json({ error: { message: 'Gemini returned an unexpected answer; try again' } }, { status: 502 });
   }
-  const { kind, text, title, scene } = result.value;
-  return NextResponse.json({ thumbnail: { kind, text: text.trim(), title: title.trim(), scene: scene.trim() }, model: GEMINI_MODEL });
+  const { kind, text, title, scene, description = '', hashtags = '' } = result.value;
+  return NextResponse.json({
+    thumbnail: {
+      kind,
+      text: text.trim(),
+      title: title.trim(),
+      scene: scene.trim(),
+      description: description.trim(),
+      hashtags: hashtags.trim(),
+    },
+    model: GEMINI_MODEL,
+  });
 }

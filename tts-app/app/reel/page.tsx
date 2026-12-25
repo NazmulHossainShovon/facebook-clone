@@ -33,6 +33,7 @@ import {
   THUMBNAIL_KINDS,
   thumbnailPrompt,
   withStyle,
+  youtubeDescription,
   type Thumbnail,
 } from '@/lib/prompts';
 import {
@@ -815,8 +816,8 @@ export default function ReelMaker() {
                   <textarea
                     value={pastedThumb}
                     onChange={(e) => setPastedThumb(e.target.value)}
-                    rows={4}
-                    placeholder={'KIND: ...\nTEXT: ...\nTITLE: ...\nSCENE: ...'}
+                    rows={6}
+                    placeholder={'KIND: ...\nTEXT: ...\nTITLE: ...\nSCENE: ...\nHASHTAGS: ...\nDESCRIPTION: ...'}
                     className={field}
                   />
                   <button onClick={applyPastedThumb} disabled={!pastedThumb.trim()} className={btnPrimary}>
@@ -860,6 +861,20 @@ export default function ReelMaker() {
                         </button>
                       </div>
                       <p className="rounded-lg bg-slate-950/80 border border-slate-800 p-3 text-slate-100">{thumbnail.title}</p>
+                    </div>
+                  )}
+                  {thumbnail.description && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300">YouTube description</span>
+                        <button onClick={() => copy(youtubeDescription(thumbnail), 'thumb-desc')} className={btnGhost}>
+                          {copied === 'thumb-desc' ? <Check className="w-4 h-4" /> : <ClipboardCopy className="w-4 h-4" />}
+                          Copy description
+                        </button>
+                      </div>
+                      <p className="whitespace-pre-wrap rounded-lg bg-slate-950/80 border border-slate-800 p-3 text-slate-100">
+                        {youtubeDescription(thumbnail)}
+                      </p>
                     </div>
                   )}
                 </div>

@@ -104,7 +104,14 @@ export type Thumbnail = {
   text: string; // 2–5 Bengali words drawn on the image
   title: string; // suggested YouTube title
   scene: string; // the picture, in English, without style or text rules
+  description?: string; // YouTube description body (hook, lesson, question)
+  hashtags?: string; // 3–5 hashtags, space-separated
 };
+
+// The same closing line on every video, so the channel feels consistent.
+export const DESCRIPTION_FOOTER =
+  'প্রতি সপ্তাহে নতুন শিক্ষণীয় ইসলামিক গল্প পেতে দ্বীনের দাওয়াত চ্যানেলটি সাবস্ক্রাইব করুন এবং ভিডিওটি পরিচিতদের সাথে শেয়ার করুন।';
+const CHANNEL_TAG = '#দ্বীনের_দাওয়াত';
 
 export const THUMBNAIL_KINDS: Record<ThumbnailKind, string> = {
   face: 'Face close-up',
@@ -116,7 +123,20 @@ export const isThumbnail = (t: unknown): t is Thumbnail =>
   !!t &&
   typeof t === 'object' &&
   ['face', 'scene', 'symbol'].includes((t as Thumbnail).kind) &&
-  ['text', 'title', 'scene'].every((k) => typeof (t as Record<string, unknown>)[k] === 'string');
+  ['text', 'title', 'scene'].every((k) => typeof (t as Record<string, unknown>)[k] === 'string') &&
+  ['description', 'hashtags'].every((k) => ['string', 'undefined'].includes(typeof (t as Record<string, unknown>)[k]));
+
+// The description to paste into YouTube: the AI's text, the fixed subscribe
+// line, then the hashtags (the channel tag is always included).
+export function youtubeDescription(t: Thumbnail) {
+  const tags = (t.hashtags ?? '')
+    .split(/[\s,]+/)
+    .map((h) => h.trim())
+    .filter(Boolean)
+    .map((h) => (h.startsWith('#') ? h : `#${h}`));
+  if (!tags.includes(CHANNEL_TAG)) tags.push(CHANNEL_TAG);
+  return [t.description?.trim(), DESCRIPTION_FOOTER, tags.join(' ')].filter(Boolean).join('\n\n');
+}
 
 // Where the text goes: the left third on a 16:9 thumbnail, the upper third on
 // a 9:16 reel cover (the bottom of a reel is covered by buttons and captions).
@@ -149,7 +169,11 @@ export function buildThumbnailInstruction(
     '',
     'Step 4. Write a YouTube title in Bengali in this pattern: "[emotional hook] | [person or theme] | শিক্ষণীয় ইসলামিক গল্প | দ্বীনের দাওয়াত". Use "ইসলামিক কাহিনী" instead of "শিক্ষণীয় ইসলামিক গল্প" for history and biography. Put the most important words first. No emoji, and no "|" at the end.',
     '',
-    'Step 5. Describe the picture in English, 2–4 sentences:',
+    'Step 5. Write a YouTube description in Bengali, in three short paragraphs separated by a blank line: (1) 2–3 sentences that pull the viewer into the story without giving away the ending; (2) one sentence with the lesson of the story; (3) one question to the viewers that invites a comment, such as "আপনি হলে কী করতেন? কমেন্টে জানান।". Write (সা.) after the Prophet\'s name and (রা.) after a Companion\'s name. No links, no emoji, no hashtags here, and no subscribe line (the app adds those).',
+    '',
+    'Step 6. Write 3–5 Bengali hashtags for the story, separated by spaces, with underscores instead of spaces inside a hashtag (for example "#ইসলামিক_গল্প #শিক্ষণীয়_গল্প"). The app adds the channel\'s own hashtag itself.',
+    '',
+    'Step 7. Describe the picture in English, 2–4 sentences:',
     '- One clear main subject, big in the frame, with strong side lighting, a dark smoky background with glowing warm highlights, very high contrast and rich colours.',
     `- Keep ${textArea(orientation)} dark, simple and empty: the text goes there. The main subject fills the rest.`,
     '- Name the era and place, and describe matching clothes and buildings. Nothing modern unless the story is set today.',
@@ -168,8 +192,8 @@ export function buildThumbnailInstruction(
       : []),
     '',
     forChat
-      ? 'Answer in exactly four lines, nothing else:\nKIND: face, scene or symbol\nTEXT: the Bengali thumbnail text\nTITLE: the Bengali YouTube title\nSCENE: the English picture description'
-      : 'Answer as JSON with the fields kind, text, title and scene.',
+      ? 'Answer in exactly this format, nothing else (the description comes last and may take several lines):\nKIND: face, scene or symbol\nTEXT: the Bengali thumbnail text\nTITLE: the Bengali YouTube title\nSCENE: the English picture description, on one line\nHASHTAGS: the hashtags\nDESCRIPTION: the Bengali YouTube description'
+      : 'Answer as JSON with the fields kind, text, title, scene, description and hashtags.',
     '',
     'Story:',
     story,
@@ -183,9 +207,11 @@ export const THUMBNAIL_SCHEMA = {
     text: { type: 'STRING' },
     title: { type: 'STRING' },
     scene: { type: 'STRING' },
+    description: { type: 'STRING' },
+    hashtags: { type: 'STRING' },
   },
-  required: ['kind', 'text', 'title', 'scene'],
-  propertyOrdering: ['kind', 'text', 'title', 'scene'],
+  required: ['kind', 'text', 'title', 'scene', 'description', 'hashtags'],
+  propertyOrdering: ['kind', 'text', 'title', 'description', 'hashtags', 'scene'],
 };
 
 // The full prompt for the image generator: style, shape, picture, then the
@@ -207,12 +233,20 @@ export function thumbnailPrompt(t: Thumbnail, style: string, orientation: Orient
     .join(' ');
 }
 
-// Reads the four-line answer pasted back from a chatbot.
+// Reads the answer pasted back from a chatbot (DESCRIPTION runs to the end).
 export function parseThumbnailAnswer(answer: string): Thumbnail | null {
   const get = (label: string) =>
     answer.match(new RegExp(`^\\s*(?:\\*\\*)?${label}(?:\\*\\*)?\\s*:\\s*(.+)$`, 'im'))?.[1].replace(/\*\*/g, '').trim() ?? '';
   const kind = get('KIND').toLowerCase().replace(/[^a-z]/g, '');
-  const t = { kind, text: get('TEXT').replace(/^["“]|["”]$/g, ''), title: get('TITLE'), scene: get('SCENE') };
+  const description = answer.split(/^\s*(?:\*\*)?DESCRIPTION(?:\*\*)?\s*:\s*/im)[1]?.trim() ?? '';
+  const t = {
+    kind,
+    text: get('TEXT').replace(/^["“]|["”]$/g, ''),
+    title: get('TITLE'),
+    scene: get('SCENE'),
+    description,
+    hashtags: get('HASHTAGS'),
+  };
   if (!t.scene || !t.text) return null;
   return { ...t, kind: (['face', 'scene', 'symbol'].includes(kind) ? kind : 'scene') as ThumbnailKind };
 }
