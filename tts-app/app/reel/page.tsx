@@ -37,14 +37,6 @@ import {
   type Thumbnail,
 } from '@/lib/prompts';
 import {
-  DEFAULT_VOICE_NAME,
-  DEFAULT_VOICE_PROMPT,
-  OLD_DEFAULT_VOICE_NAMES,
-  OLD_DEFAULT_VOICE_PROMPTS,
-  STORYTELLER_VOICES,
-  VOICE_PROMPTS,
-} from '@/lib/voice';
-import {
   clampSettings,
   defaultLogoSettings,
   isOrientation,
@@ -105,20 +97,6 @@ interface VideoResult {
   orientation: Orientation;
 }
 
-interface VoiceSettings {
-  prompt: string;
-  voiceName: string;
-  languageCode: string;
-  speakingRate: number;
-}
-
-const DEFAULT_VOICE: VoiceSettings = {
-  prompt: DEFAULT_VOICE_PROMPT,
-  voiceName: DEFAULT_VOICE_NAME,
-  languageCode: 'bn-bd',
-  speakingRate: 1,
-};
-
 const newId = () => Math.random().toString(36).slice(2, 10);
 
 function base64ToBlob(b64: string, type: string) {
@@ -147,7 +125,6 @@ export default function ReelMaker() {
   const [cards, setCards] = useState<Card[]>([]);
   const [style, setStyle] = useState(DEFAULT_STYLE);
   // Kept as typed text so the box can be cleared while editing; clamped on use.
-  const [voice, setVoice] = useState<VoiceSettings>(DEFAULT_VOICE);
   const [showSettings, setShowSettings] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
@@ -194,11 +171,6 @@ export default function ReelMaker() {
         /* eslint-disable react-hooks/set-state-in-effect */
         setScript(saved.script ?? '');
         setStyle(!saved.style || OLD_DEFAULT_STYLES.includes(saved.style) ? DEFAULT_STYLE : saved.style);
-        // Settings still on the old defaults switch to the storyteller ones.
-        const savedVoice = { ...DEFAULT_VOICE, ...saved.voice };
-        if (OLD_DEFAULT_VOICE_PROMPTS.includes(savedVoice.prompt)) savedVoice.prompt = DEFAULT_VOICE_PROMPT;
-        if (OLD_DEFAULT_VOICE_NAMES.includes(savedVoice.voiceName)) savedVoice.voiceName = DEFAULT_VOICE_NAME;
-        setVoice(savedVoice);
         setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
         if (isOrientation(saved.orientation)) setOrientation(saved.orientation);
         if (isThumbnail(saved.thumbnail)) setThumbnail(saved.thumbnail);
@@ -224,13 +196,12 @@ export default function ReelMaker() {
       JSON.stringify({
         script,
         style,
-        voice,
         orientation,
         cards: cards.map(({ text, prompt }) => ({ text, prompt })),
         thumbnail,
       }),
     );
-  }, [loaded, script, style, voice, orientation, cards, thumbnail]);
+  }, [loaded, script, style, orientation, cards, thumbnail]);
 
   // Learn the logo's shape whenever it changes (also after a refresh).
   useEffect(() => {
@@ -415,11 +386,8 @@ export default function ReelMaker() {
       const res = await fetch('/api/synthesize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioConfig: { audioEncoding: 'LINEAR16', pitch: 0, speakingRate: Number(voice.speakingRate) },
-          input: { prompt: voice.prompt, text: card.text },
-          voice: { languageCode: voice.languageCode, modelName: 'gemini-3.1-flash-tts-preview', name: voice.voiceName },
-        }),
+        // The narrator voice is fixed on the server (lib/voice.ts).
+        body: JSON.stringify({ audioConfig: { audioEncoding: 'LINEAR16' }, input: { text: card.text } }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message ?? 'Voice failed');
@@ -673,63 +641,9 @@ export default function ReelMaker() {
                 <span className="text-xs text-slate-400">Image style (used for every image prompt)</span>
                 <input value={style} onChange={(e) => setStyle(e.target.value)} className={field} />
               </label>
-              <label className="space-y-1 sm:col-span-2">
-                <span className="text-xs text-slate-400">Voice tone instruction</span>
-                <textarea
-                  value={voice.prompt}
-                  onChange={(e) => setVoice({ ...voice, prompt: e.target.value })}
-                  rows={6}
-                  className={field}
-                />
-                <span className="flex flex-wrap gap-2 pt-1">
-                  {Object.values(VOICE_PROMPTS).map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      onClick={() => setVoice({ ...voice, prompt: p.prompt })}
-                      className={voice.prompt === p.prompt ? btnPrimary : btnGhost}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </span>
-              </label>
-              <label className="space-y-1">
-                <span className="text-xs text-slate-400">Voice name</span>
-                <input
-                  value={voice.voiceName}
-                  onChange={(e) => setVoice({ ...voice, voiceName: e.target.value })}
-                  list="storyteller-voices"
-                  className={field}
-                />
-                <datalist id="storyteller-voices">
-                  {STORYTELLER_VOICES.map((v) => (
-                    <option key={v.name} value={v.name}>
-                      {v.note}
-                    </option>
-                  ))}
-                </datalist>
-              </label>
-              <label className="space-y-1">
-                <span className="text-xs text-slate-400">Language code</span>
-                <input
-                  value={voice.languageCode}
-                  onChange={(e) => setVoice({ ...voice, languageCode: e.target.value })}
-                  className={field}
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-xs text-slate-400">Speaking rate ({voice.speakingRate})</span>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={2}
-                  step={0.05}
-                  value={voice.speakingRate}
-                  onChange={(e) => setVoice({ ...voice, speakingRate: Number(e.target.value) })}
-                  className="w-full"
-                />
-              </label>
+              <p className="text-xs text-slate-500 sm:col-span-2">
+                Voice: fixed documentary narrator (Charon). It is set in the app&apos;s code, not here.
+              </p>
             </div>
           )}
         </section>
