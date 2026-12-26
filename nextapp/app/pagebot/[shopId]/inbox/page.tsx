@@ -21,6 +21,9 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
   }
   if (a.type === "video") return <video src={a.url} controls className="mt-1 max-h-48 rounded" />;
   if (a.type === "audio") return <audio src={a.url} controls className="mt-1" />;
+  if (a.type === "link" && !a.title) {
+    return <span className="mt-1 block text-xs text-gray-500">Opened from a link marked “{a.ref}”</span>;
+  }
   if (a.title || a.imageUrl) {
     // A post the customer shared into the chat
     return (
@@ -29,7 +32,9 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
           // eslint-disable-next-line @next/next/no-img-element
           <img src={a.imageUrl} alt="" className="mb-1 max-h-40 rounded" />
         )}
-        <span className="block text-xs text-gray-500">Shared {a.type === "post" ? "post" : a.type}</span>
+        <span className="block text-xs text-gray-500">
+          {a.type === "ad" ? "Came from the shop's ad" : a.type === "link" ? "Opened from the shop's link" : `Shared ${a.type}`}
+        </span>
         {a.title && <span className="block">{a.title}</span>}
       </a>
     );
@@ -146,6 +151,11 @@ export default function Inbox() {
                     <span className="flex-none rounded bg-yellow-100 px-1.5 text-xs text-yellow-800">bot paused</span>
                   ) : null}
                 </div>
+                {c.lastReferral ? (
+                  <div className="truncate text-[11px] text-blue-700">
+                    {c.lastReferral.type === "ad" ? "From ad" : "From link"}: {c.lastReferral.title || "—"}
+                  </div>
+                ) : null}
                 <div className="truncate text-xs text-gray-500">{c.lastMessagePreview}</div>
                 <div className="text-[10px] text-gray-400">{new Date(c.lastMessageAt).toLocaleString()}</div>
               </button>

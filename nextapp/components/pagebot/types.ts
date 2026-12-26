@@ -39,6 +39,8 @@ export type Conversation = {
   aiFailed?: boolean;
   /** Paused because the owner replied: the customer's next message after this time turns the bot back on. */
   autoResumeAt?: string | null;
+  /** The latest ad or m.me link the customer opened the chat from. */
+  lastReferral?: { type: string; title?: string; at: string } | null;
   lastMessageAt: string;
   lastMessagePreview: string;
 };
@@ -48,7 +50,7 @@ export type Message = {
   role: "customer" | "bot" | "owner";
   text: string;
   /** title / imageUrl: a shared Facebook post's caption and (when readable) photo. */
-  attachments: { type: string; url: string; title?: string; imageUrl?: string }[];
+  attachments: { type: string; url: string; title?: string; imageUrl?: string; ref?: string }[];
   createdAt: string;
 };
 

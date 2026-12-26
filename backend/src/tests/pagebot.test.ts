@@ -1641,3 +1641,64 @@ describe("the bot comes back after the owner goes quiet", () => {
     }
   });
 });
+
+describe("customers who come from an ad or an m.me link", () => {
+  const PAGE = "2121212121";
+  let productId: string;
+  const history = () => mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[];
+  const event = (psid: string, extra: any) => enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, ...extra } as any);
+  const chat = (psid: string) => PagebotConversation.findOne({ psid });
+
+  beforeAll(async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Referral Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
+    productId = String(
+      (await PagebotProduct.create({ shopId: shop._id, name: "Mesh Sleeve Black Dress", price: 1550, sizes: ["M", "L"], stock: 4, imageUrls: ["http://127.0.0.1:8333/fb/mesh.jpg"] }))._id
+    );
+  });
+  beforeEach(() => {
+    jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("jpeg"), headers: { "content-type": "image/jpeg" } } as any);
+    mockedAi.generateReply.mockResolvedValue({ reply: "৳1550 আপু", handoff: false });
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("gives the AI the ad's title and photo with the first message", async () => {
+    await event("ref-ad", {
+      message: { mid: "ref-ad-1", text: "Is this available?" },
+      referral: { source: "ADS", type: "OPEN_THREAD", ad_id: "6045246247433", ads_context_data: { ad_title: "Mesh Sleeve Black Dress, M/L/XL", photo_url: "https://scontent.xx.fbcdn.net/ad.jpg" } },
+    });
+    const turn = history().at(-1)!;
+    expect(turn.text).toBe('[came from the shop\'s ad: "Mesh Sleeve Black Dress, M/L/XL", its photo is attached] Is this available?');
+    expect(turn.media).toHaveLength(1);
+    expect((await PagebotMessage.findOne({ mid: "ref-ad-1" }))!.attachments[0]).toMatchObject({ type: "ad", adId: "6045246247433" });
+    expect((await chat("ref-ad"))?.lastReferral).toMatchObject({ type: "ad", title: "Mesh Sleeve Black Dress, M/L/XL" });
+  });
+
+  it("keeps an m.me product link opened without typing for the customer's next message", async () => {
+    await event("ref-link", { referral: { source: "SHORTLINK", type: "OPEN_THREAD", ref: `p_${productId}` } });
+    expect(mockedAi.generateReply).not.toHaveBeenCalled();
+    expect((await chat("ref-link"))?.pendingReferral).toMatchObject({ type: "link", title: "Mesh Sleeve Black Dress" });
+
+    await event("ref-link", { message: { mid: "ref-link-1", text: "eta koto?" } });
+    const turn = history().at(-1)!;
+    expect(turn.text).toBe('[opened the chat from the shop\'s link for: "Mesh Sleeve Black Dress", its photo is attached] eta koto?');
+    expect(turn.media).toHaveLength(1);
+    expect((await chat("ref-link"))?.pendingReferral).toBeNull();
+
+    // Only that message carries it
+    await event("ref-link", { message: { mid: "ref-link-2", text: "M size" } });
+    expect(history().at(-1)!.text).toBe("M size");
+  });
+
+  it("passes on a link ref that is not one of our product links", async () => {
+    await event("ref-other", { message: { mid: "ref-other-1", text: "hi", referral: { source: "SHORTLINK", ref: "winter-sale" } } });
+    expect(history().at(-1)!.text).toBe('[opened the chat from a link marked "winter-sale"] hi');
+  });
+
+  it("attaches a referral that comes with the Get Started button", async () => {
+    await event("ref-start", { postback: { title: "Get Started", payload: "GET_STARTED", mid: "ref-start-1", referral: { source: "SHORTLINK", ref: `p_${productId}` } } });
+    expect(history().at(-1)!.text).toBe('[opened the chat from the shop\'s link for: "Mesh Sleeve Black Dress", its photo is attached] Get Started');
+  });
+});

@@ -31,6 +31,10 @@ export interface IPagebotConversation extends Document {
    * the bot back on. Every owner reply moves it later. Not set for a manual pause or an off-topic stop.
    */
   autoResumeAt?: Date | null;
+  /** Where the customer opened the chat from (an ad or an m.me link), waiting for their next message. */
+  pendingReferral?: IPagebotAttachment | null;
+  /** The latest ad or link the customer came from, for the Inbox label. */
+  lastReferral?: { type: string; title?: string; at: Date } | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -51,6 +55,8 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     botStoppedOffTopic: { type: Boolean, default: false },
     aiFailed: { type: Boolean, default: false },
     autoResumeAt: { type: Date, default: null },
+    pendingReferral: { type: Schema.Types.Mixed, default: null },
+    lastReferral: { type: Schema.Types.Mixed, default: null },
   },
   { timestamps: true }
 );
@@ -69,8 +75,11 @@ export interface IPagebotAttachment {
   url: string;
   /** A shared post's caption, as Facebook sends it. */
   title?: string;
-  /** A shared post's photo, when our Page token may read the post (needs pages_read_engagement). */
+  /** A shared post's photo (needs pages_read_engagement), an ad's photo, or a linked product's photo. */
   imageUrl?: string;
+  /** type "ad" / "link" (where the customer opened the chat from): the ad's id, or the link's ref=... */
+  adId?: string;
+  ref?: string;
 }
 
 export interface IPagebotMessage extends Document {
@@ -89,16 +98,25 @@ export interface IPagebotMessage extends Document {
   createdAt: Date;
 }
 
+const attachmentSchema = new Schema<IPagebotAttachment>(
+  {
+    type: { type: String },
+    url: { type: String },
+    title: { type: String },
+    imageUrl: { type: String },
+    adId: { type: String },
+    ref: { type: String },
+  },
+  { _id: false }
+);
+
 const pagebotMessageSchema = new Schema<IPagebotMessage>(
   {
     shopId: { type: Schema.Types.ObjectId, required: true, index: true },
     conversationId: { type: Schema.Types.ObjectId, required: true },
     role: { type: String, enum: ["customer", "bot", "owner"], required: true },
     text: { type: String, default: "" },
-    attachments: {
-      type: [{ type: { type: String }, url: { type: String }, title: { type: String }, imageUrl: { type: String }, _id: false }],
-      default: [],
-    },
+    attachments: { type: [attachmentSchema], default: [] },
     mid: { type: String, index: { unique: true, sparse: true } },
     replyToMid: { type: String },
     appId: { type: String },

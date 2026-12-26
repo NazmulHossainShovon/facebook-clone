@@ -18,6 +18,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox. The bot's own messages are told apart by our app id, and apps listed as automatic don't pause it (see "Who sent a Page message"). The pause ends by itself once the owner has been quiet for 6 hours and the customer writes again (see "When the bot comes back after an owner reply").
+* **Ads and product links**: A customer who opens the chat from a click-to-Messenger ad or from a product's m.me link (Products → "Copy Messenger link") is understood: "eta koto?" is about that ad's or link's product (see "Ads and m.me links").
 * **Survives restarts**: Chats a backend restart left unanswered are answered when the server starts (see "After a restart").
 * **Dead Page token warning**: When Facebook stops accepting the Page token, the dashboard shows "Page needs reconnecting" (see "When the Page token stops working").
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
@@ -221,6 +222,29 @@ Added 2026-12-24, from a real share on the test Page. Customers often tap **Send
 * Other shared types (`share`, `fallback`, `ig_reel`, …) are handled the same way: any attachment that is not image/video/audio/file is treated as a shared link with its caption.
 * Inbox: a shared post shows as a small card with its caption (and photo when we have it).
 
+### Ads and m.me links
+
+Facebook tells us where a customer opened the chat from (a "referral", webhook field `messaging_referrals`):
+
+* **Click-to-Messenger ad**: `source: "ADS"`, `ad_id`, and `ads_context_data` with `ad_title`, `photo_url` (the picture they tapped) and sometimes `post_id`.
+* **m.me link**: `source: "SHORTLINK"` and `ref`, from a link like `https://m.me/<pageId>?ref=...`. Products → **Copy Messenger link** makes `?ref=p_<productId>` for each product, to put under a post, in an ad, the Page bio or WhatsApp.
+
+It arrives in three ways, and all are handled (`event.referral`, `message.referral`, `postback.referral`): with the customer's first message (usual for ads: "Is this available?"), alone when an existing chat is opened from an ad or link without typing (`messaging_referrals`), or with the Get Started button in a new chat.
+
+`referralAttachment` turns it into an attachment, like a shared post, so photo matching and photo memory work unchanged:
+
+| Came from | Attachment | The AI reads |
+|---|---|---|
+| An ad | `type: "ad"`, `title` = ad title, `imageUrl` = ad photo (or the post's photo, which needs `pages_read_engagement`), `adId` | `[came from the shop's ad: "…", its photo is attached]` |
+| Our product link (`p_<id>` of a product in this shop) | `type: "link"`, `title` = product name, `imageUrl` = its first photo, `ref` | `[opened the chat from the shop's link for: "…", its photo is attached]` |
+| Any other link ref | `type: "link"`, `ref` | `[opened the chat from a link marked "…"]` |
+
+* A referral without a message is kept on the conversation (`pendingReferral`) and put on the customer's next message; the bot doesn't answer until they write.
+* The conversation keeps `lastReferral`, shown in the Inbox list as "From ad: …" / "From link: …"; the message shows a card.
+* Connecting a Page now subscribes `messaging_referrals` too. A Page connected earlier needs reconnecting (the test Page was re-subscribed on 2026-12-26), and the Meta app's webhook must have the `messaging_referrals` field ticked **first**: subscribing the Page before that silently left the field out (seen on the test Page).
+* Real ads cost money, so the ad path is only covered by unit tests built from Meta's documented payload.
+* **Tested on real Messenger (2026-12-26)**: opening `m.me/<pageId>?ref=p_<Pearl Button Black Dress id>` sent a `messaging_referrals` event (`source: "SHORTLINK"`, `type: "OPEN_THREAD"`, our `ref`) and Messenger showed "You have entered this conversation by following a link". The customer then typed only "eta koto?" and the bot answered "Pearl Button Black Dress এর দাম ৳1650। M, L, XL সাইজ আছে আপু।", then "L size ache?" → "হ্যাঁ আপু, … L সাইজ আছে". On a narrow window messenger.com hides the chat, so the message was typed on facebook.com/messages; the saved referral waited for it. The first answer hit an unexplained one-off "event failed: Error" (the log now prints the whole error); restart recovery answered it when the backend restarted.
+
 ### Replies to one message
 
 Added 2026-12-24. A customer can long-press a message and reply to it ("2 number ta", "eta koto?" on an old photo). Facebook sends `message.reply_to.mid`; we save it as `replyToMid`.
@@ -356,7 +380,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 1. Go to developers.facebook.com → **Create app** → type **Business**.
 2. Add the **Messenger** product.
 3. Expose the backend over public HTTPS, e.g. `cloudflared tunnel --url http://localhost:4000` or `ngrok http 4000`.
-4. Messenger → **Webhooks**: callback URL `https://<tunnel>/api/pagebot/webhook`, verify token = `PAGEBOT_VERIFY_TOKEN`. Subscribe to `messages`, `messaging_postbacks`, `message_echoes`.
+4. Messenger → **Webhooks**: callback URL `https://<tunnel>/api/pagebot/webhook`, verify token = `PAGEBOT_VERIFY_TOKEN`. Subscribe to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`.
 5. Messenger → **Access tokens**: add the Page (you need full control of the Page) and **Generate token**. Copy the Page ID and token.
 6. In PageBot → shop → **Facebook Page**, paste the Page ID and token → **Connect Page**. This also subscribes the Page to the app.
 7. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
