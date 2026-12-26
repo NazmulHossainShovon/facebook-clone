@@ -4,8 +4,6 @@ import path from 'node:path';
 import ffmpegPath from 'ffmpeg-static';
 import { frameSize, type LogoPlacement, type Orientation } from '@/lib/logo';
 
-const FPS = 30;
-
 export interface Scene {
   imagePath: string;
   audioPath: string;
@@ -71,8 +69,15 @@ async function makeFrame(imagePath: string, outPath: string, orientation: Orient
 export interface BuildResult {
   outputPath: string;
   durations: number[];
-  timings: { framesMs: number; clipsMs: number; joinMs: number };
+  timings: { framesMs: number; encodeMs: number };
 }
+
+// Each image is repeated about once a second (never more often), instead of
+// 30 times a second. The picture looks the same, but there are ~40x fewer
+// frames to encode: a 116-scene, 22-minute video takes seconds instead of
+// minutes, which keeps long stories inside Vercel's 300-second limit.
+// Scene changes still land exactly where each voice ends.
+const MAX_HOLD_SECONDS = 1;
 
 // Builds one MP4 where each image stays on screen exactly as long as its audio.
 // Works one scene at a time so memory stays low (Vercel free plan: 2 GB).
@@ -93,34 +98,22 @@ export async function buildVideo(
   }
   const t1 = Date.now();
 
-  // 1) One silent video clip per scene. Frame counts come from the running
-  //    total of audio time, so rounding never adds up into drift.
-  const listPath = path.join(workDir, 'clips.txt');
-  const clipLines: string[] = [];
-  let elapsed = 0;
+  // The picture track: a list of "show this frame for N seconds" lines
+  // (ffmpeg's concat format). Long scenes are cut into ~1-second pieces of
+  // the same frame, so players and seeking get a regular stream of frames.
+  const lines: string[] = [];
   for (let i = 0; i < scenes.length; i++) {
-    const startFrame = Math.round(elapsed * FPS);
-    elapsed += durations[i];
-    const frameCount = Math.max(1, Math.round(elapsed * FPS) - startFrame);
-    const clipPath = path.join(workDir, `clip-${i}.mp4`);
-    // Decode the image once and repeat that frame with the loop filter.
-    // (Looping the input instead re-decodes the JPEG for every frame, which
-    // made 40+ scene videos run past Vercel's 5 minute limit.)
-    await runFfmpeg([
-      '-framerate', String(FPS), '-i', frames[i],
-      '-vf', `format=yuv420p,loop=loop=${frameCount - 1}:size=1:start=0`,
-      '-frames:v', String(frameCount),
-      '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-crf', '23',
-      '-r', String(FPS),
-      clipPath,
-    ]);
-    clipLines.push(`file '${clipPath}'`);
+    const pieces = Math.max(1, Math.ceil(durations[i] / MAX_HOLD_SECONDS));
+    for (let k = 0; k < pieces; k++) {
+      lines.push(`file '${frames[i]}'`, `duration ${(durations[i] / pieces).toFixed(6)}`);
+    }
   }
-  await fs.writeFile(listPath, clipLines.join('\n'));
-  const t2 = Date.now();
+  // The concat format ignores the last duration unless the file is repeated.
+  lines.push(`file '${frames.at(-1)}'`);
+  const listPath = path.join(workDir, 'frames.txt');
+  await fs.writeFile(listPath, lines.join('\n'));
 
-  // 2) Join the clips without re-encoding, and lay the voices end to end
-  //    as one audio track.
+  // One ffmpeg run: the picture track plus all voices joined, in one MP4.
   const args = ['-f', 'concat', '-safe', '0', '-i', listPath];
   scenes.forEach((scene) => args.push('-i', scene.audioPath));
   const n = scenes.length;
@@ -135,14 +128,16 @@ export async function buildVideo(
   args.push(
     '-filter_complex', filter,
     '-map', '0:v', '-map', '[a]',
-    '-c:v', 'copy',
+    '-fps_mode', 'vfr', '-video_track_timescale', '90000',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-crf', '26',
+    '-pix_fmt', 'yuv420p', '-g', '60',
     '-c:a', 'aac', '-b:a', '128k',
     '-movflags', '+faststart',
     outputPath,
   );
   await runFfmpeg(args);
-  const t3 = Date.now();
+  const t2 = Date.now();
 
   await fs.access(outputPath);
-  return { outputPath, durations, timings: { framesMs: t1 - t0, clipsMs: t2 - t1, joinMs: t3 - t2 } };
+  return { outputPath, durations, timings: { framesMs: t1 - t0, encodeMs: t2 - t1 } };
 }

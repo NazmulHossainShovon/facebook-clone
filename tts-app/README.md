@@ -32,11 +32,49 @@ choice is saved on her phone. It's used everywhere:
 Prompts written for one shape don't change when she switches; she taps
 "Write image prompts" again.
 
+## Building the video
+
+`app/api/render/route.ts` downloads the images and voices from Vercel Blob,
+and `lib/video.ts` builds the MP4 with ffmpeg, all inside Vercel's 300-second
+limit (free plan, about 1 CPU and 2 GB).
+
+Each image is a still, so the video does not use 30 frames a second. Each
+picture is repeated about once a second (`MAX_HOLD_SECONDS`) for exactly as
+long as its voice, and the picture track and all voices are joined in one
+ffmpeg run. It looks the same as a 30 fps video, and scene changes land in
+the same place.
+
+Measured locally with 1 CPU and 2 GB (like Vercel), for 116 scenes and 21.6
+minutes of voice (2026-12-26):
+
+| Build | Time | File |
+|---|---|---|
+| Before: 30 fps, one clip per scene, then joined | 194 s | 65 MB |
+| Now: one frame per second, one ffmpeg run | 52 s | 68 MB |
+
+Quality setting is CRF 26: at this low frame rate the encoder gives each
+frame more detail, so pictures stay closer to the original than the old CRF
+23 at 30 fps.
+
+The route accepts up to 200 scenes (`MAX_SCENES`, was 100) and downloads 16
+files at a time, so memory stays well under the 2 GB limit.
+
 ## Reel Maker image prompts
 
 "Write image prompts" sends each voice card's text to Gemini
 (`app/api/image-prompts/route.ts`), which writes one English image prompt per card.
-The instruction lives in `lib/prompts.ts`:
+The instruction lives in `lib/prompts.ts`.
+
+Long scripts (more than 25 cards, up to 400) are split into batches of 25
+(`PROMPT_BATCH_SIZE`) that go to Gemini at the same time. Each batch still sees
+the whole narration. First, one quick call writes a "look sheet": one fixed
+description per recurring person and place, which every batch copies word for
+word, so the characters look the same across batches. A 116-card script takes
+about 20–30 seconds. (Before, the route refused more than 100 cards and the
+error only showed at the bottom of the page; it now also shows under the
+button.)
+
+The rules:
 
 - Default style (`DEFAULT_STYLE`): cinematic semi-realistic digital painting, like
   concept art for a historical epic film: dramatic directional light, haze and

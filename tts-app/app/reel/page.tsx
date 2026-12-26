@@ -145,6 +145,9 @@ export default function ReelMaker() {
       return next;
     });
   const [error, setError] = useState<string | null>(null);
+  // Shown next to the button too: the main error line is at the bottom of a
+  // long page.
+  const [promptsError, setPromptsError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
   const cardsRef = useRef(cards);
@@ -311,22 +314,26 @@ export default function ReelMaker() {
   const writePrompts = async () => {
     setPromptsBusy(true);
     setError(null);
+    setPromptsError(null);
     try {
       const res = await fetch('/api/image-prompts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ parts: cards.map((c) => c.text), style, orientation }),
       });
-      const data = await res.json();
+      // A server timeout returns a plain-text page, not JSON.
+      const data = await res.json().catch(() => ({}));
       if (res.status === 501 && data.error?.code === 'NO_KEY') {
         setManualPrompts(true);
         return;
       }
-      if (!res.ok) throw new Error(data.error?.message ?? 'Could not write prompts');
+      if (!res.ok) throw new Error(data.error?.message ?? `Could not write prompts (${res.status}); try again`);
       const prompts: string[] = data.prompts;
       setCards((cs) => cs.map((c, i) => ({ ...c, prompt: prompts[i] || c.prompt })));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      setError(message);
+      setPromptsError(message);
     } finally {
       setPromptsBusy(false);
     }
@@ -667,6 +674,10 @@ export default function ReelMaker() {
                   Copy all prompts
                 </button>
               </div>
+              {promptsBusy && cards.length > 25 && (
+                <p className="text-xs text-slate-400">Long script: this can take up to a minute or two.</p>
+              )}
+              {promptsError && <p className="text-sm text-red-400 break-words">{promptsError}</p>}
               {manualPrompts && (
                 <div className="space-y-2 p-4 rounded-xl border border-amber-500/30 bg-amber-500/5 text-sm">
                   <p className="text-amber-200">

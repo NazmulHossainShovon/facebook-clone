@@ -18,6 +18,26 @@ interface RenderItem {
 
 const BLOB_HOST = '.blob.vercel-storage.com';
 
+// A 116-scene, 22-minute video builds in about a minute (see README).
+const MAX_SCENES = 200;
+// Downloads at once: each is held in memory until written, and the free plan
+// has 2 GB.
+const DOWNLOADS_AT_ONCE = 16;
+
+// Runs `fn` on every item, at most `limit` at a time, keeping the order.
+async function mapLimited<T, R>(list: T[], limit: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(list.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < list.length) {
+      const i = next++;
+      out[i] = await fn(list[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker));
+  return out;
+}
+
 function isBlobUrl(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   try {
@@ -45,8 +65,8 @@ export async function POST(req: Request) {
   const body = await req.json().catch(() => ({}));
   const items: RenderItem[] = Array.isArray(body.items) ? body.items : [];
 
-  if (items.length === 0 || items.length > 100) {
-    return NextResponse.json({ error: { message: 'Send between 1 and 100 items' } }, { status: 400 });
+  if (items.length === 0 || items.length > MAX_SCENES) {
+    return NextResponse.json({ error: { message: `Send between 1 and ${MAX_SCENES} items` } }, { status: 400 });
   }
   // Only fetch files from our own Blob store, never arbitrary URLs.
   if (!items.every((it) => isBlobUrl(it?.imageUrl) && isBlobUrl(it?.audioUrl))) {
@@ -67,14 +87,12 @@ export async function POST(req: Request) {
   const cleanup = deleteOldBlobs();
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'render-'));
   try {
-    const scenes = await Promise.all(
-      items.map(async (it, i) => {
-        const imagePath = path.join(workDir, `img-${i}${extOf(it.imageUrl, '.png')}`);
-        const audioPath = path.join(workDir, `aud-${i}${extOf(it.audioUrl, '.mp3')}`);
-        await Promise.all([download(it.imageUrl, imagePath), download(it.audioUrl, audioPath)]);
-        return { imagePath, audioPath };
-      }),
-    );
+    const scenes = await mapLimited(items, DOWNLOADS_AT_ONCE, async (it, i) => {
+      const imagePath = path.join(workDir, `img-${i}${extOf(it.imageUrl, '.png')}`);
+      const audioPath = path.join(workDir, `aud-${i}${extOf(it.audioUrl, '.mp3')}`);
+      await Promise.all([download(it.imageUrl, imagePath), download(it.audioUrl, audioPath)]);
+      return { imagePath, audioPath };
+    });
     let logo: FrameLogo | undefined;
     if (logoUrl && logoPlace) {
       logo = { ...logoPlace, path: path.join(workDir, `logo${extOf(logoUrl, '.png')}`) };
