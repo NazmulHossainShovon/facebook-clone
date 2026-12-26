@@ -101,9 +101,21 @@ The rules:
   abaya or jilbab with hijab, long sleeves, ankle length, black gloves, socks or
   closed shoes). No skin is visible, and it never shows the shape of the chest,
   waist, hips or other body parts.
-- Prophets and the Companions of Prophet Muhammad (peace be upon him) are never
-  drawn or named. In their place the prompt shows "a soft glowing vertical
-  elliptical light".
+- Never shown (`HIDDEN_FIGURES_RULE`): every prophet (Prophet Muhammad, peace be
+  upon him, and all earlier prophets), every angel, and every Companion: anyone,
+  man or woman, who met Prophet Muhammad and believed in him, including his
+  wives and family. No person, shadow, silhouette or body shape under cloth,
+  and no light, glow, beam, aura or shimmer standing for them; their names are
+  never written in the prompt. Instead the setting shows that they are there,
+  matched to the narration: the place, time of day and mood, plus objects that
+  hint at someone present (a staff against a wall, sandals by a door, an empty
+  cushion, footprints in the sand). Objects like these are lit like the rest of
+  the scene, with no spotlight. An angel or revelation shows only through the
+  setting (wind stirring dust, a trembling lamp flame, a night sky). Other
+  people (Pharaoh, Abu Jahl, the Quraysh, ordinary people) are shown as usual
+  and may look toward that spot. The look sheet lists these figures only as
+  "never shown", without any description. (Until 2026-12-26 a "soft glowing
+  vertical elliptical light" stood in for prophets and Companions.)
 - The style can be changed in the page's settings. Saved settings still on the
   older defaults ("photorealistic", "stylized 3D cartoon", then the plain
   "semi-realistic digital painting", listed in `OLD_DEFAULT_STYLES`) switch to
@@ -121,7 +133,8 @@ whole story, so there is nothing to compare or choose.
 `lib/prompts.ts`). Gemini answers with:
 
 - **kind**: the picture type, chosen by a fixed rule. "symbol" (an object or place,
-  or the glowing light) when the main figure is a Prophet or Companion, or the
+  or the setting with objects that hint at them, never a figure or light) when
+  the main figure is a prophet, an angel or a Companion, or the
   story is mainly a lesson; this rule always wins. "face" (an emotional close-up)
   when the story turns on one ordinary person's emotion. "scene" when it turns on
   a big event.
@@ -129,7 +142,7 @@ whole story, so there is nothing to compare or choose.
 - **title**: a Bengali YouTube title in the channel's pattern
   (`[hook] | [person or theme] | শিক্ষণীয় ইসলামিক গল্প | দ্বীনের দাওয়াত`).
 - **scene**: the picture in English, keeping the text area dark and empty, with
-  the same safety, niqab, clothing and Prophets rules as the story images.
+  the same safety, niqab, clothing and never-shown rules as the story images.
 - **description** and **hashtags**: a Bengali YouTube description (a hook that
   doesn't give away the ending, the lesson, and a question that invites
   comments) and 3–5 hashtags. "Copy description" (`youtubeDescription`) adds the
