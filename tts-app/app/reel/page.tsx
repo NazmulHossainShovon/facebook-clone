@@ -57,6 +57,10 @@ const ORIENTATION_CHOICES: { value: Orientation; label: string; hint: string }[]
   { value: 'vertical', label: 'Vertical', hint: '9:16 · Reels, Shorts, TikTok' },
   { value: 'landscape', label: 'Landscape', hint: '16:9 · YouTube, Facebook video' },
 ];
+// File types instead of "image/*": on many Android phones this opens the Files
+// app (no 100-image limit, opens on Downloads) instead of the photo picker.
+const IMAGE_TYPES = '.png,.jpg,.jpeg,.webp';
+
 const LOGO_MAX_SIDE = 512;
 
 // Shrinks a picked logo to at most LOGO_MAX_SIDE px and returns it as a PNG
@@ -425,11 +429,28 @@ export default function ReelMaker() {
     const sorted = [...files].sort(
       (a, b) => a.lastModified - b.lastModified || a.name.localeCompare(b.name, undefined, { numeric: true }),
     );
-    setCards((cs) =>
-      cs.map((c, i) => {
-        if (!sorted[i]) return c;
+    // Phone photo pickers stop at 100 images. So if some cards already have an
+    // image, this pick fills only the empty cards (pick 1–100, then the rest).
+    // When every card has an image, a new pick replaces them all from card 1.
+    setCards((cs) => {
+      const fillEmpty = cs.some((c) => c.image) && cs.some((c) => !c.image);
+      let next = 0;
+      return cs.map((c) => {
+        if (fillEmpty && c.image) return c;
+        const file = sorted[next++];
+        if (!file) return c;
         if (c.image) URL.revokeObjectURL(c.image.url);
-        return { ...c, image: { file: sorted[i], url: URL.createObjectURL(sorted[i]) } };
+        return { ...c, image: { file, url: URL.createObjectURL(file) } };
+      });
+    });
+  };
+
+  const clearImages = () => {
+    setCards((cs) =>
+      cs.map((c) => {
+        if (!c.image) return c;
+        URL.revokeObjectURL(c.image.url);
+        return { ...c, image: undefined };
       }),
     );
   };
@@ -815,12 +836,20 @@ export default function ReelMaker() {
                   {voicesBusy ? 'Making voices…' : 'Make all voices'}
                 </button>
                 <button onClick={() => imageInput.current?.click()} className={btnGhost}>
-                  <ImagePlus className="w-4 h-4" /> Pick all images
+                  <ImagePlus className="w-4 h-4" />
+                  {imageCount > 0 && imageCount < cards.length
+                    ? `Pick remaining images (${cards.length - imageCount} left)`
+                    : 'Pick all images'}
                 </button>
+                {imageCount > 0 && (
+                  <button onClick={clearImages} className={btnGhost}>
+                    <Trash2 className="w-4 h-4" /> Clear images
+                  </button>
+                )}
                 <input
                   ref={imageInput}
                   type="file"
-                  accept="image/*"
+                  accept={IMAGE_TYPES}
                   multiple
                   hidden
                   onChange={(e) => {
@@ -840,7 +869,8 @@ export default function ReelMaker() {
                 />
               </div>
               <p className="text-xs text-slate-500">
-                Images are matched in the order you downloaded them. Use the arrows to move an image up or down.
+                Images are matched in the order you downloaded them. Use the arrows to move an image up or down. If
+                your phone stops at 100, pick the first 100, then tap the button again for the rest.
               </p>
 
               <ol className="space-y-3">
