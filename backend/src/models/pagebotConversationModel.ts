@@ -26,6 +26,11 @@ export interface IPagebotConversation extends Document {
   botStoppedOffTopic: boolean;
   /** The AI failed on the last customer message (the customer got the "trouble replying" message). */
   aiFailed: boolean;
+  /**
+   * Paused because the owner replied: once this time has passed, the customer's next message turns
+   * the bot back on. Every owner reply moves it later. Not set for a manual pause or an off-topic stop.
+   */
+  autoResumeAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -45,6 +50,7 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     offTopicStrikes: { type: Number, default: 0 },
     botStoppedOffTopic: { type: Boolean, default: false },
     aiFailed: { type: Boolean, default: false },
+    autoResumeAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

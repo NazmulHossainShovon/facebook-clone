@@ -536,6 +536,25 @@ function automationAppIds(): Set<string> {
   return new Set((process.env.PAGEBOT_AUTOMATION_APP_IDS || "").split(",").map((id) => id.trim()).filter(Boolean));
 }
 
+/**
+ * After an owner reply the bot stays paused for this customer, but not forever: once the owner has
+ * been quiet this long, the customer's next message turns it back on. PAGEBOT_OWNER_RESUME_HOURS,
+ * default 6; 0 means only the Inbox "Resume bot" button turns it back on.
+ */
+export function ownerResumeMs(): number {
+  const hours = Number(process.env.PAGEBOT_OWNER_RESUME_HOURS ?? 6);
+  return Number.isFinite(hours) && hours > 0 ? hours * 60 * 60 * 1000 : 0;
+}
+
+/** The update for "the owner replied": pause the bot, and plan the automatic resume. */
+function ownerTookOver(conversation: IPagebotConversation) {
+  const ms = ownerResumeMs();
+  // An off-topic stop or a manual pause from the Inbox button is the owner's call: never resume those by itself
+  const manualPause = conversation.botPaused && !conversation.autoResumeAt && !conversation.needsHuman && !conversation.aiFailed;
+  const autoResumeAt = ms && !conversation.botStoppedOffTopic && !manualPause ? new Date(Date.now() + ms) : null;
+  return { botPaused: true, autoResumeAt };
+}
+
 /** Our Meta app's id (FB_APP_ID): Facebook puts it on the echoes of messages this app sent. */
 function sentByUs(appId: number | string | undefined): boolean {
   const ours = process.env.FB_APP_ID?.trim();
@@ -589,9 +608,18 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
     await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid, appId });
     await PagebotConversation.updateOne(
       { _id: conversation._id },
-      { ...(automated ? {} : { botPaused: true }), lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
+      { ...(automated ? {} : ownerTookOver(conversation)), lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
     );
     return false;
+  }
+
+  // The owner replied a while ago and has been quiet since: the bot takes the chat back
+  if (conversation.botPaused && conversation.autoResumeAt && conversation.autoResumeAt.getTime() <= Date.now() && !conversation.botStoppedOffTopic) {
+    await PagebotConversation.updateOne(
+      { _id: conversation._id },
+      { botPaused: false, autoResumeAt: null, needsHuman: false, handoffReason: "", aiFailed: false }
+    );
+    conversation.botPaused = false;
   }
 
   const replyToMid = msg?.reply_to?.mid;
@@ -967,7 +995,7 @@ export async function sendOwnerReply(shopId: string, conversationId: string, tex
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     // Replying by hand means the owner is handling this customer now
-    { lastMessageAt: new Date(), lastMessagePreview: text.slice(0, 120), botPaused: true }
+    { lastMessageAt: new Date(), lastMessagePreview: text.slice(0, 120), ...ownerTookOver(conversation) }
   );
   return message;
 }

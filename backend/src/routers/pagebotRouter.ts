@@ -352,9 +352,10 @@ shops.patch(
     const conversation = await PagebotConversation.findOneAndUpdate(
       { _id: req.params.conversationId, shopId: req.shop!._id },
       // Resuming the bot also clears the "needs a human" flag and the off-topic strikes
+      // A pause from the Inbox button stays until the owner resumes (no automatic resume)
       body.botPaused
-        ? { botPaused: true }
-        : { botPaused: false, needsHuman: false, handoffReason: "", aiFailed: false, offTopicStrikes: 0, botStoppedOffTopic: false },
+        ? { botPaused: true, autoResumeAt: null }
+        : { botPaused: false, needsHuman: false, handoffReason: "", aiFailed: false, offTopicStrikes: 0, botStoppedOffTopic: false, autoResumeAt: null },
       { new: true }
     );
     if (!conversation) {

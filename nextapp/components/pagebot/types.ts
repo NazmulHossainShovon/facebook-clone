@@ -37,6 +37,8 @@ export type Conversation = {
   /** The bot stopped itself after 3 off-topic messages in a row. */
   botStoppedOffTopic?: boolean;
   aiFailed?: boolean;
+  /** Paused because the owner replied: the customer's next message after this time turns the bot back on. */
+  autoResumeAt?: string | null;
   lastMessageAt: string;
   lastMessagePreview: string;
 };

@@ -1569,3 +1569,75 @@ describe("automatic Page replies", () => {
     expect(await PagebotMessage.findOne({ mid: "auto-mid" })).toMatchObject({ role: "owner", appId: AUTOMATION });
   });
 });
+
+describe("the bot comes back after the owner goes quiet", () => {
+  const PAGE = "2020202020";
+  let shopId: mongoose.Types.ObjectId;
+  const customer = (psid: string, mid: string, text: string) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, message: { mid, text } } as any);
+  const ownerReply = (psid: string, mid: string, text: string) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: PAGE }, recipient: { id: psid }, message: { mid, text, is_echo: true, app_id: 263902037430900 } } as any);
+  const chat = (psid: string) => PagebotConversation.findOne({ shopId, psid });
+  const hoursFromNow = (date: Date | null | undefined) => (date!.getTime() - Date.now()) / 3_600_000;
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Resume Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("stays quiet while the owner is handling it, then answers once the owner has been quiet for 6 hours", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি আপু", handoff: false });
+    await customer("res-1", "res-1-a", "price?");
+    await ownerReply("res-1", "res-1-o", "Apu 850 taka");
+    let c = await chat("res-1");
+    expect(c?.botPaused).toBe(true);
+    expect(hoursFromNow(c?.autoResumeAt)).toBeCloseTo(6, 1);
+
+    mockedAi.generateReply.mockClear();
+    await customer("res-1", "res-1-b", "ok thanks");
+    expect(mockedAi.generateReply).not.toHaveBeenCalled();
+
+    // 6 hours later (moved back in time instead of waiting)
+    await PagebotConversation.updateOne({ _id: c!._id }, { autoResumeAt: new Date(Date.now() - 1000) });
+    await customer("res-1", "res-1-c", "ar ekta dress dekhte chai");
+    expect(mockedAi.generateReply).toHaveBeenCalledTimes(1);
+    c = await chat("res-1");
+    expect(c).toMatchObject({ botPaused: false, autoResumeAt: null });
+  });
+
+  it("an owner reply after a handoff also comes back, and clears the 'needs you' flag", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "", handoff: true, handoffReason: "bargaining" });
+    await customer("res-2", "res-2-a", "discount den");
+    expect((await chat("res-2"))?.needsHuman).toBe(true);
+    await ownerReply("res-2", "res-2-o", "Sorry apu, fixed price");
+    const c = await chat("res-2");
+    expect(c?.autoResumeAt).toBeTruthy();
+    await PagebotConversation.updateOne({ _id: c!._id }, { autoResumeAt: new Date(Date.now() - 1000) });
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি আপু", handoff: false });
+    await customer("res-2", "res-2-b", "thik ache, L size ache?");
+    expect(await chat("res-2")).toMatchObject({ botPaused: false, needsHuman: false });
+  });
+
+  it("never comes back by itself after a manual pause from the Inbox", async () => {
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি", handoff: false });
+    await customer("res-3", "res-3-a", "hi");
+    const c = await chat("res-3");
+    await request(app)
+      .patch(`/api/pagebot/shops/${shopId}/conversations/${c!._id}`)
+      .set("Authorization", `Bearer ${generateToken(owner)}`)
+      .send({ botPaused: true })
+      .expect(200);
+    await ownerReply("res-3", "res-3-o", "ami dekhchi");
+    expect(await chat("res-3")).toMatchObject({ botPaused: true, autoResumeAt: null });
+  });
+
+  it("PAGEBOT_OWNER_RESUME_HOURS=0 keeps the old behaviour (paused until resumed)", async () => {
+    process.env.PAGEBOT_OWNER_RESUME_HOURS = "0";
+    try {
+      await ownerReply("res-4", "res-4-o", "hello apu");
+      expect(await chat("res-4")).toMatchObject({ botPaused: true, autoResumeAt: null });
+    } finally {
+      delete process.env.PAGEBOT_OWNER_RESUME_HOURS;
+    }
+  });
+});

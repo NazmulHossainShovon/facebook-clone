@@ -17,7 +17,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Off-topic limit**: Messages clearly unrelated to the shop (poems, homework, spam) get fixed replies from code: a nudge, then a warning, and on the 3rd in a row the bot stops for that customer and never calls the AI for them again, so nobody can burn the shop's AI quota. The owner sees "bot stopped: off-topic" in the Inbox and can resume it (see "Off-topic messages").
 * **Server-side order checks**: Prices, totals and delivery charges come from the database, never from the AI. Product, size, color, Bangladeshi phone number and stock are all validated. Stock is reserved atomically and returned when an order is cancelled.
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
-* **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox. The bot's own messages are told apart by our app id, and apps listed as automatic don't pause it (see "Who sent a Page message").
+* **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox. The bot's own messages are told apart by our app id, and apps listed as automatic don't pause it (see "Who sent a Page message"). The pause ends by itself once the owner has been quiet for 6 hours and the customer writes again (see "When the bot comes back after an owner reply").
 * **Survives restarts**: Chats a backend restart left unanswered are answered when the server starts (see "After a restart").
 * **Dead Page token warning**: When Facebook stops accepting the Page token, the dashboard shows "Page needs reconnecting" (see "When the Page token stops working").
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
@@ -263,6 +263,14 @@ Facebook sends every message the Page sends back to us as an "echo", whoever sen
 
 Page messages from other apps keep their `appId` on the message. **Meta's own automations** (Instant reply, Away message, keyword replies in Business Suite → Inbox → Automations) still need checking: on the test Page a keyword automation did not answer our own profile, likely because it is the Page's admin. Until their app id is known and listed, a shop using them would see the bot pause after Meta's auto-reply, so shops should turn Meta's greeting automations off (PageBot greets anyway).
 
+### When the bot comes back after an owner reply
+
+An owner reply (from Meta's Page inbox, a phone app, or the PageBot Inbox) pauses the bot for that customer. It used to stay paused until someone clicked "Resume bot", which owners forget. Now each owner reply sets `autoResumeAt` = now + `PAGEBOT_OWNER_RESUME_HOURS` (default 6), so a later owner reply moves it on. When the customer writes after that time, the bot turns itself back on (clearing "needs you" and the AI-error flag) and answers.
+
+* **Handoffs too**: if the bot handed over (angry customer, bargaining) and the owner answered, the chat counts as handled and comes back the same way. A handoff the owner never answered stays paused and flagged.
+* **Never by itself**: a pause from the Inbox "Pause bot" button (it clears `autoResumeAt`, and later owner replies don't set it again) and an off-topic stop. While a chat is waiting to come back, the Inbox shows the time and offers "Pause bot" to keep it off for good.
+* Chats paused before this change have no `autoResumeAt`, so they behave like a manual pause.
+
 ### After a restart
 
 The webhook tells Facebook "got it" before the bot answers, and the bot waits a few seconds to combine quick messages, so a restart in between used to leave a saved message unanswered for good. Now `resumeUnansweredChats()` runs once the server connects to MongoDB: every chat on a connected shop (bot on, token working) whose last message is the customer's, written within the last **2 hours** (`RESUME_WINDOW_MS`), and not paused, gets its answer, one chat at a time. A chat that already got its reply is skipped, so a second restart answers nothing twice. This assumes one backend process (the per-customer queue lives in memory).
@@ -336,6 +344,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `PAGEBOT_GEMINI_FALLBACK_MODEL` | no | Default `gemini-flash-latest`. Tried once after the main model fails 3 times with overload/rate-limit errors (the free tier often answers 503 "high demand"). `none` disables it |
 | `FB_APP_ID` | for Messenger | The Meta app's id (App settings → Basic). Echoes carrying it are the bot's own messages, so they never pause the bot. Not secret |
 | `PAGEBOT_AUTOMATION_APP_IDS` | no | Comma-separated app ids whose Page messages are automatic (e.g. Meta's own auto-replies, once their id is known): kept in the chat but they don't pause the bot |
+| `PAGEBOT_OWNER_RESUME_HOURS` | no | Default `6`. After an owner reply the bot stays paused for that customer until the owner has been quiet this long; then the customer's next message turns it back on. `0` = only the Inbox "Resume bot" button does |
 | `FB_APP_SECRET` | for Messenger | Meta app → App settings → Basic → App secret. Webhooks are rejected without it |
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
 | `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
@@ -442,7 +451,6 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * **Send product photos** back to customers (needs publicly reachable image URLs).
 * **Durable queue**: processing is in-process. A restart no longer loses replies (unanswered chats from the last 2 hours are answered on startup), but the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.
 * **Meta's automation app id**: test Instant reply / Away message from a non-admin tester account, then add its `app_id` to `PAGEBOT_AUTOMATION_APP_IDS`.
-* **Auto-resume after an owner reply**: one owner reply pauses the bot for that customer until someone clicks Resume. Consider resuming after some quiet hours.
 * **A failed send after an order**: if the order is placed but the reply can't be sent (customer blocked the Page), the customer isn't told.
 * **Larger catalogs**: the prompt holds up to 300 active products and photo matching uses up to 54 photos in labelled grids (in-stock and newest first). Beyond that: search / embeddings.
 * **Payments & couriers**: bKash/Nagad advance payment, Steadfast/Pathao/RedX booking, a cross-shop COD fraud check (our phone history only covers this shop).

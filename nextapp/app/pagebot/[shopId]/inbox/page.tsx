@@ -170,6 +170,13 @@ export default function Inbox() {
                   {selected.needsHuman && selected.handoffReason ? (
                     <div className="text-xs text-red-700">Bot&apos;s note: {selected.handoffReason}</div>
                   ) : null}
+                  {selected.botPaused && selected.autoResumeAt && !selected.botStoppedOffTopic ? (
+                    <div className="text-xs text-gray-500">
+                      Paused because you replied. If the customer writes after{" "}
+                      {new Date(selected.autoResumeAt).toLocaleString()}, the bot takes over again (each reply of
+                      yours moves this later). Use &quot;Pause bot&quot; to keep it off for good.
+                    </div>
+                  ) : null}
                   {selected.botStoppedOffTopic ? (
                     <div className="text-xs text-gray-500">
                       The bot stopped after 3 off-topic messages in a row. Resume it if this is a real customer.
@@ -177,9 +184,16 @@ export default function Inbox() {
                   ) : null}
                 </div>
                 {selected.botPaused ? (
-                  <button className={primaryButton} onClick={() => setPaused(false)}>
-                    Resume bot
-                  </button>
+                  <div className="flex flex-none gap-2">
+                    {selected.autoResumeAt && !selected.botStoppedOffTopic ? (
+                      <button className={secondaryButton} onClick={() => setPaused(true)}>
+                        Pause bot
+                      </button>
+                    ) : null}
+                    <button className={primaryButton} onClick={() => setPaused(false)}>
+                      Resume bot
+                    </button>
+                  </div>
                 ) : (
                   <button className={secondaryButton} onClick={() => setPaused(true)}>
                     Pause bot (I&apos;ll handle it)
