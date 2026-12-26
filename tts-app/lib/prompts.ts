@@ -26,8 +26,12 @@ const WOMEN_FACE_RULE =
 const WOMEN_CLOTHING_RULE =
   '- Women\'s and girls\' clothing: always very loose, modest and fully covering, like a loose abaya or jilbab with a hijab. Long sleeves, hem to the ankles, hair and neck covered, hands always in black gloves, feet in socks or closed shoes: no skin visible anywhere. The fabric hangs loosely and never shows the shape of the chest, waist, hips or any other body part; nothing tight, fitted, clinging or see-through. Write this out in every prompt that has a woman or girl, e.g. "wearing a very loose, flowing abaya, hijab and niqab that hides her body shape, black gloves on her hands, no skin visible".';
 
-const PROPHETS_RULE =
-  '- Prophets (any prophet, including Prophet Muhammad, peace be upon him) and the Companions of Prophet Muhammad (Sahaba, e.g. Abu Bakr, Umar, Uthman, Ali, Bilal, Khadijah, Aisha): never show them as a person, figure, silhouette, face, body, hands or shadow, and never write their names in the prompt. Where one of them would appear, describe instead "a soft glowing vertical elliptical light" (a tall oval of gentle white-gold light) standing in that spot, with the rest of the scene around it. If the part is only about them, show the setting with that light in it.';
+// Prophets, angels and Companions are never drawn, not even as a light: the
+// setting alone shows that they are there.
+const HIDDEN_FIGURES_RULE =
+  '- Never shown: (1) every prophet, including Prophet Muhammad (peace be upon him) and all earlier prophets (e.g. Adam, Nuh, Ibrahim, Musa, Isa, Yusuf); (2) every angel (e.g. Jibril); (3) every Companion of Prophet Muhammad, meaning anyone, man or woman, who met him and believed in him, including his wives and family (e.g. Abu Bakr, Umar, Uthman, Ali, Bilal, Khadijah, Aisha, Fatimah). Never show them in any way: no person, figure, face, body, hands, feet, back, shadow, silhouette, outline or reflection, no body shape under a cloak, blanket or cloth (cloth lies flat or folded on an empty bed or cushion), and also no light, glow, halo, beam, aura, shimmer or shape standing for them or marking where they are. Never write their names in the prompt, and do not describe their looks. ' +
+  'Instead, show only the setting, arranged so the viewer feels they are there and so it matches what the narration says at that moment: the place, the time of day, the weather and the mood, plus objects that hint at someone present (a walking staff leaning against a wall, sandals by a doorway, a cushion with a slight dent, a cup of water set out, a kneeling camel waiting with its saddle on, a tent door held open, a prayer mat laid out, footprints in the sand, a half-open door with a lamp burning inside). ' +
+  'Other people who are not in these groups (for example Pharaoh, Abu Jahl, the Quraysh leaders, kings, disbelievers or ordinary people) are shown as usual, so do show them when the narration is about them, and they may look, speak or react toward that spot. If a part is only about the people who are never shown, the prompt has no people at all. Ordinary mood lighting of the whole scene is fine, but never a light, glow, beam or rays on the spot where one of them would be, or on an object that stands for them: objects that hint at them are lit like everything else in the scene, with no spotlight, shaft of light or shine picking them out. These rules win over the camera and emotion rules: never a close-up of their eyes or hands.';
 
 const PAINTED_PEOPLE_RULE =
   '- People are drawn in a semi-realistic painted style: natural human proportions and believable features, but clearly a painting or illustration, not a photograph and not a 3D cartoon. Unless the style above clearly asks otherwise, avoid words like "photorealistic", "photo", "ultra-detailed skin", "cinematic photograph", "3D", "cartoon", "Pixar" or "video game".';
@@ -69,7 +73,7 @@ export function buildInstruction(
     '- Keep people, places and look consistent across all prompts so the images feel like one video. Decide one fixed look for each recurring character (age, build, beard, clothing colours) and repeat it word for word in every prompt where they appear.',
     '- Camera: start every prompt with the shot type, chosen to fit the moment: "Wide establishing shot", "Medium shot", "Close-up", "Extreme close-up of [hands / eyes / an object]", "Low-angle shot" or "Over-the-shoulder shot". Open each new place with a wide shot, use close-ups at emotional moments, and never use the same shot type twice in a row.',
     '- Emotion: describe each person\'s expression and body language (eyes, brow, posture, hands). For women, whose faces are covered, show emotion through the eyes above the niqab, the posture and the gloved hands.',
-    '- Mood lighting, matched to what the part says: hope or blessing = soft golden dawn light; peace = warm afternoon sun; tension or danger = night with flickering firelight or a cold moon; sadness or loss = blue dusk, rain or a dim oil lamp; a miracle or revelation = rays of light breaking through clouds.',
+    '- Mood lighting, matched to what the part says: hope or blessing = soft golden dawn light; peace = warm afternoon sun; tension or danger = night with flickering firelight or a cold moon; sadness or loss = blue dusk, rain or a dim oil lamp; a miracle = rays of light breaking through clouds far away in the sky. When an angel comes or revelation descends, show it only through the setting (a sudden wind stirring dust or cloth, a trembling oil-lamp flame, a hushed cave, a vast night sky full of stars), never a beam, glow or unusual light inside the scene.',
     '- Period and place: name the era and place in every prompt (for example "7th-century Arabian village", "Ottoman Istanbul in the 1500s", "Muslim Cordoba in the 10th century") and describe matching buildings, clothes and objects. Never show modern things (electric lights, plastic, glass windows, paved roads, watches, modern guns) unless the story is set today.',
     SAFETY_RULE,
     '- Reflective or lesson parts: instead of people talking, show a meaningful object or place, such as an oil lamp, an open Qur\'an on a wooden stand, a prayer mat, a clay water jar, a lone path through the desert, or a starry sky over the desert.',
@@ -77,7 +81,7 @@ export function buildInstruction(
     '- Each prompt is used on its own in an image generator, so never refer to other prompts (no "the same woman", "as before", "previous scene"). Instead repeat the full description of any recurring person (age, look, clothes) in every prompt where they appear.',
     WOMEN_FACE_RULE,
     WOMEN_CLOTHING_RULE,
-    PROPHETS_RULE,
+    HIDDEN_FIGURES_RULE,
     `- ${shape[0].toUpperCase()}${shape.slice(1)} composition. No text, letters, captions or watermarks in the image.`,
     `- Visual style for every image: ${style}`,
     '- Do not write the style words in the prompts: the app adds the style to the start of every prompt itself. Just describe the scene so it fits that style.',
@@ -94,11 +98,12 @@ export function buildLooksInstruction(parts: string[]) {
   return [
     'Read this story narration. It will be illustrated with many images, written in separate batches.',
     'List the people and places that appear more than once, and give each ONE fixed visual description in English (one line each: name or role, then age, build, face or beard, clothing colours; for places, era, buildings and landscape).',
+    'Prophets, angels and Companions of Prophet Muhammad are never shown (see the rule below): do not describe or name them at all. Add one line listing their roles only, e.g. "Never shown: the prophet, the angel, his companions", so no image draws them.',
     'Name the era and place of the story on the first line.',
     'Follow these rules in the descriptions:',
     WOMEN_FACE_RULE,
     WOMEN_CLOTHING_RULE,
-    PROPHETS_RULE,
+    HIDDEN_FIGURES_RULE,
     'Keep it short: at most 15 lines. Answer as JSON: one string with one description per line.',
     '',
     'Narration:',
@@ -202,7 +207,7 @@ export function buildThumbnailInstruction(
     'Step 1. Pick the moment: the most curious or emotional moment of the story, the one a viewer would most want to know more about. Do not give away the ending.',
     '',
     'Step 2. Pick the kind of picture, using these rules in this order:',
-    '- "symbol": if the main figure of the story is a Prophet or a Companion of Prophet Muhammad (Sahaba), or the story is mainly a reflection or lesson. Show a meaningful object or place (an oil lamp, an open Qur\'an on a wooden stand, a lone desert path, a well, a starry sky) or the setting with the soft glowing light described in the rules. This rule always wins over the next two.',
+    '- "symbol": if the main figure of the story is a prophet, an angel or a Companion of Prophet Muhammad (anyone, man or woman, who met him and believed, including his wives), or the story is mainly a reflection or lesson. Show a meaningful object or place (an oil lamp, an open Qur\'an on a wooden stand, a lone desert path, a well, a starry sky), or the setting arranged so it feels like they are there, with objects that hint at them, as described in the rules. No figure and no light standing for them. This rule always wins over the next two.',
     '- "face": if the story turns on one ordinary person\'s emotion (repentance, sacrifice, patience, fear, grief). Show an emotional close-up of that person.',
     '- "scene": if the story turns on a big event (a flood, a miracle, a kingdom falling, an army). Show that moment as one dramatic scene.',
     '',
@@ -223,7 +228,7 @@ export function buildThumbnailInstruction(
     `- ${SAFETY_RULE}`,
     `- ${WOMEN_FACE_RULE}`,
     `- ${WOMEN_CLOTHING_RULE}`,
-    `- ${PROPHETS_RULE}`,
+    `- ${HIDDEN_FIGURES_RULE}`,
     `- ${PAINTED_PEOPLE_RULE}`,
     ...(previous
       ? [
