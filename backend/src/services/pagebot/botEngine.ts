@@ -453,8 +453,19 @@ export type FbMessagingEvent = {
     quick_reply?: { payload: string };
     /** Set when the customer replied to one earlier message (long-press → Reply). */
     reply_to?: { mid?: string };
+    referral?: FbReferral;
   };
-  postback?: { title?: string; payload?: string; mid?: string };
+  postback?: { title?: string; payload?: string; mid?: string; referral?: FbReferral };
+  /** messaging_referrals: the customer opened an existing chat from an ad or an m.me link, without typing. */
+  referral?: FbReferral;
+};
+/** Where the customer opened the chat from: a click-to-Messenger ad (source ADS) or an m.me link (SHORTLINK, with ref). */
+export type FbReferral = {
+  source?: string;
+  type?: string;
+  ref?: string;
+  ad_id?: string | number;
+  ads_context_data?: { ad_title?: string; photo_url?: string; video_url?: string; post_id?: string | number };
 };
 
 // Messages from one customer are handled one at a time, in order, so two quick messages don't
@@ -466,7 +477,7 @@ function inChain<T>(key: string, job: () => Promise<T>): Promise<T | undefined> 
   const next = previous
     .then(job)
     .catch((error) => {
-      console.error("[pagebot] event failed:", error?.message || error);
+      console.error("[pagebot] event failed:", error?.stack || error?.message || error);
       return undefined;
     });
   chains.set(key, next);
@@ -528,12 +539,63 @@ async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: 
   return conversation as IPagebotConversation;
 }
 
+/** m.me links the dashboard makes for a product: m.me/<page>?ref=p_<productId>. */
+export const PRODUCT_REF_PREFIX = "p_";
+
+/**
+ * Turns a referral into an attachment the rest of the code already understands (like a shared post):
+ * type "ad" with the ad's title and photo, or type "link" with the linked product's name and photo.
+ */
+async function referralAttachment(shop: IPagebotShop, pageId: string, referral: FbReferral, token: string): Promise<IPagebotAttachment | null> {
+  const ref = referral.ref?.trim().slice(0, 250) || undefined;
+  if (referral.source === "ADS" || referral.ad_id || referral.ads_context_data) {
+    const ad = referral.ads_context_data || {};
+    const attachment: IPagebotAttachment = { type: "ad", url: "" };
+    if (referral.ad_id !== undefined) attachment.adId = String(referral.ad_id);
+    if (ad.ad_title) attachment.title = ad.ad_title.slice(0, 500);
+    if (ref) attachment.ref = ref;
+    const photo = ad.photo_url || (ad.post_id !== undefined ? await getPostPicture(pageId, String(ad.post_id), token) : undefined);
+    if (photo) attachment.imageUrl = photo;
+    return attachment;
+  }
+  if (!ref) return null;
+  const attachment: IPagebotAttachment = { type: "link", url: "", ref };
+  const productId = ref.startsWith(PRODUCT_REF_PREFIX) ? ref.slice(PRODUCT_REF_PREFIX.length) : "";
+  if (mongoose.isValidObjectId(productId)) {
+    const product = await PagebotProduct.findOne({ _id: productId, shopId: shop._id }).select("name imageUrls");
+    if (product) {
+      attachment.title = product.name;
+      if (product.imageUrls[0]) attachment.imageUrl = product.imageUrls[0];
+    }
+  }
+  return attachment;
+}
+
 /** Meta's Page inbox (Business Suite on the web): a person typed the message. Seen 2026-12-25. */
 export const META_PAGE_INBOX_APP_ID = "263902037430900";
 
 /** Apps whose Page messages are automatic, so they don't mean the owner took over (comma-separated env). */
 function automationAppIds(): Set<string> {
   return new Set((process.env.PAGEBOT_AUTOMATION_APP_IDS || "").split(",").map((id) => id.trim()).filter(Boolean));
+}
+
+/**
+ * After an owner reply the bot stays paused for this customer, but not forever: once the owner has
+ * been quiet this long, the customer's next message turns it back on. PAGEBOT_OWNER_RESUME_HOURS,
+ * default 6; 0 means only the Inbox "Resume bot" button turns it back on.
+ */
+export function ownerResumeMs(): number {
+  const hours = Number(process.env.PAGEBOT_OWNER_RESUME_HOURS ?? 6);
+  return Number.isFinite(hours) && hours > 0 ? hours * 60 * 60 * 1000 : 0;
+}
+
+/** The update for "the owner replied": pause the bot, and plan the automatic resume. */
+function ownerTookOver(conversation: IPagebotConversation) {
+  const ms = ownerResumeMs();
+  // An off-topic stop or a manual pause from the Inbox button is the owner's call: never resume those by itself
+  const manualPause = conversation.botPaused && !conversation.autoResumeAt && !conversation.needsHuman && !conversation.aiFailed;
+  const autoResumeAt = ms && !conversation.botStoppedOffTopic && !manualPause ? new Date(Date.now() + ms) : null;
+  return { botPaused: true, autoResumeAt };
 }
 
 /** Our Meta app's id (FB_APP_ID): Facebook puts it on the echoes of messages this app sent. */
@@ -553,6 +615,19 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
   if (mid && (await PagebotMessage.exists({ mid }))) return false; // retry, or the echo of our own reply
 
   const conversation = await getOrCreateConversation(shop, psid, token);
+  const referral = event.referral || msg?.referral || event.postback?.referral;
+  const fromReferral = referral && !msg?.is_echo ? await referralAttachment(shop, pageId, referral, token) : null;
+  if (fromReferral) {
+    await PagebotConversation.updateOne(
+      { _id: conversation._id },
+      { lastReferral: { type: fromReferral.type, title: fromReferral.title || fromReferral.ref || "", at: new Date() } }
+    );
+  }
+  if (!msg && !event.postback) {
+    // Opened the chat from an ad or a link without typing: keep it for the customer's next message
+    if (fromReferral) await PagebotConversation.updateOne({ _id: conversation._id }, { pendingReferral: fromReferral });
+    return false;
+  }
   // Stickers (and the 👍 button) come as image attachments: they are not product photos
   const sticker = msg?.sticker_id ?? msg?.attachments?.find((a) => a.payload?.sticker_id)?.payload?.sticker_id;
   let text = msg?.text || event.postback?.title || "";
@@ -589,10 +664,24 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
     await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid, appId });
     await PagebotConversation.updateOne(
       { _id: conversation._id },
-      { ...(automated ? {} : { botPaused: true }), lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
+      { ...(automated ? {} : ownerTookOver(conversation)), lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
     );
     return false;
   }
+
+  // The owner replied a while ago and has been quiet since: the bot takes the chat back
+  if (conversation.botPaused && conversation.autoResumeAt && conversation.autoResumeAt.getTime() <= Date.now() && !conversation.botStoppedOffTopic) {
+    await PagebotConversation.updateOne(
+      { _id: conversation._id },
+      { botPaused: false, autoResumeAt: null, needsHuman: false, handoffReason: "", aiFailed: false }
+    );
+    conversation.botPaused = false;
+  }
+
+  // The ad or link this message came with (or one opened just before, without typing) goes first
+  const referred = fromReferral || conversation.pendingReferral;
+  if (referred) attachments.unshift(referred);
+  if (conversation.pendingReferral) await PagebotConversation.updateOne({ _id: conversation._id }, { pendingReferral: null });
 
   const replyToMid = msg?.reply_to?.mid;
   await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid, replyToMid });
@@ -810,10 +899,16 @@ const isShared = (a: { type: string }) => !MEDIA.includes(a.type);
 const isVisual = (a: IPagebotAttachment) => VISUAL.includes(a.type) || Boolean(a.imageUrl);
 const SHARE_QUOTE = 300;
 
-/** "[shared a Facebook post: "New arrival: ..."]" */
+/** "[shared a Facebook post: "New arrival: ..."]", "[came from the shop's ad: "..."]", "[opened the chat from the shop's link for: "..."]" */
 function shareNote(a: IPagebotAttachment): string {
   const caption = (a.title || "").trim();
   const quote = caption.length > SHARE_QUOTE ? `${caption.slice(0, SHARE_QUOTE)}…` : caption;
+  const photo = a.imageUrl ? ", its photo is attached" : "";
+  if (a.type === "ad") return `[came from the shop's ad${quote ? `: "${quote}"` : " (no title)"}${photo}]`;
+  if (a.type === "link") {
+    if (quote) return `[opened the chat from the shop's link for: "${quote}"${photo}]`;
+    return `[opened the chat from a link marked "${a.ref || ""}"]`;
+  }
   const kind = a.type === "post" ? "a Facebook post" : `a ${a.type}`;
   return `[shared ${kind}${quote ? `: "${quote}"` : " (no caption)"}${a.imageUrl ? ", its photo is attached" : ""}]`;
 }
@@ -967,7 +1062,7 @@ export async function sendOwnerReply(shopId: string, conversationId: string, tex
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     // Replying by hand means the owner is handling this customer now
-    { lastMessageAt: new Date(), lastMessagePreview: text.slice(0, 120), botPaused: true }
+    { lastMessageAt: new Date(), lastMessagePreview: text.slice(0, 120), ...ownerTookOver(conversation) }
   );
   return message;
 }

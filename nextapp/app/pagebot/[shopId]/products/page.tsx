@@ -46,6 +46,8 @@ export default function Products() {
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [fbPageId, setFbPageId] = useState<string | undefined>();
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const load = () =>
     apiClient
@@ -53,6 +55,22 @@ export default function Products() {
       .then((res) => setProducts(res.data || []))
       .catch((e) => setError(errorMessage(e)))
       .finally(() => setLoading(false));
+
+  useEffect(() => {
+    // The Page id is needed for the per-product Messenger links
+    apiClient
+      .get(`/api/pagebot/shops/${shopId}`)
+      .then((res) => setFbPageId(res.data?.fbPageId))
+      .catch(() => undefined);
+  }, [shopId]);
+
+  /** m.me link that opens the Page's chat; the bot then knows the customer asks about this product. */
+  const copyMessengerLink = async (p: Product) => {
+    if (!fbPageId) return;
+    await navigator.clipboard.writeText(`https://m.me/${fbPageId}?ref=p_${p._id}`);
+    setCopiedId(p._id);
+    setTimeout(() => setCopiedId((id) => (id === p._id ? null : id)), 2000);
+  };
 
   useEffect(() => {
     load();
@@ -263,6 +281,15 @@ export default function Products() {
                 <button className="text-red-700 hover:underline" onClick={() => remove(p)}>
                   Delete
                 </button>
+                {fbPageId ? (
+                  <button
+                    className="text-blue-700 hover:underline"
+                    title="Put this link under the product's post or ad: the bot will know which product the customer means"
+                    onClick={() => copyMessengerLink(p)}
+                  >
+                    {copiedId === p._id ? "Link copied ✓" : "Copy Messenger link"}
+                  </button>
+                ) : null}
               </div>
             </div>
           </li>

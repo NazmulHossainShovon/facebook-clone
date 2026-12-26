@@ -59,6 +59,17 @@ frame more detail, so pictures stay closer to the original than the old CRF
 The route accepts up to 200 scenes (`MAX_SCENES`, was 100) and downloads 16
 files at a time, so memory stays well under the 2 GB limit.
 
+## Picking images
+
+"Pick all images" matches images to voice cards by download time, oldest first.
+Phone photo pickers (Android) stop at 100 images, so a long reel is picked in
+rounds: when some cards already have an image, the next pick fills only the empty
+cards. The button then reads "Pick remaining images (N left)". When every card has
+an image, a new pick replaces them all from card 1. "Clear images" empties every
+card to start over. The picker asks for .png, .jpg, .jpeg and .webp files instead
+of "any image", which on many Android phones opens the Files app (no 100 limit)
+instead of the photo picker; this depends on the phone.
+
 ## Reel Maker image prompts
 
 "Write image prompts" sends each voice card's text to Gemini

@@ -21,6 +21,9 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
   }
   if (a.type === "video") return <video src={a.url} controls className="mt-1 max-h-48 rounded" />;
   if (a.type === "audio") return <audio src={a.url} controls className="mt-1" />;
+  if (a.type === "link" && !a.title) {
+    return <span className="mt-1 block text-xs text-gray-500">Opened from a link marked “{a.ref}”</span>;
+  }
   if (a.title || a.imageUrl) {
     // A post the customer shared into the chat
     return (
@@ -29,7 +32,9 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
           // eslint-disable-next-line @next/next/no-img-element
           <img src={a.imageUrl} alt="" className="mb-1 max-h-40 rounded" />
         )}
-        <span className="block text-xs text-gray-500">Shared {a.type === "post" ? "post" : a.type}</span>
+        <span className="block text-xs text-gray-500">
+          {a.type === "ad" ? "Came from the shop's ad" : a.type === "link" ? "Opened from the shop's link" : `Shared ${a.type}`}
+        </span>
         {a.title && <span className="block">{a.title}</span>}
       </a>
     );
@@ -146,6 +151,11 @@ export default function Inbox() {
                     <span className="flex-none rounded bg-yellow-100 px-1.5 text-xs text-yellow-800">bot paused</span>
                   ) : null}
                 </div>
+                {c.lastReferral ? (
+                  <div className="truncate text-[11px] text-blue-700">
+                    {c.lastReferral.type === "ad" ? "From ad" : "From link"}: {c.lastReferral.title || "—"}
+                  </div>
+                ) : null}
                 <div className="truncate text-xs text-gray-500">{c.lastMessagePreview}</div>
                 <div className="text-[10px] text-gray-400">{new Date(c.lastMessageAt).toLocaleString()}</div>
               </button>
@@ -170,6 +180,13 @@ export default function Inbox() {
                   {selected.needsHuman && selected.handoffReason ? (
                     <div className="text-xs text-red-700">Bot&apos;s note: {selected.handoffReason}</div>
                   ) : null}
+                  {selected.botPaused && selected.autoResumeAt && !selected.botStoppedOffTopic ? (
+                    <div className="text-xs text-gray-500">
+                      Paused because you replied. If the customer writes after{" "}
+                      {new Date(selected.autoResumeAt).toLocaleString()}, the bot takes over again (each reply of
+                      yours moves this later). Use &quot;Pause bot&quot; to keep it off for good.
+                    </div>
+                  ) : null}
                   {selected.botStoppedOffTopic ? (
                     <div className="text-xs text-gray-500">
                       The bot stopped after 3 off-topic messages in a row. Resume it if this is a real customer.
@@ -177,9 +194,16 @@ export default function Inbox() {
                   ) : null}
                 </div>
                 {selected.botPaused ? (
-                  <button className={primaryButton} onClick={() => setPaused(false)}>
-                    Resume bot
-                  </button>
+                  <div className="flex flex-none gap-2">
+                    {selected.autoResumeAt && !selected.botStoppedOffTopic ? (
+                      <button className={secondaryButton} onClick={() => setPaused(true)}>
+                        Pause bot
+                      </button>
+                    ) : null}
+                    <button className={primaryButton} onClick={() => setPaused(false)}>
+                      Resume bot
+                    </button>
+                  </div>
                 ) : (
                   <button className={secondaryButton} onClick={() => setPaused(true)}>
                     Pause bot (I&apos;ll handle it)

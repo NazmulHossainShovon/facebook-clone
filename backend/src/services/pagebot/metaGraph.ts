@@ -78,7 +78,7 @@ export async function subscribePageToApp(pageId: string, token: string): Promise
   try {
     await axios.post(`${GRAPH}/${encodeURIComponent(pageId)}/subscribed_apps`, null, {
       params: {
-        subscribed_fields: "messages,messaging_postbacks,message_echoes",
+        subscribed_fields: "messages,messaging_postbacks,message_echoes,messaging_referrals",
         access_token: token,
       },
       timeout: 15000,
