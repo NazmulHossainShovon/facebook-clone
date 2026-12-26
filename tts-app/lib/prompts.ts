@@ -32,15 +32,38 @@ const PROPHETS_RULE =
 const PAINTED_PEOPLE_RULE =
   '- People are drawn in a semi-realistic painted style: natural human proportions and believable features, but clearly a painting or illustration, not a photograph and not a 3D cartoon. Unless the style above clearly asks otherwise, avoid words like "photorealistic", "photo", "ultra-detailed skin", "cinematic photograph", "3D", "cartoon", "Pixar" or "video game".';
 
-export function buildInstruction(parts: string[], style: string, orientation: Orientation = 'vertical') {
+// How many parts go into one AI call. Long scripts are split into batches
+// that run at the same time, so the answer stays fast and complete.
+export const PROMPT_BATCH_SIZE = 25;
+
+// Optional: only write prompts for parts [from, to) (0-based), with the whole
+// narration still shown for context, and a shared look sheet so every batch
+// describes recurring people and places the same way.
+export type InstructionRange = { from: number; to: number; looks?: string };
+
+export function buildInstruction(
+  parts: string[],
+  style: string,
+  orientation: Orientation = 'vertical',
+  range?: InstructionRange,
+) {
   const shape = orientation === 'landscape' ? 'horizontal landscape (16:9)' : 'vertical (9:16)';
   const numbered = parts.map((p, i) => `${i + 1}. ${p}`).join('\n');
+  const count = range ? range.to - range.from : parts.length;
   return [
     orientation === 'landscape'
       ? 'You write image prompts for a horizontal landscape (16:9) video.'
       : 'You write image prompts for a vertical (9:16) short video / reel.',
     'The narration is split into numbered parts. One image is shown while each part is spoken.',
-    `Write exactly ${parts.length} image prompts, one per part, in the same order.`,
+    range
+      ? `The whole narration is below for context, but write image prompts ONLY for parts ${range.from + 1} to ${range.to}: exactly ${count} prompts, one per part, in the same order. The first prompt is for part ${range.from + 1}.`
+      : `Write exactly ${count} image prompts, one per part, in the same order.`,
+    ...(range?.looks
+      ? [
+          'Look sheet: use these exact descriptions, word for word, for these people and places whenever they appear:',
+          range.looks,
+        ]
+      : []),
     'Rules:',
     '- Write each prompt in English, 1–3 sentences, describing one clear scene that matches what that part says.',
     '- Keep people, places and look consistent across all prompts so the images feel like one video. Decide one fixed look for each recurring character (age, build, beard, clothing colours) and repeat it word for word in every prompt where they appear.',
@@ -62,6 +85,24 @@ export function buildInstruction(parts: string[], style: string, orientation: Or
     '',
     'Narration parts:',
     numbered,
+  ].join('\n');
+}
+
+// Asked once before the batches: one fixed description for each recurring
+// person and place, so separate batches still describe them the same way.
+export function buildLooksInstruction(parts: string[]) {
+  return [
+    'Read this story narration. It will be illustrated with many images, written in separate batches.',
+    'List the people and places that appear more than once, and give each ONE fixed visual description in English (one line each: name or role, then age, build, face or beard, clothing colours; for places, era, buildings and landscape).',
+    'Name the era and place of the story on the first line.',
+    'Follow these rules in the descriptions:',
+    WOMEN_FACE_RULE,
+    WOMEN_CLOTHING_RULE,
+    PROPHETS_RULE,
+    'Keep it short: at most 15 lines. Answer as JSON: one string with one description per line.',
+    '',
+    'Narration:',
+    parts.map((p, i) => `${i + 1}. ${p}`).join('\n'),
   ].join('\n');
 }
 
