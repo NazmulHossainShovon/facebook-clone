@@ -90,7 +90,7 @@ server-built frame: same spot and size; the server's blurred background is very
 slightly softer). The server build (Blob uploads + `/api/render`) is now only a
 fallback for browsers that cannot make H.264 video themselves.
 
-### Animation (trial, phone test only)
+### Animation
 
 Since 2026-12-27 the phone test has an "Animation" switch and a 1080p / 720p
 choice (`animate` and `resolution` options of `buildVideoOnPhone`). With
@@ -107,8 +107,19 @@ where OPFS is missing they fall back to memory.
 Desktop (Linux Chrome, 8 cores): 160 animated scenes at 1080p took 296 s and
 made a 374 MB, 20-minute file (about 98 frames built per second); video and
 sound lengths matched and the frame at 10 minutes showed scene 80. 10 scenes at
-720p took about half the time and size of 1080p. Not yet in the Reel Maker:
-first the Oppo A16e build time decides whether it is usable.
+720p took about half the time and size of 1080p.
+
+On the Oppo A16e (2026-12-27): 10 animated scenes at 1080p built in 105 s
+(17 frames per second, 24.5 MB); she found the motion smooth. So 160 scenes
+would take about 28 minutes at 1080p, roughly half that at 720p.
+
+Since 2026-12-27 the Reel Maker's "Build video" always animates, at a fixed
+720p (`REEL_RESOLUTION` in `app/reel/page.tsx`) so a long reel finishes in
+roughly 15 minutes on her phone; there are no choices to make. The button shows
+"Building scene N / total · about M min left", estimated from the speed so far.
+Moving frames skip drawing the blurred background when the moved picture already
+covers the whole frame (usual for pictures made in the video's shape). The phone
+test keeps the Animation switch and 1080p / 720p choice for measuring.
 
 ## Picking images
 

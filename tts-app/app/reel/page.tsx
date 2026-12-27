@@ -59,6 +59,10 @@ const ORIENTATION_CHOICES: { value: Orientation; label: string; hint: string }[]
 ];
 // File types instead of "image/*": on many Android phones this opens the Files
 // app (no 100-image limit, opens on Downloads) instead of the photo picker.
+// Size of the video built on the phone (see buildVideo).
+const REEL_RESOLUTION = 720;
+// Clock for the "min left" estimate (outside the component: only used in handlers).
+const now = () => performance.now();
 const IMAGE_TYPES = '.png,.jpg,.jpeg,.webp';
 
 const LOGO_MAX_SIDE = 512;
@@ -491,8 +495,9 @@ export default function ReelMaker() {
   };
 
   // Builds the video on the phone itself (lib/phone-video.ts): no uploads, so
-  // no Vercel Blob limits. Phones whose browser cannot make videos fall back
-  // to the server build below.
+  // no Vercel Blob limits. Always animated (slow zoom/pan, fades) at 720p:
+  // on her phone (Oppo A16e) 1080p would take about twice as long. Phones
+  // whose browser cannot make videos fall back to the (still) server build below.
   const buildVideo = async () => {
     setError(null);
     setVideo(null);
@@ -505,9 +510,10 @@ export default function ReelMaker() {
       // Not allowed or not supported: the build still runs.
     }
     try {
-      setBuildStatus('Getting ready…');
+      setBuildStatus('Getting ready… keep this screen open');
+      const started = now();
       const { buildVideoOnPhone, checkPhoneSupport } = await import('@/lib/phone-video');
-      const support = await checkPhoneSupport(orientation);
+      const support = await checkPhoneSupport(orientation, REEL_RESOLUTION);
       if (!support.webCodecs || !support.video) {
         await buildOnServer(name);
         return;
@@ -521,7 +527,15 @@ export default function ReelMaker() {
         {
           orientation,
           logo: logoBody,
-          onProgress: (n, total) => setBuildStatus(`Building scene ${n} / ${total}… keep this screen open`),
+          animate: true,
+          resolution: REEL_RESOLUTION,
+          onProgress: (n, total) => {
+            // Time left from the speed so far (scenes are about the same length).
+            const left = ((now() - started) / n) * (total - n);
+            const mins = Math.ceil(left / 60000);
+            const eta = n < total ? ` · about ${mins} min left` : '';
+            setBuildStatus(`Building scene ${n} / ${total}${eta} · keep this screen open`);
+          },
         },
       );
       const url = URL.createObjectURL(result.video);
