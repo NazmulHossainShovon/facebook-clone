@@ -100,7 +100,8 @@ previous picture for 0.35 s. That needs 24 frames a second instead of about 1,
 so it is much slower; the blurred background is drawn once per scene and only
 moved per frame to keep it fast. The logo does not move. Frames sit on one
 24-a-second clock, so each scene starts within 1/24 s of its voice. Animated
-videos use 3 Mbps at 1080p (scaled down for 720p) and are written to the
+videos use 3 Mbps at 720p (6.75 Mbps at 1080p, by area), variable bitrate, and
+no forced key frame at scene starts (only one every 2 s). They are written to the
 browser's private storage (OPFS) instead of memory, because they are large;
 where OPFS is missing they fall back to memory.
 
@@ -115,7 +116,11 @@ would take about 28 minutes at 1080p, roughly half that at 720p.
 
 Since 2026-12-27 the Reel Maker's "Build video" always animates, at a fixed
 720p (`REEL_RESOLUTION` in `app/reel/page.tsx`) so a long reel finishes in
-roughly 15 minutes on her phone; there are no choices to make. The button shows
+roughly 15 minutes on her phone; there are no choices to make. The first real
+reel showed each scene start blurry for a moment, then sharp: the bitrate was
+only about 1.3 Mbps and every scene started with a forced key frame (a frame
+drawn from scratch). Raised to 3 Mbps and the forced key frames removed
+(2026-12-27); a 20-minute reel is now about 450 MB. The button shows
 "Building scene N / total · about M min left", estimated from the speed so far.
 Moving frames skip drawing the blurred background when the moved picture already
 covers the whole frame (usual for pictures made in the video's shape). The phone
