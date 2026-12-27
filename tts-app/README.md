@@ -59,6 +59,29 @@ frame more detail, so pictures stay closer to the original than the old CRF
 The route accepts up to 200 scenes (`MAX_SCENES`, was 100) and downloads 16
 files at a time, so memory stays well under the 2 GB limit.
 
+## Building the video on the phone (testing)
+
+On 2026-12-26 a 160-scene build used up Vercel Blob's free uploads: about 340
+uploads per build (each image and voice is a file), against 2,000 per rolling 30
+days on Hobby. Blob is then blocked for up to 30 days. So the plan is to build the
+video in the browser instead, with the phone's own encoders (WebCodecs, through
+the `mediabunny` library): nothing is uploaded and there is no 300-second limit.
+
+`lib/phone-video.ts` does this with the same look as the server build (fitted
+image over a blurred copy, optional logo, each picture repeated about once a
+second). It works one scene at a time and frees each image and voice after use,
+for low-memory phones. Video time follows the exact sound samples written, so
+pictures never drift from the voices. If the browser cannot make AAC sound
+itself, `@mediabunny/aac-encoder` (a small built-in encoder) is loaded instead.
+
+`/video-test` has a "Phone test" that builds a video from made-up scenes
+(`lib/phone-test.ts`: busy pictures and voice-like MP3s, 160 scenes = about 20
+minutes) and shows what the phone supports, the build time and the file size. It
+can also build from picked files with no uploads. On a desktop (Linux Chrome, 8
+cores) 160 scenes took 29 s and made a 41.6 MB, 20-minute file; video and sound
+lengths matched and scene changes landed within about 20 ms. The Reel Maker still
+builds on the server until the phone test passes on the target phone (Oppo A16e).
+
 ## Picking images
 
 "Pick all images" matches images to voice cards by download time, oldest first.
