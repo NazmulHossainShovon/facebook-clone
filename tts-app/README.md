@@ -90,6 +90,26 @@ server-built frame: same spot and size; the server's blurred background is very
 slightly softer). The server build (Blob uploads + `/api/render`) is now only a
 fallback for browsers that cannot make H.264 video themselves.
 
+### Animation (trial, phone test only)
+
+Since 2026-12-27 the phone test has an "Animation" switch and a 1080p / 720p
+choice (`animate` and `resolution` options of `buildVideoOnPhone`). With
+animation on, each picture slowly zooms or pans (zoom in, pan right, zoom out,
+pan left, pan down, pan up, in turn, scene by scene) and fades in over the
+previous picture for 0.35 s. That needs 24 frames a second instead of about 1,
+so it is much slower; the blurred background is drawn once per scene and only
+moved per frame to keep it fast. The logo does not move. Frames sit on one
+24-a-second clock, so each scene starts within 1/24 s of its voice. Animated
+videos use 3 Mbps at 1080p (scaled down for 720p) and are written to the
+browser's private storage (OPFS) instead of memory, because they are large;
+where OPFS is missing they fall back to memory.
+
+Desktop (Linux Chrome, 8 cores): 160 animated scenes at 1080p took 296 s and
+made a 374 MB, 20-minute file (about 98 frames built per second); video and
+sound lengths matched and the frame at 10 minutes showed scene 80. 10 scenes at
+720p took about half the time and size of 1080p. Not yet in the Reel Maker:
+first the Oppo A16e build time decides whether it is usable.
+
 ## Picking images
 
 "Pick all images" matches images to voice cards by download time, oldest first.

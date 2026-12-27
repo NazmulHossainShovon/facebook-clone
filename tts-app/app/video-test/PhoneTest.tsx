@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import type { PhoneScene } from '@/lib/phone-video';
+import type { PhoneScene, Resolution } from '@/lib/phone-video';
 
 interface Report {
   [key: string]: string | number | boolean;
@@ -11,6 +11,8 @@ interface Report {
 // "Phone test" uses made-up scenes; "Build on this phone" uses the picked files.
 export default function PhoneTest({ picked }: { picked: PhoneScene[] }) {
   const [count, setCount] = useState(160);
+  const [animate, setAnimate] = useState(false);
+  const [resolution, setResolution] = useState<Resolution>(1080);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -39,7 +41,8 @@ export default function PhoneTest({ picked }: { picked: PhoneScene[] }) {
         import('@/lib/phone-video'),
         import('@/lib/phone-test'),
       ]);
-      const support = await checkPhoneSupport('vertical');
+      Object.assign(info, { animation: animate, resolution: `${resolution}p` });
+      const support = await checkPhoneSupport('vertical', resolution);
       Object.assign(info, {
         webCodecs: support.webCodecs,
         h264Video: support.video,
@@ -55,6 +58,8 @@ export default function PhoneTest({ picked }: { picked: PhoneScene[] }) {
       }
       const result = await buildVideoOnPhone(scenes, {
         orientation: 'vertical',
+        animate,
+        resolution,
         onProgress: (n, total) => setStatus(`Building scene ${n} / ${total}… keep this screen open`),
       });
       const seconds = result.durations.reduce((a, b) => a + b, 0);
@@ -63,6 +68,9 @@ export default function PhoneTest({ picked }: { picked: PhoneScene[] }) {
         videoMinutes: (seconds / 60).toFixed(1),
         buildSeconds: (result.timings.totalMs / 1000).toFixed(1),
         sizeMB: (result.video.size / 1e6).toFixed(1),
+        frames: result.frames,
+        framesPerSecondBuilt: (result.frames / (result.timings.totalMs / 1000)).toFixed(1),
+        savedTo: result.storage,
         soundEncoder: result.audioEncoder === 'native' ? 'phone (AAC)' : 'backup (AAC)',
       });
       setVideo(URL.createObjectURL(result.video));
@@ -96,12 +104,28 @@ export default function PhoneTest({ picked }: { picked: PhoneScene[] }) {
           className="w-24 rounded bg-neutral-900 border border-neutral-700 px-2 py-1"
         />
       </label>
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={animate} onChange={(e) => setAnimate(e.target.checked)} disabled={busy} />
+        Animation (slow zoom / pan and fades — much slower to build)
+      </label>
+      <label className="flex items-center gap-2 text-sm">
+        Size
+        <select
+          value={resolution}
+          onChange={(e) => setResolution(Number(e.target.value) as Resolution)}
+          disabled={busy}
+          className="rounded bg-neutral-900 border border-neutral-700 px-2 py-1"
+        >
+          <option value={1080}>1080p (sharpest)</option>
+          <option value={720}>720p (faster, smaller)</option>
+        </select>
+      </label>
       <button
         onClick={() => run('test')}
         disabled={busy}
         className="w-full rounded-lg bg-indigo-600 py-3 font-semibold disabled:opacity-40"
       >
-        {busy ? status || 'Working…' : `Run phone test (${count} scenes)`}
+        {busy ? status || 'Working…' : `Run phone test (${count} scenes${animate ? ', animated' : ''}, ${resolution}p)`}
       </button>
       {picked.length > 0 && (
         <button
