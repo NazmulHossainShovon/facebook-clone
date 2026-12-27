@@ -170,11 +170,18 @@ function drawMoving(
   const W = ctx.canvas.width;
   const H = ctx.canvas.height;
   const m = move(Math.min(1, Math.max(0, p)));
+  // Skip the background when the moved picture already covers the whole
+  // frame (usual for pictures made in the video's own shape): one less
+  // full-frame draw per frame on a slow phone. 2 px spare for rounding.
+  const fit = Math.min(W / img.width, H / img.height);
+  const covers =
+    (img.width * fit * m.zoom - W) / 2 >= Math.abs(m.dx * W) + 2 &&
+    (img.height * fit * m.zoom - H) / 2 >= Math.abs(m.dy * H) + 2;
   ctx.save();
   ctx.translate(W / 2 + m.dx * W, H / 2 + m.dy * H);
   ctx.scale(m.zoom, m.zoom);
   ctx.translate(-W / 2, -H / 2);
-  ctx.drawImage(bg, 0, 0);
+  if (!covers) ctx.drawImage(bg, 0, 0);
   drawFitted(ctx, img, W, H);
   ctx.restore();
 }
