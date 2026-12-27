@@ -59,7 +59,7 @@ frame more detail, so pictures stay closer to the original than the old CRF
 The route accepts up to 200 scenes (`MAX_SCENES`, was 100) and downloads 16
 files at a time, so memory stays well under the 2 GB limit.
 
-## Building the video on the phone (testing)
+## Building the video on the phone
 
 On 2026-12-26 a 160-scene build used up Vercel Blob's free uploads: about 340
 uploads per build (each image and voice is a file), against 2,000 per rolling 30
@@ -79,8 +79,16 @@ itself, `@mediabunny/aac-encoder` (a small built-in encoder) is loaded instead.
 minutes) and shows what the phone supports, the build time and the file size. It
 can also build from picked files with no uploads. On a desktop (Linux Chrome, 8
 cores) 160 scenes took 29 s and made a 41.6 MB, 20-minute file; video and sound
-lengths matched and scene changes landed within about 20 ms. The Reel Maker still
-builds on the server until the phone test passes on the target phone (Oppo A16e).
+lengths matched and scene changes landed within about 20 ms. On the target phone
+(Oppo A16e, Chrome, 4 GB) on 2026-12-27: 160 scenes in 128 s, 41.6 MB, with the
+phone's own AAC encoder.
+
+Since 2026-12-27 the Reel Maker's "Build video" builds on the phone: no uploads,
+the screen is kept on while it runs (Wake Lock), and the MP4 is offered with Save
+video. The logo uses the same placement as the preview (checked against a
+server-built frame: same spot and size; the server's blurred background is very
+slightly softer). The server build (Blob uploads + `/api/render`) is now only a
+fallback for browsers that cannot make H.264 video themselves.
 
 ## Picking images
 

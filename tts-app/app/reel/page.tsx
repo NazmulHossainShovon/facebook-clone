@@ -490,82 +490,121 @@ export default function ReelMaker() {
     localStorage.removeItem(LOGO_KEY);
   };
 
+  // Builds the video on the phone itself (lib/phone-video.ts): no uploads, so
+  // no Vercel Blob limits. Phones whose browser cannot make videos fall back
+  // to the server build below.
   const buildVideo = async () => {
     setError(null);
     setVideo(null);
+    const name = `reel-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.mp4`;
+    // Keep the screen on while building: a sleeping phone pauses the page.
+    let wakeLock: WakeLockSentinel | undefined;
     try {
-      const run = newId();
-      const total = cards.length * 2 + (logo ? 1 : 0);
-      let done = 0;
-      setBuildStatus(`Uploading 0 / ${total}`);
-      // Retry each file a few times: with 80+ uploads on a phone connection,
-      // one dropped request should not fail the whole video.
-      const send = async (path: string, body: Blob) => {
-        let r: Awaited<ReturnType<typeof upload>> | undefined;
-        for (let attempt = 1; !r; attempt++) {
-          try {
-            r = await upload(path, body, { access: 'public', handleUploadUrl: '/api/blob-upload' });
-          } catch (e) {
-            if (attempt >= 3) throw new Error(`Upload of ${path.split('/').pop()} failed: ${e instanceof Error ? e.message : e}`);
-            await new Promise((ok) => setTimeout(ok, 1500 * attempt));
-          }
-        }
-        done++;
-        setBuildStatus(`Uploading ${done} / ${total}`);
-        return r.url;
-      };
-      // Upload a few at a time so a phone connection is not swamped.
-      const items: { imageUrl: string; audioUrl: string }[] = Array(cards.length);
-      const queue = cards.map((c, i) => ({ c, i }));
-      const worker = async () => {
-        for (let job = queue.shift(); job; job = queue.shift()) {
-          const { c, i } = job;
-          const [imageUrl, audioUrl] = await Promise.all([
-            send(`inputs/${run}/img-${i + 1}.${extOf(c.image!.file.name, 'jpg')}`, c.image!.file),
-            send(`inputs/${run}/voice-${i + 1}.mp3`, c.audio!.blob),
-          ]);
-          items[i] = { imageUrl, audioUrl };
-        }
-      };
-      await Promise.all([worker(), worker(), worker()]);
+      wakeLock = await navigator.wakeLock?.request('screen');
+    } catch {
+      // Not allowed or not supported: the build still runs.
+    }
+    try {
+      setBuildStatus('Getting ready…');
+      const { buildVideoOnPhone, checkPhoneSupport } = await import('@/lib/phone-video');
+      const support = await checkPhoneSupport(orientation);
+      if (!support.webCodecs || !support.video) {
+        await buildOnServer(name);
+        return;
+      }
       const logoBody =
         logo && logoAspect && activeLogoSettings
-          ? {
-              url: await send(`inputs/${run}/logo.png`, await (await fetch(logo)).blob()),
-              ...logoPlacement(activeLogoSettings, logoAspect, orientation),
-            }
+          ? { image: await (await fetch(logo)).blob(), ...logoPlacement(activeLogoSettings, logoAspect, orientation) }
           : undefined;
-
-      setBuildStatus('Building video… keep this screen open (about 1 min)');
-      const res = await fetch('/api/render', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items, logo: logoBody, orientation }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error?.message ?? `Video build failed (${res.status})`);
-      // Pull the video onto the phone, then delete it from Blob storage so
-      // nothing is left behind. If that fails, fall back to the online link
-      // (the server deletes leftovers after a day anyway).
-      setBuildStatus('Saving video to this phone…');
-      const name = `reel-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.mp4`;
-      try {
-        const vr = await fetch(data.videoUrl);
-        if (!vr.ok) throw new Error(`Video fetch failed (${vr.status})`);
-        const local = URL.createObjectURL(await vr.blob());
-        setVideo({ url: local, downloadUrl: local, fileName: name, seconds: data.totalSeconds, local: true, orientation });
-        fetch('/api/delete-video', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: data.videoUrl }),
-        }).catch(() => {});
-      } catch {
-        setVideo({ url: data.videoUrl, downloadUrl: data.downloadUrl, fileName: name, seconds: data.totalSeconds, local: false, orientation });
-      }
+      const result = await buildVideoOnPhone(
+        cards.map((c) => ({ image: c.image!.file, audio: c.audio!.blob })),
+        {
+          orientation,
+          logo: logoBody,
+          onProgress: (n, total) => setBuildStatus(`Building scene ${n} / ${total}… keep this screen open`),
+        },
+      );
+      const url = URL.createObjectURL(result.video);
+      const seconds = result.durations.reduce((a, b) => a + b, 0);
+      setVideo({ url, downloadUrl: url, fileName: name, seconds, local: true, orientation });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      wakeLock?.release().catch(() => {});
       setBuildStatus('');
+    }
+  };
+
+  // Old way, only for phones that cannot build videos themselves: uploads every
+  // image and voice to Vercel Blob (about 340 uploads for 160 scenes, out of
+  // 2,000 free per 30 days) and builds on the server.
+  const buildOnServer = async (name: string) => {
+    const run = newId();
+    const total = cards.length * 2 + (logo ? 1 : 0);
+    let done = 0;
+    setBuildStatus(`Uploading 0 / ${total}`);
+    // Retry each file a few times: with 80+ uploads on a phone connection,
+    // one dropped request should not fail the whole video.
+    const send = async (path: string, body: Blob) => {
+      let r: Awaited<ReturnType<typeof upload>> | undefined;
+      for (let attempt = 1; !r; attempt++) {
+        try {
+          r = await upload(path, body, { access: 'public', handleUploadUrl: '/api/blob-upload' });
+        } catch (e) {
+          if (attempt >= 3) throw new Error(`Upload of ${path.split('/').pop()} failed: ${e instanceof Error ? e.message : e}`);
+          await new Promise((ok) => setTimeout(ok, 1500 * attempt));
+        }
+      }
+      done++;
+      setBuildStatus(`Uploading ${done} / ${total}`);
+      return r.url;
+    };
+    // Upload a few at a time so a phone connection is not swamped.
+    const items: { imageUrl: string; audioUrl: string }[] = Array(cards.length);
+    const queue = cards.map((c, i) => ({ c, i }));
+    const worker = async () => {
+      for (let job = queue.shift(); job; job = queue.shift()) {
+        const { c, i } = job;
+        const [imageUrl, audioUrl] = await Promise.all([
+          send(`inputs/${run}/img-${i + 1}.${extOf(c.image!.file.name, 'jpg')}`, c.image!.file),
+          send(`inputs/${run}/voice-${i + 1}.mp3`, c.audio!.blob),
+        ]);
+        items[i] = { imageUrl, audioUrl };
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    const logoBody =
+      logo && logoAspect && activeLogoSettings
+        ? {
+            url: await send(`inputs/${run}/logo.png`, await (await fetch(logo)).blob()),
+            ...logoPlacement(activeLogoSettings, logoAspect, orientation),
+          }
+        : undefined;
+
+    setBuildStatus('Building video… keep this screen open (about 1 min)');
+    const res = await fetch('/api/render', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items, logo: logoBody, orientation }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error?.message ?? `Video build failed (${res.status})`);
+    // Pull the video onto the phone, then delete it from Blob storage so
+    // nothing is left behind. If that fails, fall back to the online link
+    // (the server deletes leftovers after a day anyway).
+    setBuildStatus('Saving video to this phone…');
+    try {
+      const vr = await fetch(data.videoUrl);
+      if (!vr.ok) throw new Error(`Video fetch failed (${vr.status})`);
+      const local = URL.createObjectURL(await vr.blob());
+      setVideo({ url: local, downloadUrl: local, fileName: name, seconds: data.totalSeconds, local: true, orientation });
+      fetch('/api/delete-video', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: data.videoUrl }),
+      }).catch(() => {});
+    } catch {
+      setVideo({ url: data.videoUrl, downloadUrl: data.downloadUrl, fileName: name, seconds: data.totalSeconds, local: false, orientation });
     }
   };
 
