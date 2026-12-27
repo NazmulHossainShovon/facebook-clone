@@ -8,8 +8,8 @@
 //
 // Optional motion ("animate"): each picture slowly zooms or pans, changing
 // from scene to scene, with a short fade between pictures. That needs 24
-// frames a second instead of ~1, so it takes much longer to build; it is
-// being tried on the phone test page first. Animated videos are written to
+// frames a second instead of ~1, so it takes much longer to build. The Reel
+// Maker always uses it (at 720p). Animated videos are written to
 // the browser's private disk (OPFS), not kept in memory, because they are
 // several times larger.
 //
@@ -64,7 +64,9 @@ const CHANNELS = 2;
 const MAX_HOLD_SECONDS = 1;
 // Still pictures: a modest bitrate already looks sharp. Moving pictures need more.
 const VIDEO_BITRATE = 2_000_000;
-const MOTION_BITRATE = 3_000_000;
+// Moving pictures at 720p (the Reel Maker's size); scaled up by area for 1080p.
+// 2026-12-27: at ~1.3 Mbps scene starts looked blurry on her phone, then sharpened.
+const MOTION_BITRATE_720 = 3_000_000;
 const FPS = 24;
 const FADE_SECONDS = 0.35;
 const AUDIO_BITRATE = 128_000;
@@ -239,9 +241,11 @@ export async function buildVideoOnPhone(
   });
   const videoSource = new CanvasSource(canvas, {
     codec: 'avc',
-    bitrate: Math.round((animate ? MOTION_BITRATE : VIDEO_BITRATE) * s * s),
+    bitrate: animate ? Math.round(MOTION_BITRATE_720 * (resolution / 720) ** 2) : Math.round(VIDEO_BITRATE * s * s),
+    // Spend more data on hard frames (scene starts, fades), less on easy ones.
+    bitrateMode: 'variable',
     // Seconds. Still pictures are held for up to a second, so this is a key
-    // frame every few pictures; plus one at every scene change (below).
+    // frame every few pictures; still videos also get one at every scene change.
     keyFrameInterval: 2,
   });
   const audioSource = new AudioBufferSource({ codec: 'aac', bitrate: AUDIO_BITRATE });
@@ -305,7 +309,9 @@ export async function buildVideoOnPhone(
             drawMoving(ctx, bg, img, move, p);
           }
           drawLogo(ctx, logo);
-          await videoSource.add(t, 1 / FPS, n === first ? { keyFrame: true } : undefined);
+          // No forced key frame at scene starts: a key frame redraws the whole
+          // picture from scratch, which looked blurry for a moment on her phone.
+          await videoSource.add(t, 1 / FPS);
           frames++;
         }
         // Keep the scene's last look for the next scene's fade.
