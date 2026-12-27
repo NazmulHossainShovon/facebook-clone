@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { upload } from '@vercel/blob/client';
+import PhoneTest from './PhoneTest';
 
 interface RenderResult {
   videoUrl: string;
@@ -80,8 +81,15 @@ export default function VideoTest() {
   return (
     <main className="min-h-screen bg-neutral-950 text-neutral-100 p-4 max-w-xl mx-auto space-y-5">
       <h1 className="text-xl font-bold">Video build test</h1>
+
+      <PhoneTest
+        picked={Array.from({ length: pairs }, (_, i) => ({ image: images[i], audio: audios[i] }))}
+      />
+
+      <h2 className="font-semibold pt-2">Your own files</h2>
       <p className="text-sm text-neutral-400">
-        Pick images and voices. They are paired by file name order (image 1 + voice 1, …).
+        Pick images and voices. They are paired by file name order (image 1 + voice 1, …). &quot;Build on this
+        phone&quot; above uses them with no uploads; the button below builds on the server (uses Vercel Blob).
       </p>
 
       <label className="block space-y-1">
@@ -126,7 +134,7 @@ export default function VideoTest() {
         disabled={busy || pairs === 0}
         className="w-full rounded-lg bg-indigo-600 py-3 font-semibold disabled:opacity-40"
       >
-        {busy ? status : 'Build video'}
+        {busy ? status : 'Build video on the server'}
       </button>
 
       {error && <p className="text-sm text-red-400 break-words">{error}</p>}
