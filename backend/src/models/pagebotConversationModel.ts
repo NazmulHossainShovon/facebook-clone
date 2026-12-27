@@ -80,6 +80,14 @@ export interface IPagebotAttachment {
   /** type "ad" / "link" (where the customer opened the chat from): the ad's id, or the link's ref=... */
   adId?: string;
   ref?: string;
+  /** Our own copy of `url` in object storage (Facebook's links expire after a while). */
+  storedKey?: string;
+  /** Our own copy of `imageUrl` (an ad's or a shared post's photo). */
+  storedImageKey?: string;
+  /** Failed copy attempts; the hourly job stops trying after a few. */
+  storeTries?: number;
+  /** Our copy was deleted after the keep period (90 days, 30 for videos). */
+  removed?: boolean;
 }
 
 export interface IPagebotMessage extends Document {
@@ -106,6 +114,10 @@ const attachmentSchema = new Schema<IPagebotAttachment>(
     imageUrl: { type: String },
     adId: { type: String },
     ref: { type: String },
+    storedKey: { type: String },
+    storedImageKey: { type: String },
+    storeTries: { type: Number },
+    removed: { type: Boolean },
   },
   { _id: false }
 );
@@ -124,6 +136,8 @@ const pagebotMessageSchema = new Schema<IPagebotMessage>(
   { timestamps: { createdAt: true, updatedAt: false } }
 );
 pagebotMessageSchema.index({ conversationId: 1, createdAt: 1 });
+// For the jobs that copy customer files to storage and delete them after the keep period
+pagebotMessageSchema.index({ createdAt: 1 });
 
 export const PagebotMessage = mongoose.model<IPagebotMessage>(
   "PagebotMessage",

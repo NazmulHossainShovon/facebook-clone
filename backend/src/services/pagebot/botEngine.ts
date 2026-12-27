@@ -10,6 +10,7 @@ import {
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
 import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply, MAX_MEDIA_BYTES } from "./aiResponder";
+import { queueMediaCopy, storedUrl } from "./mediaStore";
 import { videoUrlToFrames, VIDEO_FRAMES_NOTE } from "./videoFrames";
 import {
   applyOrderEdit,
@@ -648,7 +649,7 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
   if (msg?.is_echo && sentByUs(msg.app_id)) {
     // Our own message whose id we never got back (Facebook answered too slowly, or a long reply
     // failed halfway). It is the bot's, not an owner reply, so the bot keeps going.
-    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text, attachments, mid });
+    queueMediaCopy(await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text, attachments, mid }));
     return false;
   }
   if (msg?.is_echo) {
@@ -661,7 +662,9 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
       // Learn which apps send on a shop's behalf (a phone app, another tool, an automation)
       console.log(`[pagebot] Page message from app ${appId} (not ours): treated as an owner reply`);
     }
-    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid, appId });
+    queueMediaCopy(
+      await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid, appId })
+    );
     await PagebotConversation.updateOne(
       { _id: conversation._id },
       { ...(automated ? {} : ownerTookOver(conversation)), lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
@@ -684,7 +687,9 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
   if (conversation.pendingReferral) await PagebotConversation.updateOne({ _id: conversation._id }, { pendingReferral: null });
 
   const replyToMid = msg?.reply_to?.mid;
-  await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid, replyToMid });
+  const saved = await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid, replyToMid });
+  // Keep our own copy of the files (Facebook's links expire); in the background, so the reply isn't slowed
+  queueMediaCopy(saved);
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     { lastMessageAt: new Date(), lastMessagePreview: text || `[${attachments.map((a) => a.type).join(", ")}]` }
@@ -975,21 +980,34 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<Cha
   return turns;
 }
 
+/** Downloads an attachment's file from Facebook, or from our own copy once Facebook's link has expired. */
+async function fetchMediaOrCopy(a: IPagebotAttachment, which: "url" | "imageUrl", maxBytes: number | undefined, kind: string) {
+  const fromFacebook = a[which] ? await fetchMedia(a[which]!, maxBytes, kind) : null;
+  if (fromFacebook) return fromFacebook;
+  const copy = await storedUrl(a, which);
+  return copy ? fetchMedia(copy, maxBytes, kind) : null;
+}
+
 /** Adds one attachment to the turn for the AI: images and voice as they are, a video as a few key frames. */
 async function addMedia(turn: ChatTurn, a: IPagebotAttachment) {
   turn.media ??= [];
   turn.skippedMedia ??= [];
   if (isShared(a)) {
     // The post's photo, when we could read it (its caption is already in the text)
-    const photo = a.imageUrl ? await fetchMedia(a.imageUrl, undefined, "image") : null;
+    const photo = a.imageUrl ? await fetchMediaOrCopy(a, "imageUrl", undefined, "image") : null;
     if (photo) turn.media.push(photo);
     return;
   }
   if (a.type === "video") {
     // A few sharp frames instead of the whole video (cached by URL, so not downloaded again).
     // Without ffmpeg, or if that fails, a small video (up to 15 MB) is sent whole.
-    const frames = await videoUrlToFrames(a.url);
-    const video = frames ? null : await fetchMedia(a.url, MAX_MEDIA_BYTES, a.type);
+    let frames = await videoUrlToFrames(a.url);
+    if (!frames) {
+      // Facebook's link may have expired: try our own copy (cached under the same key)
+      const copy = await storedUrl(a);
+      if (copy) frames = await videoUrlToFrames(copy, undefined, a.url);
+    }
+    const video = frames ? null : await fetchMediaOrCopy(a, "url", MAX_MEDIA_BYTES, a.type);
     if (frames) {
       turn.media.push(...frames);
       if (!turn.text.includes(VIDEO_FRAMES_NOTE)) turn.text = `${turn.text} ${VIDEO_FRAMES_NOTE}`.trim();
@@ -997,7 +1015,7 @@ async function addMedia(turn: ChatTurn, a: IPagebotAttachment) {
     else turn.skippedMedia.push(a.type);
     return;
   }
-  const media = ["image", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
+  const media = ["image", "audio"].includes(a.type) ? await fetchMediaOrCopy(a, "url", undefined, a.type) : null;
   if (media) turn.media.push(media);
   else turn.skippedMedia.push(a.type);
 }

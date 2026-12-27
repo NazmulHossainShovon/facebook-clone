@@ -58,6 +58,8 @@ import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import { PagebotShop } from "../models/pagebotShopModel";
 import { PagebotProduct } from "../models/pagebotProductModel";
 import { PagebotConversation, PagebotMessage } from "../models/pagebotConversationModel";
+import * as s3 from "../services/s3Service";
+import { mediaCopiesSettled } from "../services/pagebot/mediaStore";
 import { PagebotOrder } from "../models/pagebotOrderModel";
 
 const mockedGraph = graph as jest.Mocked<typeof graph>;
@@ -88,6 +90,8 @@ beforeAll(async () => {
   process.env.FB_APP_SECRET = APP_SECRET;
   process.env.PAGEBOT_VERIFY_TOKEN = "verify-me";
   process.env.PAGEBOT_COMBINE_MS = "0"; // answer at once; the combining test sets its own wait
+  // Copying customer files to storage downloads them too; it has its own tests (pagebotMedia.test.ts)
+  process.env.PAGEBOT_STORE_MEDIA = "false";
   const uri = new URL(BASE_URI);
   uri.pathname = "/pagebot-test";
   await mongoose.connect(uri.toString());
@@ -1700,5 +1704,90 @@ describe("customers who come from an ad or an m.me link", () => {
   it("attaches a referral that comes with the Get Started button", async () => {
     await event("ref-start", { postback: { title: "Get Started", payload: "GET_STARTED", mid: "ref-start-1", referral: { source: "SHORTLINK", ref: `p_${productId}` } } });
     expect(history().at(-1)!.text).toBe('[opened the chat from the shop\'s link for: "Mesh Sleeve Black Dress", its photo is attached] Get Started');
+  });
+});
+
+describe("our copies of customer files", () => {
+  const PAGE = "3131313131";
+  let shopId: string;
+  const event = (psid: string, extra: any) => enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, ...extra } as any);
+
+  beforeAll(async () => {
+    shopId = String((await PagebotShop.create({ ownerId: owner._id, name: "Media Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") }))._id);
+  });
+  beforeEach(() => {
+    process.env.PAGEBOT_STORE_MEDIA = "true";
+    mockedAi.generateReply.mockResolvedValue({ reply: "দেখছি আপু", handoff: false });
+  });
+  afterEach(() => {
+    process.env.PAGEBOT_STORE_MEDIA = "false";
+    jest.restoreAllMocks();
+    mockedAi.generateReply.mockReset();
+  });
+
+  it("copies a customer's photo to storage in the background", async () => {
+    jest.spyOn(axios, "get").mockImplementation(async (_url: string, options?: any) =>
+      options?.responseType === "stream"
+        ? ({ data: Readable.from([Buffer.from("jpeg-bytes")]), headers: { "content-type": "image/jpeg" } } as any)
+        : ({ data: Buffer.from("jpeg-bytes"), headers: { "content-type": "image/jpeg" } } as any)
+    );
+    const upload = jest.spyOn(s3, "uploadStreamToS3").mockImplementation(async (stream, key) => {
+      for await (const _chunk of stream) void _chunk;
+      return `http://storage/${key}`;
+    });
+    await event("media-1", { message: { mid: "media-1-a", text: "", attachments: [{ type: "image", payload: { url: "https://scontent.xx.fbcdn.net/p.jpg" } }] } });
+    await mediaCopiesSettled();
+
+    const [photo] = (await PagebotMessage.findOne({ mid: "media-1-a" }))!.attachments;
+    expect(photo.storedKey).toMatch(new RegExp(`^pagebot/${shopId}/`));
+    expect(upload).toHaveBeenCalledWith(expect.anything(), photo.storedKey, "image/jpeg", s3.privateBucket);
+    // The bot still answered, using Facebook's link
+    expect(mockedAi.generateReply).toHaveBeenCalled();
+  });
+
+  it("gives the AI our copy once Facebook's link has expired", async () => {
+    const conversation = await PagebotConversation.create({ shopId, psid: "media-2" });
+    await PagebotMessage.create({
+      shopId, conversationId: conversation._id, role: "customer", text: "eta ache?", mid: "media-2-a",
+      attachments: [{ type: "image", url: "https://scontent.xx.fbcdn.net/expired.jpg", storedKey: `pagebot/${shopId}/c/photo` }],
+    });
+    jest.spyOn(s3, "getPresignedDownloadUrl").mockResolvedValue("https://storage.example/signed-photo");
+    const get = jest.spyOn(axios, "get").mockImplementation(async (url: string) => {
+      if (url.includes("expired")) throw new Error("403");
+      return { data: Buffer.from("jpeg-bytes"), headers: { "content-type": "image/jpeg" } } as any;
+    });
+    await resumeUnansweredChats();
+
+    const turn = (mockedAi.generateReply.mock.calls.at(-1)![2] as ai.ChatTurn[]).at(-1)!;
+    expect(turn.media).toHaveLength(1);
+    expect(get).toHaveBeenCalledWith("https://storage.example/signed-photo", expect.anything());
+  });
+
+  it("the Inbox gets private links to our copies, and a removed file stays marked removed", async () => {
+    const conversation = await PagebotConversation.create({ shopId, psid: "media-3" });
+    await PagebotMessage.create({
+      shopId, conversationId: conversation._id, role: "customer", text: "", mid: "media-3-a",
+      attachments: [
+        { type: "image", url: "https://scontent.xx.fbcdn.net/p.jpg", storedKey: `pagebot/${shopId}/c/p` },
+        { type: "video", url: "https://scontent.xx.fbcdn.net/v.mp4", removed: true },
+      ],
+    });
+    jest.spyOn(s3, "getPresignedDownloadUrl").mockImplementation(async (key) => `https://storage.example/${key}?signed`);
+    const res = await request(app)
+      .get(`/api/pagebot/shops/${shopId}/conversations/${conversation._id}/messages`)
+      .set("Authorization", `Bearer ${generateToken(owner)}`);
+    expect(res.status).toBe(200);
+    const [photo, video] = res.body[0].attachments;
+    expect(photo.url).toBe(`https://storage.example/pagebot/${shopId}/c/p?signed`);
+    expect(photo).not.toHaveProperty("storedKey");
+    expect(video).toMatchObject({ type: "video", removed: true });
+  });
+
+  it("deleting the shop deletes its stored files", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Doomed Shop" });
+    const wipe = jest.spyOn(s3, "deleteObjectsWithPrefix").mockResolvedValue(3);
+    const res = await request(app).delete(`/api/pagebot/shops/${shop._id}`).set("Authorization", `Bearer ${generateToken(owner)}`);
+    expect(res.status).toBe(204);
+    expect(wipe).toHaveBeenCalledWith(`pagebot/${shop._id}/`, s3.privateBucket);
   });
 });

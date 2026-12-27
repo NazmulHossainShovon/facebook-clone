@@ -206,8 +206,8 @@ async function download(url: string, file: string, maxBytes: number): Promise<vo
  * Key frames of a video at a URL (a customer's Messenger video). Null when ffmpeg is missing, the
  * video is bigger than maxBytes or can't be read: then the caller may send the video whole.
  */
-export async function videoUrlToFrames(url: string, maxBytes = MAX_VIDEO_BYTES): Promise<Media[] | null> {
-  const cached = cache.get(url);
+export async function videoUrlToFrames(url: string, maxBytes = MAX_VIDEO_BYTES, cacheKey = url): Promise<Media[] | null> {
+  const cached = cache.get(cacheKey);
   if (cached) return cached;
   if (!(await hasFfmpeg())) return null;
   try {
@@ -217,7 +217,7 @@ export async function videoUrlToFrames(url: string, maxBytes = MAX_VIDEO_BYTES):
       return framesFromFile(input, dir);
     });
     if (!frames.length) return null;
-    return remember(url, frames);
+    return remember(cacheKey, frames);
   } catch (error: any) {
     console.warn(`[pagebot] could not take frames from a video: ${error?.message}`);
     return null;

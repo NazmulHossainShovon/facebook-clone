@@ -49,8 +49,11 @@ export type Message = {
   _id: string;
   role: "customer" | "bot" | "owner";
   text: string;
-  /** title / imageUrl: a shared Facebook post's caption and (when readable) photo. */
-  attachments: { type: string; url: string; title?: string; imageUrl?: string; ref?: string }[];
+  /**
+   * title / imageUrl: a shared Facebook post's caption and (when readable) photo.
+   * removed: our copy was deleted after the keep period (90 days, videos 30), so there is nothing to show.
+   */
+  attachments: { type: string; url: string; title?: string; imageUrl?: string; ref?: string; removed?: boolean }[];
   createdAt: string;
 };
 

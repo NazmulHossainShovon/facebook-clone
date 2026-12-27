@@ -14,7 +14,18 @@ const roleStyle: Record<Message["role"], string> = {
 };
 const roleLabel: Record<Message["role"], string> = { customer: "Customer", bot: "PageBot", owner: "You" };
 
+const MEDIA_TYPES = ["image", "video", "audio", "file"];
+const typeName: Record<string, string> = { image: "Photo", video: "Video", audio: "Voice message", file: "File" };
+
 function Attachment({ a }: { a: Message["attachments"][number] }) {
+  if (a.removed && MEDIA_TYPES.includes(a.type)) {
+    // Our copy was deleted after the keep period, and Facebook's own link has expired by then
+    return (
+      <span className="mt-1 block rounded border border-dashed border-gray-400 px-2 py-1 text-xs italic opacity-80">
+        {typeName[a.type]} no longer stored (older than {a.type === "video" ? "30" : "90"} days)
+      </span>
+    );
+  }
   if (a.type === "image") {
     // eslint-disable-next-line @next/next/no-img-element
     return <img src={a.url} alt="" className="mt-1 max-h-48 rounded" />;
@@ -28,7 +39,7 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
     // A post the customer shared into the chat
     return (
       <a href={a.url} target="_blank" rel="noreferrer" className="mt-1 block rounded border border-gray-300 p-2 text-sm">
-        {a.imageUrl && (
+        {a.imageUrl && !a.removed && (
           // eslint-disable-next-line @next/next/no-img-element
           <img src={a.imageUrl} alt="" className="mb-1 max-h-40 rounded" />
         )}

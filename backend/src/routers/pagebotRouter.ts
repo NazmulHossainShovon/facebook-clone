@@ -26,6 +26,7 @@ import { ChatTurn } from "../services/pagebot/aiResponder";
 import { videoToFrames, VIDEO_FRAMES_NOTE } from "../services/pagebot/videoFrames";
 import { cancelOrder, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
+import { attachmentForInbox, deleteShopMedia } from "../services/pagebot/mediaStore";
 
 /**
  * PageBot API (see nextapp/app/pagebot/README.md for the full reference).
@@ -184,6 +185,7 @@ shops.delete(
       PagebotConversation.deleteMany({ shopId }),
       PagebotOrder.deleteMany({ shopId }),
       PagebotShop.deleteOne({ _id: shopId }),
+      deleteShopMedia(shopId),
     ]);
     res.status(204).end();
   })
@@ -334,8 +336,13 @@ shops.get(
       $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
     })
       .sort({ createdAt: -1 })
-      .limit(200);
-    res.json(messages.reverse());
+      .limit(200)
+      .lean();
+    // Our copies of customer files are private: the Inbox gets short-lived links to them
+    const shown = await Promise.all(
+      messages.reverse().map(async (m) => ({ ...m, attachments: await Promise.all(m.attachments.map(attachmentForInbox)) }))
+    );
+    res.json(shown);
   })
 );
 

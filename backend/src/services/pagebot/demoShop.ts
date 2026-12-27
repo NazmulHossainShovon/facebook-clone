@@ -1,6 +1,7 @@
 import { IPagebotShop, PagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
 import { PagebotConversation, PagebotMessage } from "../../models/pagebotConversationModel";
+import { deleteShopMedia } from "./mediaStore";
 import { PagebotOrder } from "../../models/pagebotOrderModel";
 
 /**
@@ -186,6 +187,7 @@ export async function createDemoShop(ownerId: string): Promise<IPagebotShop> {
       PagebotMessage.deleteMany({ shopId: previous._id }),
       PagebotConversation.deleteMany({ shopId: previous._id }),
       PagebotOrder.deleteMany({ shopId: previous._id }),
+      deleteShopMedia(previous._id),
       PagebotShop.deleteOne({ _id: previous._id }),
     ]);
   }

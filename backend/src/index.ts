@@ -29,6 +29,7 @@ import { registerChatHandlers } from "./socketHandlers/chatHandler";
 import passport from "./config/passport";
 import { isAuth } from "./utils";
 import { resumeUnansweredChats } from "./services/pagebot/botEngine";
+import { startMediaJobs } from "./services/pagebot/mediaStore";
 
 export const userSocketMap = new Map<string, string>();
 
@@ -148,7 +149,8 @@ if (process.env.NODE_ENV !== "test") {
   // Delete old dub uploads and dubbed videos from storage, hourly
   startDubCleanup();
   // Local storage starts empty: create the bucket on first run
-  ensureBucket().catch((error) =>
-    console.error("Object storage is not reachable; uploads will fail:", error.message)
-  );
+  ensureBucket()
+    .catch((error) => console.error("Object storage is not reachable; uploads will fail:", error.message))
+    // PageBot: keep copies of customer files (copy missed ones, delete ones past the keep period), hourly
+    .finally(startMediaJobs);
 }

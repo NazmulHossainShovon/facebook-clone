@@ -19,6 +19,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox. The bot's own messages are told apart by our app id, and apps listed as automatic don't pause it (see "Who sent a Page message"). The pause ends by itself once the owner has been quiet for 6 hours and the customer writes again (see "When the bot comes back after an owner reply").
 * **Ads and product links**: A customer who opens the chat from a click-to-Messenger ad or from a product's m.me link (Products → "Copy Messenger link") is understood: "eta koto?" is about that ad's or link's product (see "Ads and m.me links").
+* **Customer files kept**: photos, videos, voice messages, files and the photos of ads and shared posts are copied to our own private storage in the background, because Facebook's links expire. The Inbox shows them through short-lived private links; copies are deleted after 90 days (videos after 30) (see "Customer files").
 * **Survives restarts**: Chats a backend restart left unanswered are answered when the server starts (see "After a restart").
 * **Dead Page token warning**: When Facebook stops accepting the Page token, the dashboard shows "Page needs reconnecting" (see "When the Page token stops working").
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
@@ -299,6 +300,20 @@ An owner reply (from Meta's Page inbox, a phone app, or the PageBot Inbox) pause
 
 The webhook tells Facebook "got it" before the bot answers, and the bot waits a few seconds to combine quick messages, so a restart in between used to leave a saved message unanswered for good. Now `resumeUnansweredChats()` runs once the server connects to MongoDB: every chat on a connected shop (bot on, token working) whose last message is the customer's, written within the last **2 hours** (`RESUME_WINDOW_MS`), and not paused, gets its answer, one chat at a time. A chat that already got its reply is skipped, so a second restart answers nothing twice. This assumes one backend process (the per-customer queue lives in memory).
 
+### Customer files
+
+Facebook's links to customer photos, videos and voice messages stop working after a while, so old photos in the Inbox broke and the AI lost "the one I sent". Now `mediaStore.ts` keeps our own copy:
+
+* **When**: right after a message is saved, in the background (2 copies at a time, streamed, so memory stays small). The reply is not slowed: the AI still uses Facebook's fresh link first and falls back to our copy only when that link has expired (videos too: frames from our copy are cached under the Facebook link).
+* **What**: customer (and owner) `image`, `video`, `audio` and `file` attachments, plus the photo of an ad or a shared post. Not a "link" attachment's photo: that is our own product photo already. Limits: videos up to 100 MB, everything else 25 MB.
+* **Where**: `pagebot/<shopId>/<conversationId>/<random>` in the **private bucket** (`STORAGE_PRIVATE_BUCKET`; dev: `fb-clone-private` in the local SeaweedFS, which anonymous users can't read). The main bucket stays public for product photos. The Inbox API swaps each copy for a signed link valid for 1 hour and never returns the storage key.
+* **Fields** on an attachment: `storedKey` (copy of `url`), `storedImageKey` (copy of `imageUrl`), `storeTries` (failed attempts), `removed` (copy deleted after the keep period). Facebook's own link is kept as well.
+* **Hourly job** (`startMediaJobs`, also at startup): copies files from the last 14 days that were missed (a restart, a failed download; at most 3 tries each), then deletes copies older than **90 days** (`PAGEBOT_MEDIA_KEEP_DAYS`), videos after **30 days** (`PAGEBOT_VIDEO_KEEP_DAYS`). The message stays; the Inbox shows "Photo no longer stored (older than 90 days)". Facebook still has the original in the Page's own inbox.
+* **Deleting**: deleting a shop (or replacing the demo shop) deletes its whole folder.
+* **Why 90/30 days** (decided 2026-12-27): covers delivery, complaints, returns and returning customers; videos are big and rarely needed later; keeping less is safer for privacy. Rough size: a busy shop's photos and voice clips ≈ 10 MB/day ≈ 0.9 GB per 90 days, so Backblaze B2's free 10 GB holds about 10 such shops (videos fill it fastest).
+* **Tested on real data (2026-12-27)**: at startup the job copied a voice message and two photos from earlier real Messenger chats into `fb-clone-private`; a direct link answers 403, the signed link loads the file, and product photos in the public bucket still load. Gotcha: if the private bucket gets created while SeaweedFS is restarting, SeaweedFS can answer "NoSuchBucket" to reads until it is restarted again (`docker restart fb-storage`).
+* **On a server**: create a private bucket (Backblaze B2: "Private" bucket type) and set `STORAGE_PRIVATE_BUCKET`. Without it customer files fall back to the public bucket (random, unguessable names, but readable by anyone who has the link) and the backend logs a warning.
+
 ### When the Page token stops working
 
 A Page token stops working when the admin changes their Facebook password, loses their role on the Page, or removes the app. Facebook then answers code 190. On the first such failure (a bot reply, an owner reply from the PageBot inbox) the shop gets `fbTokenError` and `fbTokenErrorAt`:
@@ -374,6 +389,10 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
 | `FB_GRAPH_VERSION` | no | Default `v23.0` |
 | `FFMPEG_PATH` | no | Default `ffmpeg`. Used to take key frames from customer videos; without it videos are sent whole |
+| `STORAGE_PRIVATE_BUCKET` | on a server | Private bucket for customer files (dev default `fb-clone-private`). Unset in production = the public bucket, with a warning |
+| `PAGEBOT_MEDIA_KEEP_DAYS` | no | Default `90`. Copies of customer photos, voice messages and files are deleted after this many days |
+| `PAGEBOT_VIDEO_KEEP_DAYS` | no | Default `30`. The same for videos |
+| `PAGEBOT_STORE_MEDIA` | no | `false` = don't copy customer files (only Facebook's expiring links are kept) |
 
 ## Setting Up Facebook (development, no App Review needed)
 
@@ -435,10 +454,10 @@ Good things to try: prices and sizes, the out-of-stock georgette kurti, a produc
 
 ```bash
 cd backend
-TEST_MONGODB_URI=mongodb://localhost:27017/x npx jest src/tests/pagebot.test.ts
+TEST_MONGODB_URI=mongodb://localhost:27017/x npx jest src/tests/pagebot.test.ts src/tests/pagebotMedia.test.ts
 ```
 
-Graph API and Gemini are mocked; a local MongoDB is needed (the test uses a `pagebot-test` database and drops it). For the real AI, use the dashboard **Test Playground**.
+Graph API and Gemini are mocked; a local MongoDB is needed (the tests use `pagebot-test` and `pagebot-media-test` databases and drop them). `pagebot.test.ts` turns customer-file copying off (`PAGEBOT_STORE_MEDIA=false`) except in its own describe; `pagebotMedia.test.ts` covers copying, retries, private links and the 90/30-day cleanup with storage mocked. For the real AI, use the dashboard **Test Playground**.
 
 Two kinds of tests, on purpose:
 
