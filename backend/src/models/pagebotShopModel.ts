@@ -25,6 +25,12 @@ export interface IPagebotShop extends Document {
   /** Set when Facebook rejected the Page token (see isDeadTokenError); cleared by reconnecting. */
   fbTokenError?: string;
   fbTokenErrorAt?: Date;
+  /**
+   * The Pages offered by the last "Connect with Facebook" login, waiting for the owner to pick one
+   * (Page tokens encrypted). Kept for 15 minutes; never returned by the API.
+   */
+  fbLoginPages?: { id: string; name: string; tokenEnc: string; pictureUrl?: string; canMessage: boolean }[];
+  fbLoginPagesAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -50,6 +56,8 @@ const pagebotShopSchema = new Schema<IPagebotShop>(
     fbConnectedAt: { type: Date },
     fbTokenError: { type: String },
     fbTokenErrorAt: { type: Date },
+    fbLoginPages: { type: [Schema.Types.Mixed], select: false, default: undefined },
+    fbLoginPagesAt: { type: Date, select: false },
   },
   { timestamps: true }
 );

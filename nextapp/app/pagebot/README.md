@@ -318,9 +318,23 @@ Facebook's links to customer photos, videos and voice messages stop working afte
 
 A Page token stops working when the admin changes their Facebook password, loses their role on the Page, or removes the app. Facebook then answers code 190. On the first such failure (a bot reply, an owner reply from the PageBot inbox) the shop gets `fbTokenError` and `fbTokenErrorAt`:
 
-* The dashboard shows "⚠️ Page needs reconnecting" in the shop list and sidebar, and on the shop page a red box with the reason plus the connect form (Page ID filled in).
+* The dashboard shows "⚠️ Page needs reconnecting" in the shop list and sidebar, and on the shop page a red box with the reason plus the **Connect with Facebook** button.
 * Customer messages are still saved, but no AI call is made for a reply that could not be delivered, and order status messages are recorded as not sent with the reason.
-* Connecting again with a new token clears it. Other Facebook errors (a customer who blocked the Page, the 24-hour window) don't flag the shop.
+* Connecting again (with Connect with Facebook, or a pasted token) clears it. Other Facebook errors (a customer who blocked the Page, the 24-hour window) don't flag the shop.
+
+### Connect with Facebook
+
+The shop page's **Connect with Facebook** button (or **Switch Page** when one is connected) uses Facebook Login for Business:
+
+1. The dashboard asks `GET /shops/:shopId/facebook/login` for Facebook's login address. It carries our configuration id (`PAGEBOT_FB_LOGIN_CONFIG_ID`, which lists the permissions) and a signed `state` (shop, PageBot user, 15 minutes).
+2. The owner logs in on Facebook, picks their Page(s) and allows the permissions. Facebook sends them back to `FRONTEND_URL/pagebot/facebook-callback?code=…&state=…`.
+3. That page sends the code and state to `POST /shops/facebook/callback`. The backend checks the state was signed for this same PageBot user, swaps the code for a user token, swaps that for a long-lived one (~60 days) and reads `/me/accounts`. Page tokens read with a long-lived user token **never expire** (checked: `expires_at: 0`).
+4. The Pages are kept on the shop for 15 minutes with their tokens encrypted (`fbLoginPages`, never sent to the browser). The picker shows each Page; ones where the owner's role can't send messages, or that are already in another shop, can't be chosen.
+5. `POST /shops/:shopId/facebook/pages/:pageId` connects the chosen Page exactly like the pasted-token form (check the token, subscribe the Page to the webhook, save it encrypted) and forgets the list. Switching to a different Page unsubscribes the old one.
+
+The old paste-a-token form is still there under "Advanced" for testing.
+
+Facebook also gives the token a **data access window** of about 90 days (`data_access_expires_at`), renewed while the person keeps using the app. If it lapses, sends fail with code 190 and the shop shows "Page needs reconnecting" (see above); one click on Connect with Facebook fixes it.
 
 ### Why the AI does not retype the order on "confirm"
 
@@ -361,7 +375,11 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | GET / POST | `/api/pagebot/shops` | List / create shops |
 | POST | `/api/pagebot/shops/demo` | Create (or reset) the fictional demo shop for the logged-in user |
 | GET / PATCH / DELETE | `/api/pagebot/shops/:shopId` | Read / update / delete a shop (delete removes all its data) |
-| POST | `/api/pagebot/shops/:shopId/facebook` | Connect a Page: `{ pageId, pageAccessToken }`; checks the token and subscribes the Page to the app |
+| GET | `/api/pagebot/shops/:shopId/facebook/login` | `{ url }`: Facebook's login dialog for Connect with Facebook (503 if `PAGEBOT_FB_LOGIN_CONFIG_ID` or `FB_APP_ID` is missing) |
+| POST | `/api/pagebot/shops/facebook/callback` | `{ code, state }` from Facebook → `{ shopId, pages: [{ id, name, pictureUrl?, canMessage, inAnotherShop }] }`; 403 if the login was started by another PageBot user |
+| GET | `/api/pagebot/shops/:shopId/facebook/pages` | The Pages from the last login (empty after 15 minutes) |
+| POST | `/api/pagebot/shops/:shopId/facebook/pages/:pageId` | Connect one of those Pages |
+| POST | `/api/pagebot/shops/:shopId/facebook` | Advanced: connect with a pasted `{ pageId, pageAccessToken }`; checks the token and subscribes the Page to the app |
 | DELETE | `/api/pagebot/shops/:shopId/facebook` | Disconnect the Page |
 | GET / POST | `/api/pagebot/shops/:shopId/products` | List / create products |
 | PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product |
@@ -385,6 +403,8 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `PAGEBOT_AUTOMATION_APP_IDS` | no | Comma-separated app ids whose Page messages are automatic (e.g. Meta's own auto-replies, once their id is known): kept in the chat but they don't pause the bot |
 | `PAGEBOT_OWNER_RESUME_HOURS` | no | Default `6`. After an owner reply the bot stays paused for that customer until the owner has been quiet this long; then the customer's next message turns it back on. `0` = only the Inbox "Resume bot" button does |
 | `FB_APP_SECRET` | for Messenger | Meta app → App settings → Basic → App secret. Webhooks are rejected without it |
+| `PAGEBOT_FB_LOGIN_CONFIG_ID` | for Connect with Facebook | Facebook Login for Business → Configurations → the configuration's ID. Ours: `29184264364608614` ("PageBot Connect Page"). Not secret |
+| `FRONTEND_URL` | for Connect with Facebook | Default `http://localhost:3000`. Facebook sends owners back to `FRONTEND_URL/pagebot/facebook-callback` |
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
 | `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
 | `FB_GRAPH_VERSION` | no | Default `v23.0` |
@@ -400,9 +420,10 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 2. Add the **Messenger** product.
 3. Expose the backend over public HTTPS, e.g. `cloudflared tunnel --url http://localhost:4000` or `ngrok http 4000`.
 4. Messenger → **Webhooks**: callback URL `https://<tunnel>/api/pagebot/webhook`, verify token = `PAGEBOT_VERIFY_TOKEN`. Subscribe to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`.
-5. Messenger → **Access tokens**: add the Page (you need full control of the Page) and **Generate token**. Copy the Page ID and token.
-6. In PageBot → shop → **Facebook Page**, paste the Page ID and token → **Connect Page**. This also subscribes the Page to the app.
-7. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
+5. **Facebook Login for Business** → Configurations → **Create configuration**: login variation General, token type **User access token**, permissions `pages_show_list`, `pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `business_management`. Put its ID in `PAGEBOT_FB_LOGIN_CONFIG_ID` and restart the backend. (A System-user token would need a business portfolio.)
+6. Redirect address: in development mode `http://localhost…` addresses are allowed automatically (Meta refuses to save them in "Valid OAuth Redirect URIs"). On a real domain, add `https://<frontend>/pagebot/facebook-callback` there.
+7. In PageBot → shop → **Connect with Facebook**, log in, choose the Page → **Connect**. This subscribes the Page to the app. (Advanced fallback: Messenger → Access tokens → Generate token, then paste the Page ID and token.)
+8. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
 
 ### Our test setup (done 2026-12-24, works end to end)
 
@@ -410,7 +431,8 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 * **Meta app**: "PageBot Test" (app ID `1931914158180350`), created in Meta's new app flow: use case **"Engage with customers on Messenger from Meta"**, no business portfolio. Permissions on: `pages_messaging`, `pages_manage_metadata`, `pages_show_list`, `pages_read_engagement`, Business Asset User Profile Access (customer names).
 * **Where things are in the new dashboard**: Use cases → Customize → **Messenger API Settings**: "1. Configure webhooks" (callback URL + verify token → Verify and save), "2. Generate access tokens" (Connect the Page in a Facebook popup → Add Subscriptions: `messages`, `message_echoes`, `messaging_postbacks` → Generate the Page token). App secret: App settings → Basic → Show.
 * **Tunnel**: `ngrok http --url=preparatorily-coriaceous-nathaniel.ngrok-free.dev 4000` (ngrok is installed as a snap and already has an auth token). This is the account's free fixed "dev domain" (dashboard.ngrok.com → Domains), so the webhook URL `https://preparatorily-coriaceous-nathaniel.ngrok-free.dev/api/pagebot/webhook` stays the same across restarts and never needs re-saving in Meta. (Plain `ngrok http 4000` gives a new random address each time.) The webhook check can be tried by hand: `curl "https://<tunnel>/api/pagebot/webhook?hub.mode=subscribe&hub.verify_token=<token>&hub.challenge=hi"` answers `hi`.
-* **Backend `.env`**: `PAGEBOT_VERIFY_TOKEN` (a random string we made) and `FB_APP_SECRET`. Restart the backend after changing `.env` (ts-node-dev only restarts on code changes).
+* **Connect with Facebook** (tested 2026-12-28): configuration "PageBot Connect Page" (`29184264364608614`); logging in and choosing "Nilachol Fashion Test" connected it to the demo shop with a never-expiring Page token holding all 5 permissions, and the Page stayed subscribed to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`.
+* **Backend `.env`**: `PAGEBOT_VERIFY_TOKEN` (a random string we made), `FB_APP_SECRET` and `PAGEBOT_FB_LOGIN_CONFIG_ID`. Restart the backend after changing `.env` (ts-node-dev only restarts on code changes).
 * **"Object does not exist … requires pages_read_engagement" on Connect Page**: a new app's Page token could not read the Page's name, even with the permission added. `getPageInfo` now falls back to `/me` and then to the name "Facebook Page <id>"; subscribing the Page still proves the token belongs to it (fixed 2026-12-24).
 * Safety notes from setting this up with Claude: the person signs in, reveals and pastes secrets (verify token, app secret, Page token) and clicks Facebook's login popups themselves; Claude did the rest in the browser pane.
 
@@ -489,7 +511,6 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 
 ## Known Limitations / Roadmap
 
-* **Facebook Login connect flow** instead of pasting a Page token (needs `pages_show_list` etc.; long-lived Page tokens from the user token).
 * **Comment replies**: answer "price?" comments publicly and send a private reply (`feed` webhook + `pages_manage_engagement`).
 * **Send product photos** back to customers (needs publicly reachable image URLs).
 * **Durable queue**: processing is in-process. A restart no longer loses replies (unanswered chats from the last 2 hours are answered on startup), but the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.

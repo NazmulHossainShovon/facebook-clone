@@ -14,7 +14,9 @@ function linkClass(isActive: boolean): string {
 
 export default function PagebotSidebar() {
   const pathname = usePathname() || "/pagebot";
-  const shopId = pathname.match(/^\/pagebot\/([^/]+)/)?.[1];
+  const segment = pathname.match(/^\/pagebot\/([^/]+)/)?.[1];
+  // /pagebot/facebook-callback is where Facebook's login comes back to, not a shop
+  const shopId = segment === "facebook-callback" ? undefined : segment;
   const [shop, setShop] = useState<Shop | null>(null);
 
   useEffect(() => {

@@ -27,6 +27,7 @@ export default function ShopSettings() {
   const [pageId, setPageId] = useState("");
   const [pageToken, setPageToken] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [openingFacebook, setOpeningFacebook] = useState(false);
 
   useEffect(() => {
     apiClient
@@ -91,6 +92,26 @@ export default function ShopSettings() {
     }
   };
 
+  // Connect with Facebook: go to Facebook's login dialog; it comes back to /pagebot/facebook-callback
+  const connectWithFacebook = async () => {
+    setOpeningFacebook(true);
+    setNotice(null);
+    try {
+      const res = await apiClient.get(`/api/pagebot/shops/${shopId}/facebook/login`);
+      sessionStorage.setItem("pagebot:fb-login-shop", shopId);
+      window.location.href = res.data.url;
+    } catch (err) {
+      setNotice({ kind: "error", text: errorMessage(err) });
+      setOpeningFacebook(false);
+    }
+  };
+
+  const facebookButton = (label: string, style = primaryButton) => (
+    <button type="button" className={style} onClick={connectWithFacebook} disabled={openingFacebook}>
+      {openingFacebook ? "Opening Facebook…" : label}
+    </button>
+  );
+
   const disconnect = async () => {
     if (!confirm("Disconnect this Facebook Page? The bot will stop answering on it.")) return;
     try {
@@ -137,7 +158,7 @@ export default function ShopSettings() {
             Page&apos;s access token
             {shop.fbTokenErrorAt ? ` on ${new Date(shop.fbTokenErrorAt).toLocaleString()}` : ""}. This happens when the
             Page admin changes their Facebook password, loses their role on the Page, or removes the app. Customer
-            messages are still saved in the Inbox. Generate a new Page token in the Meta app and connect again below.
+            messages are still saved in the Inbox. Click “Connect with Facebook” below to connect it again.
             <span className="mt-1 block text-xs text-red-600">{shop.fbTokenError}</span>
           </div>
         ) : null}
@@ -146,15 +167,25 @@ export default function ShopSettings() {
             <div className="text-sm">
               Connected to <strong>{shop.fbPageName}</strong> <span className="text-gray-500">(ID {shop.fbPageId})</span>
             </div>
-            <button type="button" className={secondaryButton} onClick={disconnect}>
-              Disconnect
-            </button>
+            <div className="flex gap-2">
+              {facebookButton("Switch Page", secondaryButton)}
+              <button type="button" className={secondaryButton} onClick={disconnect}>
+                Disconnect
+              </button>
+            </div>
           </div>
         ) : (
-          <form onSubmit={connect} className="space-y-3">
+          <div className="space-y-3">
             <p className="text-sm text-gray-600">
-              MVP setup: paste the Page ID and a Page access token from your Meta app (see the README for the exact
-              steps). Later this becomes a one-click “Continue with Facebook” button.
+              Log in with the Facebook account that manages your Page, choose the Page, and PageBot starts answering
+              its Messenger chats.
+            </p>
+            {facebookButton("Connect with Facebook")}
+            <details className="text-sm">
+              <summary className="cursor-pointer text-gray-500">Advanced: paste a Page token instead</summary>
+          <form onSubmit={connect} className="mt-3 space-y-3">
+            <p className="text-sm text-gray-600">
+              For testing: paste the Page ID and a Page access token from your Meta app (see the README).
             </p>
             <div>
               <label className={labelClass}>Page ID</label>
@@ -175,6 +206,8 @@ export default function ShopSettings() {
               {connecting ? "Connecting…" : "Connect Page"}
             </button>
           </form>
+            </details>
+          </div>
         )}
         <div className="mt-4 rounded bg-gray-50 p-3 text-xs text-gray-600">
           Webhook URL for the Meta app dashboard (must be public HTTPS, e.g. through a Cloudflare Tunnel or ngrok):

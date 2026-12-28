@@ -2,6 +2,7 @@ import express, { NextFunction, Request, Response } from "express";
 import asyncHandler from "express-async-handler";
 import mongoose from "mongoose";
 import { z } from "zod";
+import jwt from "jsonwebtoken";
 import { isAuth } from "../utils";
 import { IPagebotShop, PagebotShop } from "../models/pagebotShopModel";
 import { PagebotProduct } from "../models/pagebotProductModel";
@@ -11,6 +12,9 @@ import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import {
   getPageInfo,
   isValidSignature,
+  listManagedPages,
+  loginDialogUrl,
+  userTokenFromCode,
   parseWebhookJson,
   subscribePageToApp,
   unsubscribePageFromApp,
@@ -193,6 +197,41 @@ shops.delete(
 
 // --- Facebook Page connection --------------------------------------------------------------
 
+/**
+ * Connects a Page to the shop: checks the token belongs to that Page, subscribes the Page to our
+ * webhook and saves the token encrypted. Shared by "Connect with Facebook" and the pasted-token form.
+ */
+async function connectPage(shop: IPagebotShop, pageId: string, token: string, res: Response): Promise<void> {
+  const taken = await PagebotShop.findOne({ fbPageId: pageId, _id: { $ne: shop._id } });
+  if (taken) {
+    res.status(409).json({ message: "This Facebook Page is already connected to another shop" });
+    return;
+  }
+  let page: { id: string; name: string };
+  try {
+    page = await getPageInfo(pageId, token);
+    if (page.id !== pageId) throw new Error("The token does not belong to this Page");
+    await subscribePageToApp(pageId, token);
+  } catch (error: any) {
+    res.status(400).json({ message: error.message });
+    return;
+  }
+  // Switching to another Page: stop the old one's webhook
+  const previous = await PagebotShop.findById(shop._id).select("+fbPageAccessTokenEnc");
+  if (previous?.fbPageId && previous.fbPageId !== pageId && previous.fbPageAccessTokenEnc) {
+    await unsubscribePageFromApp(previous.fbPageId, decryptToken(previous.fbPageAccessTokenEnc)).catch(() => undefined);
+  }
+  await PagebotShop.updateOne(
+    { _id: shop._id },
+    {
+      $set: { fbPageId: page.id, fbPageName: page.name, fbPageAccessTokenEnc: encryptToken(token), fbConnectedAt: new Date() },
+      $unset: { fbTokenError: "", fbTokenErrorAt: "", fbLoginPages: "", fbLoginPagesAt: "" },
+    }
+  );
+  res.json(await PagebotShop.findById(shop._id));
+}
+
+// Advanced fallback: a Page ID and Page token pasted by hand (from the Graph API Explorer)
 shops.post(
   "/:shopId/facebook",
   loadShop,
@@ -203,31 +242,124 @@ shops.post(
       res
     );
     if (!body) return;
+    await connectPage(req.shop!, body.pageId, body.pageAccessToken, res);
+  })
+);
 
-    const taken = await PagebotShop.findOne({ fbPageId: body.pageId, _id: { $ne: req.shop!._id } });
-    if (taken) {
-      res.status(409).json({ message: "This Facebook Page is already connected to another shop" });
+// --- Connect with Facebook (Facebook Login for Business) --------------------------------------
+//
+// 1. GET  /:shopId/facebook/login       → the Facebook login dialog's URL (with a signed state)
+// 2. Facebook sends the owner back to FRONTEND_URL/pagebot/facebook-callback?code=...&state=...
+// 3. POST /facebook/callback {code,state} → exchanges the code, keeps the owner's Pages for 15 min
+// 4. POST /:shopId/facebook/pages/:pageId → connects the chosen Page
+// Page tokens stay on the server (encrypted); the browser only sees Page ids and names.
+
+const LOGIN_PAGES_MS = 15 * 60 * 1000;
+/** Facebook's role tasks: a Page the owner can't send messages from is useless to the bot. */
+const canMessageFrom = (tasks: string[]) => !tasks.length || tasks.includes("MESSAGING");
+const facebookRedirectUri = () => `${(process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "")}/pagebot/facebook-callback`;
+
+type LoginState = { shopId: string; uid: string; purpose: string };
+
+shops.get(
+  "/:shopId/facebook/login",
+  loadShop,
+  (req: ShopRequest, res) => {
+    const configId = process.env.PAGEBOT_FB_LOGIN_CONFIG_ID?.trim();
+    if (!configId || !process.env.FB_APP_ID?.trim()) {
+      res.status(503).json({ message: "Connect with Facebook is not set up on this server (FB_APP_ID and PAGEBOT_FB_LOGIN_CONFIG_ID)" });
       return;
     }
-    let page: { id: string; name: string };
+    const state = jwt.sign(
+      { shopId: String(req.shop!._id), uid: String(req.user!._id), purpose: "pagebot-fb-login" },
+      process.env.JWT_SECRET as string,
+      { expiresIn: "15m" }
+    );
+    res.json({ url: loginDialogUrl(configId, facebookRedirectUri(), state) });
+  }
+);
+
+shops.post(
+  "/facebook/callback",
+  asyncHandler(async (req, res) => {
+    const body = parse(z.object({ code: z.string().min(1), state: z.string().min(1) }), req.body, res);
+    if (!body) return;
+    let state: LoginState;
     try {
-      page = await getPageInfo(body.pageId, body.pageAccessToken);
-      if (page.id !== body.pageId) throw new Error("The token does not belong to this Page");
-      await subscribePageToApp(body.pageId, body.pageAccessToken);
+      state = jwt.verify(body.state, process.env.JWT_SECRET as string) as LoginState;
+    } catch {
+      res.status(400).json({ message: "This Facebook login has expired. Click Connect with Facebook again." });
+      return;
+    }
+    // The login must have been started by this same PageBot account
+    if (state.purpose !== "pagebot-fb-login" || state.uid !== String(req.user!._id)) {
+      res.status(403).json({ message: "This Facebook login was started from another PageBot account" });
+      return;
+    }
+    const shop = await PagebotShop.findOne({ _id: state.shopId, ownerId: req.user!._id });
+    if (!shop) {
+      res.status(404).json({ message: "Shop not found in your account" });
+      return;
+    }
+    let pages;
+    try {
+      pages = await listManagedPages(await userTokenFromCode(body.code, facebookRedirectUri()));
     } catch (error: any) {
       res.status(400).json({ message: error.message });
       return;
     }
-    req.shop!.set({
-      fbPageId: page.id,
-      fbPageName: page.name,
-      fbPageAccessTokenEnc: encryptToken(body.pageAccessToken),
-      fbConnectedAt: new Date(),
-      fbTokenError: undefined,
-      fbTokenErrorAt: undefined,
-    });
-    await req.shop!.save();
-    res.json(await PagebotShop.findById(req.shop!._id));
+    const waiting = pages.map((p) => ({
+      id: p.id,
+      name: p.name,
+      tokenEnc: encryptToken(p.accessToken),
+      ...(p.pictureUrl && { pictureUrl: p.pictureUrl }),
+      canMessage: canMessageFrom(p.tasks),
+    }));
+    await PagebotShop.updateOne({ _id: shop._id }, { fbLoginPages: waiting, fbLoginPagesAt: new Date() });
+    res.json({ shopId: String(shop._id), pages: await loginPagesForBrowser(shop._id) });
+  })
+);
+
+/** The waiting Pages as the browser may see them (no tokens), and which shop each is already in. */
+async function loginPagesForBrowser(shopId: mongoose.Types.ObjectId) {
+  const shop = await PagebotShop.findById(shopId).select("+fbLoginPages +fbLoginPagesAt");
+  if (!shop?.fbLoginPages || !shop.fbLoginPagesAt || Date.now() - shop.fbLoginPagesAt.getTime() > LOGIN_PAGES_MS) return [];
+  const ids = shop.fbLoginPages.map((p) => p.id);
+  const elsewhere = await PagebotShop.find({ fbPageId: { $in: ids }, _id: { $ne: shopId } }).select("fbPageId");
+  const taken = new Set(elsewhere.map((s) => s.fbPageId));
+  return shop.fbLoginPages.map((p) => ({
+    id: p.id,
+    name: p.name,
+    ...(p.pictureUrl && { pictureUrl: p.pictureUrl }),
+    canMessage: p.canMessage,
+    inAnotherShop: taken.has(p.id),
+  }));
+}
+
+shops.get(
+  "/:shopId/facebook/pages",
+  loadShop,
+  asyncHandler(async (req: ShopRequest, res) => {
+    res.json(await loginPagesForBrowser(req.shop!._id));
+  })
+);
+
+shops.post(
+  "/:shopId/facebook/pages/:pageId",
+  loadShop,
+  asyncHandler(async (req: ShopRequest, res) => {
+    const shop = await PagebotShop.findById(req.shop!._id).select("+fbLoginPages +fbLoginPagesAt");
+    const fresh = shop?.fbLoginPagesAt && Date.now() - shop.fbLoginPagesAt.getTime() <= LOGIN_PAGES_MS;
+    const page = fresh ? shop!.fbLoginPages?.find((p) => p.id === req.params.pageId) : undefined;
+    if (!page) {
+      res.status(404).json({ message: "That Page is not in your latest Facebook login. Click Connect with Facebook again." });
+      return;
+    }
+    if (!page.canMessage) {
+      res.status(400).json({ message: "Your role on this Page can't send messages. A Page admin must connect it." });
+      return;
+    }
+    await connectPage(req.shop!, page.id, decryptToken(page.tokenEnc), res);
   })
 );
 

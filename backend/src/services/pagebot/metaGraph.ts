@@ -185,3 +185,82 @@ export function isValidSignature(rawBody: Buffer, header: string | undefined, ap
   if (!/^[0-9a-f]{64}$/i.test(given)) return false;
   return crypto.timingSafeEqual(Buffer.from(given, "hex"), Buffer.from(expected, "hex"));
 }
+
+// --- Facebook Login for Business (the dashboard's "Connect with Facebook" button) -------------------
+
+/** A Page the person who logged in manages, with its Page token (never sent to the browser). */
+export type ManagedPage = { id: string; name: string; accessToken: string; tasks: string[]; pictureUrl?: string };
+
+function appCredentials() {
+  const clientId = process.env.FB_APP_ID?.trim();
+  const clientSecret = process.env.FB_APP_SECRET?.trim();
+  if (!clientId || !clientSecret) throw new Error("FB_APP_ID and FB_APP_SECRET must be set to connect with Facebook");
+  return { client_id: clientId, client_secret: clientSecret };
+}
+
+/**
+ * The Facebook login dialog. `configId` is the Facebook Login for Business configuration (it lists
+ * the permissions PageBot asks for); `state` comes back unchanged and proves the login started here.
+ */
+export function loginDialogUrl(configId: string, redirectUri: string, state: string): string {
+  const params = new URLSearchParams({
+    client_id: process.env.FB_APP_ID?.trim() || "",
+    redirect_uri: redirectUri,
+    state,
+    config_id: configId,
+    response_type: "code",
+  });
+  return `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth?${params}`;
+}
+
+/**
+ * Turns the login dialog's code into a long-lived user token (about 60 days). Page tokens read with
+ * a long-lived user token don't expire, which is what the bot needs.
+ */
+export async function userTokenFromCode(code: string, redirectUri: string): Promise<string> {
+  const credentials = appCredentials();
+  try {
+    const short = await axios.get(`${GRAPH}/oauth/access_token`, {
+      params: { ...credentials, redirect_uri: redirectUri, code },
+      timeout: 15000,
+    });
+    const long = await axios.get(`${GRAPH}/oauth/access_token`, {
+      params: { ...credentials, grant_type: "fb_exchange_token", fb_exchange_token: short.data.access_token },
+      timeout: 15000,
+    });
+    return long.data.access_token;
+  } catch (error) {
+    throw graphError(error);
+  }
+}
+
+/** The Pages this person manages, with their Page tokens (all pages of the list). */
+export async function listManagedPages(userToken: string): Promise<ManagedPage[]> {
+  const pages: ManagedPage[] = [];
+  let url: string | undefined = `${GRAPH}/me/accounts`;
+  let params: Record<string, string> | undefined = {
+    fields: "id,name,access_token,tasks,picture{url}",
+    limit: "100",
+    access_token: userToken,
+  };
+  try {
+    while (url && pages.length < 500) {
+      const res: { data: any } = await axios.get(url, { params, timeout: 15000 });
+      for (const p of res.data?.data || []) {
+        if (!p?.id || !p?.access_token) continue;
+        pages.push({
+          id: String(p.id),
+          name: p.name || `Facebook Page ${p.id}`,
+          accessToken: p.access_token,
+          tasks: Array.isArray(p.tasks) ? p.tasks : [],
+          pictureUrl: p.picture?.data?.url,
+        });
+      }
+      url = res.data?.paging?.next; // the next link already carries every parameter
+      params = undefined;
+    }
+  } catch (error) {
+    throw graphError(error);
+  }
+  return pages;
+}

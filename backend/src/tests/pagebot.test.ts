@@ -6,6 +6,7 @@ import crypto from "crypto";
 import request from "supertest";
 import mongoose from "mongoose";
 import axios from "axios";
+import jwt from "jsonwebtoken";
 
 jest.mock("../services/pagebot/metaGraph", () => {
   const actual = jest.requireActual("../services/pagebot/metaGraph");
@@ -18,6 +19,8 @@ jest.mock("../services/pagebot/metaGraph", () => {
     getPostPicture: jest.fn(),
     sendTyping: jest.fn(),
     sendText: jest.fn(),
+    userTokenFromCode: jest.fn(),
+    listManagedPages: jest.fn(),
   };
 });
 jest.mock("../services/pagebot/aiResponder", () => {
@@ -1789,5 +1792,121 @@ describe("our copies of customer files", () => {
     const res = await request(app).delete(`/api/pagebot/shops/${shop._id}`).set("Authorization", `Bearer ${generateToken(owner)}`);
     expect(res.status).toBe(204);
     expect(wipe).toHaveBeenCalledWith(`pagebot/${shop._id}/`, s3.privateBucket);
+  });
+});
+
+describe("Connect with Facebook", () => {
+  const auth = (user = owner) => ({ Authorization: `Bearer ${generateToken(user)}` });
+  let shopId: string;
+  const stateFor = (shop: string, uid = owner._id, purpose = "pagebot-fb-login") =>
+    jwt.sign({ shopId: shop, uid, purpose }, process.env.JWT_SECRET as string, { expiresIn: "15m" });
+
+  beforeAll(async () => {
+    shopId = String((await PagebotShop.create({ ownerId: owner._id, name: "Login Shop" }))._id);
+    await PagebotShop.create({ ownerId: stranger._id, name: "Someone Else", fbPageId: "5550002" });
+  });
+  beforeEach(() => {
+    process.env.FB_APP_ID = "1931914158180350";
+    process.env.PAGEBOT_FB_LOGIN_CONFIG_ID = "cfg-123";
+    process.env.FRONTEND_URL = "http://localhost:3000";
+    mockedGraph.userTokenFromCode.mockResolvedValue("long-lived-user-token");
+    mockedGraph.listManagedPages.mockResolvedValue([
+      { id: "5550001", name: "Nilachol Test", accessToken: "page-token-1", tasks: ["MESSAGING", "MODERATE"], pictureUrl: "https://fb/p1.jpg" },
+      { id: "5550002", name: "Taken Page", accessToken: "page-token-2", tasks: ["MESSAGING"] },
+      { id: "5550003", name: "Analyst Only", accessToken: "page-token-3", tasks: ["ANALYZE"] },
+    ]);
+    mockedGraph.getPageInfo.mockImplementation(async (id: string) => ({ id, name: `Page ${id}` }));
+    mockedGraph.subscribePageToApp.mockResolvedValue(undefined);
+    mockedGraph.unsubscribePageFromApp.mockResolvedValue(undefined);
+  });
+  afterEach(() => {
+    delete process.env.PAGEBOT_FB_LOGIN_CONFIG_ID;
+  });
+
+  it("gives the Facebook login dialog with our configuration, return address and a signed state", async () => {
+    const res = await request(app).get(`/api/pagebot/shops/${shopId}/facebook/login`).set(auth());
+    expect(res.status).toBe(200);
+    const url = new URL(res.body.url);
+    expect(url.origin + url.pathname).toMatch(/^https:\/\/www\.facebook\.com\/v[\d.]+\/dialog\/oauth$/);
+    expect(url.searchParams.get("config_id")).toBe("cfg-123");
+    expect(url.searchParams.get("client_id")).toBe("1931914158180350");
+    expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:3000/pagebot/facebook-callback");
+    expect(url.searchParams.get("response_type")).toBe("code");
+    const state = jwt.verify(url.searchParams.get("state")!, process.env.JWT_SECRET as string) as any;
+    expect(state).toMatchObject({ shopId, uid: owner._id, purpose: "pagebot-fb-login" });
+  });
+
+  it("says so when the server has no login configuration", async () => {
+    delete process.env.PAGEBOT_FB_LOGIN_CONFIG_ID;
+    const res = await request(app).get(`/api/pagebot/shops/${shopId}/facebook/login`).set(auth());
+    expect(res.status).toBe(503);
+  });
+
+  it("lists the owner's Pages without their tokens, marking the ones that can't be used", async () => {
+    const res = await request(app)
+      .post("/api/pagebot/shops/facebook/callback")
+      .set(auth())
+      .send({ code: "fb-code", state: stateFor(shopId) });
+    expect(res.status).toBe(200);
+    expect(mockedGraph.userTokenFromCode).toHaveBeenCalledWith("fb-code", "http://localhost:3000/pagebot/facebook-callback");
+    expect(res.body.shopId).toBe(shopId);
+    expect(res.body.pages).toEqual([
+      { id: "5550001", name: "Nilachol Test", pictureUrl: "https://fb/p1.jpg", canMessage: true, inAnotherShop: false },
+      { id: "5550002", name: "Taken Page", canMessage: true, inAnotherShop: true },
+      { id: "5550003", name: "Analyst Only", canMessage: false, inAnotherShop: false },
+    ]);
+    expect(JSON.stringify(res.body)).not.toContain("page-token");
+    // Kept on the server, encrypted
+    const shop = await PagebotShop.findById(shopId).select("+fbLoginPages");
+    expect(decryptToken(shop!.fbLoginPages![0].tokenEnc)).toBe("page-token-1");
+  });
+
+  it("refuses a login started by another account, or a forged or expired state", async () => {
+    const other = await request(app).post("/api/pagebot/shops/facebook/callback").set(auth(stranger)).send({ code: "c", state: stateFor(shopId) });
+    expect(other.status).toBe(403);
+    const forged = await request(app).post("/api/pagebot/shops/facebook/callback").set(auth()).send({ code: "c", state: "not-a-token" });
+    expect(forged.status).toBe(400);
+    const wrongPurpose = await request(app)
+      .post("/api/pagebot/shops/facebook/callback")
+      .set(auth())
+      .send({ code: "c", state: stateFor(shopId, owner._id, "something-else") });
+    expect(wrongPurpose.status).toBe(403);
+    expect(mockedGraph.userTokenFromCode).not.toHaveBeenCalled();
+  });
+
+  it("connects the chosen Page with its own token and forgets the list", async () => {
+    await request(app).post("/api/pagebot/shops/facebook/callback").set(auth()).send({ code: "fb-code", state: stateFor(shopId) });
+    const res = await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/5550001`).set(auth());
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ fbPageId: "5550001", fbPageName: "Page 5550001" });
+    expect(mockedGraph.subscribePageToApp).toHaveBeenCalledWith("5550001", "page-token-1");
+    const shop = await PagebotShop.findById(shopId).select("+fbPageAccessTokenEnc +fbLoginPages");
+    expect(decryptToken(shop!.fbPageAccessTokenEnc!)).toBe("page-token-1");
+    expect(shop!.fbLoginPages).toBeUndefined();
+    // The list is gone, so the same Page can't be connected from it again
+    const again = await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/5550001`).set(auth());
+    expect(again.status).toBe(404);
+  });
+
+  it("won't connect a Page the owner can't message from, one in another shop, or one not in the login", async () => {
+    await request(app).post("/api/pagebot/shops/facebook/callback").set(auth()).send({ code: "fb-code", state: stateFor(shopId) });
+    expect((await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/5550003`).set(auth())).status).toBe(400);
+    expect((await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/5550002`).set(auth())).status).toBe(409);
+    expect((await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/999`).set(auth())).status).toBe(404);
+  });
+
+  it("forgets the list after 15 minutes", async () => {
+    await request(app).post("/api/pagebot/shops/facebook/callback").set(auth()).send({ code: "fb-code", state: stateFor(shopId) });
+    await PagebotShop.updateOne({ _id: shopId }, { fbLoginPagesAt: new Date(Date.now() - 16 * 60 * 1000) });
+    expect((await request(app).get(`/api/pagebot/shops/${shopId}/facebook/pages`).set(auth())).body).toEqual([]);
+    expect((await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/5550001`).set(auth())).status).toBe(404);
+  });
+
+  it("switching to another Page stops the old Page's webhook", async () => {
+    await PagebotShop.updateOne({ _id: shopId }, { fbPageId: "5550009", fbPageName: "Old", fbPageAccessTokenEnc: encryptToken("old-token") });
+    await request(app).post("/api/pagebot/shops/facebook/callback").set(auth()).send({ code: "fb-code", state: stateFor(shopId) });
+    const res = await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/5550001`).set(auth());
+    expect(res.status).toBe(200);
+    expect(mockedGraph.unsubscribePageFromApp).toHaveBeenCalledWith("5550009", "old-token");
   });
 });
