@@ -12,7 +12,9 @@ import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
 import {
   getPageInfo,
   isValidSignature,
+  facebookUserId,
   listManagedPages,
+  parseSignedRequest,
   loginDialogUrl,
   userTokenFromCode,
   parseWebhookJson,
@@ -30,6 +32,8 @@ import { ChatTurn } from "../services/pagebot/aiResponder";
 import { videoToFrames, VIDEO_FRAMES_NOTE } from "../services/pagebot/videoFrames";
 import { cancelOrder, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
+import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
+import crypto from "crypto";
 import { attachmentForInbox, deleteShopMedia } from "../services/pagebot/mediaStore";
 
 /**
@@ -89,6 +93,100 @@ pagebotRouter.post("/webhook", (req, res) => {
     }
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Facebook's callbacks about people who used "Connect with Facebook"
+// (Meta app → Facebook Login for Business → Settings: Deauthorize callback URL and Data Deletion
+// Request URL). Facebook posts a form with `signed_request`, signed with our app secret.
+// ---------------------------------------------------------------------------------------------
+
+function signedRequestUser(req: Request, res: Response): string | null {
+  const appSecret = process.env.FB_APP_SECRET;
+  if (!appSecret) {
+    console.error("[pagebot] FB_APP_SECRET is not set: rejecting a Facebook callback");
+    res.sendStatus(500);
+    return null;
+  }
+  const data = parseSignedRequest(req.body?.signed_request, appSecret);
+  if (!data) {
+    res.status(400).json({ message: "Invalid signed_request" });
+    return null;
+  }
+  return data.user_id;
+}
+
+// Someone removed PageBot in their Facebook settings: the Page tokens their login gave stop working
+pagebotRouter.post(
+  "/facebook/deauthorize",
+  asyncHandler(async (req, res) => {
+    const fbUserId = signedRequestUser(req, res);
+    if (!fbUserId) return;
+    const result = await PagebotShop.updateMany(
+      { fbConnectedBy: fbUserId, fbPageId: { $exists: true } },
+      {
+        $set: {
+          fbTokenError: "The person who connected this Page removed PageBot from their Facebook settings",
+          fbTokenErrorAt: new Date(),
+        },
+      }
+    );
+    await PagebotShop.updateMany({ fbLoginUserId: fbUserId }, { $unset: { fbLoginPages: "", fbLoginPagesAt: "", fbLoginUserId: "" } });
+    console.log(`[pagebot] Facebook user removed the app: ${result.modifiedCount} shop(s) need reconnecting`);
+    res.sendStatus(200);
+  })
+);
+
+// Someone asked Facebook to delete the data PageBot got from their login: disconnect their Pages and
+// delete the tokens. Facebook wants back a link where they can check it, and a confirmation code.
+pagebotRouter.post(
+  "/facebook/data-deletion",
+  asyncHandler(async (req, res) => {
+    const fbUserId = signedRequestUser(req, res);
+    if (!fbUserId) return;
+    const result = await PagebotShop.updateMany(
+      { fbConnectedBy: fbUserId },
+      {
+        $unset: {
+          fbPageId: "",
+          fbPageName: "",
+          fbPageAccessTokenEnc: "",
+          fbConnectedAt: "",
+          fbConnectedBy: "",
+          fbTokenError: "",
+          fbTokenErrorAt: "",
+        },
+      }
+    );
+    await PagebotShop.updateMany({ fbLoginUserId: fbUserId }, { $unset: { fbLoginPages: "", fbLoginPagesAt: "", fbLoginUserId: "" } });
+    const code = crypto.randomBytes(8).toString("hex");
+    await PagebotDataDeletion.create({ code, fbUserId, shopsDisconnected: result.modifiedCount });
+    // The address Facebook reached us on (behind ngrok or a proxy it is the forwarded one)
+    const proto = (req.get("x-forwarded-proto") || req.protocol).split(",")[0].trim();
+    const base = (process.env.PAGEBOT_PUBLIC_URL || `${proto}://${req.get("host")}`).replace(/\/+$/, "");
+    res.json({ url: `${base}/api/pagebot/facebook/data-deletion/${code}`, confirmation_code: code });
+  })
+);
+
+// The status page Facebook links to
+pagebotRouter.get(
+  "/facebook/data-deletion/:code",
+  asyncHandler(async (req, res) => {
+    const request = /^[0-9a-f]{16}$/.test(req.params.code) ? await PagebotDataDeletion.findOne({ code: req.params.code }) : null;
+    const body = request
+      ? `<h1>Your data was deleted</h1>
+<p>Confirmation code: <code>${request.code}</code></p>
+<p>On ${request.createdAt.toUTCString()} PageBot deleted the Facebook Page access it got when you used
+"Connect with Facebook": the Page tokens are gone and ${request.shopsDisconnected} shop(s) were disconnected
+from their Facebook Page.</p>`
+      : `<h1>Request not found</h1><p>Check the confirmation code Facebook gave you.</p>`;
+    res
+      .status(request ? 200 : 404)
+      .type("html")
+      .send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PageBot data deletion</title><style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.5}</style>
+</head><body>${body}</body></html>`);
+  })
+);
 
 // ---------------------------------------------------------------------------------------------
 // Dashboard (owner) API
@@ -201,7 +299,7 @@ shops.delete(
  * Connects a Page to the shop: checks the token belongs to that Page, subscribes the Page to our
  * webhook and saves the token encrypted. Shared by "Connect with Facebook" and the pasted-token form.
  */
-async function connectPage(shop: IPagebotShop, pageId: string, token: string, res: Response): Promise<void> {
+async function connectPage(shop: IPagebotShop, pageId: string, token: string, res: Response, connectedBy?: string): Promise<void> {
   const taken = await PagebotShop.findOne({ fbPageId: pageId, _id: { $ne: shop._id } });
   if (taken) {
     res.status(409).json({ message: "This Facebook Page is already connected to another shop" });
@@ -224,8 +322,21 @@ async function connectPage(shop: IPagebotShop, pageId: string, token: string, re
   await PagebotShop.updateOne(
     { _id: shop._id },
     {
-      $set: { fbPageId: page.id, fbPageName: page.name, fbPageAccessTokenEnc: encryptToken(token), fbConnectedAt: new Date() },
-      $unset: { fbTokenError: "", fbTokenErrorAt: "", fbLoginPages: "", fbLoginPagesAt: "" },
+      $set: {
+        fbPageId: page.id,
+        fbPageName: page.name,
+        fbPageAccessTokenEnc: encryptToken(token),
+        fbConnectedAt: new Date(),
+        ...(connectedBy && { fbConnectedBy: connectedBy }),
+      },
+      $unset: {
+        fbTokenError: "",
+        fbTokenErrorAt: "",
+        fbLoginPages: "",
+        fbLoginPagesAt: "",
+        fbLoginUserId: "",
+        ...(!connectedBy && { fbConnectedBy: "" }),
+      },
     }
   );
   res.json(await PagebotShop.findById(shop._id));
@@ -302,8 +413,10 @@ shops.post(
       return;
     }
     let pages;
+    let fbUserId: string;
     try {
-      pages = await listManagedPages(await userTokenFromCode(body.code, facebookRedirectUri()));
+      const userToken = await userTokenFromCode(body.code, facebookRedirectUri());
+      [pages, fbUserId] = await Promise.all([listManagedPages(userToken), facebookUserId(userToken)]);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
       return;
@@ -315,7 +428,7 @@ shops.post(
       ...(p.pictureUrl && { pictureUrl: p.pictureUrl }),
       canMessage: canMessageFrom(p.tasks),
     }));
-    await PagebotShop.updateOne({ _id: shop._id }, { fbLoginPages: waiting, fbLoginPagesAt: new Date() });
+    await PagebotShop.updateOne({ _id: shop._id }, { fbLoginPages: waiting, fbLoginPagesAt: new Date(), fbLoginUserId: fbUserId });
     res.json({ shopId: String(shop._id), pages: await loginPagesForBrowser(shop._id) });
   })
 );
@@ -348,7 +461,7 @@ shops.post(
   "/:shopId/facebook/pages/:pageId",
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
-    const shop = await PagebotShop.findById(req.shop!._id).select("+fbLoginPages +fbLoginPagesAt");
+    const shop = await PagebotShop.findById(req.shop!._id).select("+fbLoginPages +fbLoginPagesAt +fbLoginUserId");
     const fresh = shop?.fbLoginPagesAt && Date.now() - shop.fbLoginPagesAt.getTime() <= LOGIN_PAGES_MS;
     const page = fresh ? shop!.fbLoginPages?.find((p) => p.id === req.params.pageId) : undefined;
     if (!page) {
@@ -359,7 +472,7 @@ shops.post(
       res.status(400).json({ message: "Your role on this Page can't send messages. A Page admin must connect it." });
       return;
     }
-    await connectPage(req.shop!, page.id, decryptToken(page.tokenEnc), res);
+    await connectPage(req.shop!, page.id, decryptToken(page.tokenEnc), res, shop!.fbLoginUserId);
   })
 );
 

@@ -31,6 +31,14 @@ export interface IPagebotShop extends Document {
    */
   fbLoginPages?: { id: string; name: string; tokenEnc: string; pictureUrl?: string; canMessage: boolean }[];
   fbLoginPagesAt?: Date;
+  /** The Facebook user (app-scoped id) whose login gave the waiting Pages */
+  fbLoginUserId?: string;
+  /**
+   * The Facebook user (app-scoped id) who connected the Page with "Connect with Facebook". Lets us
+   * act when Facebook says that person removed the app or asked for their data to be deleted.
+   * Unknown for Pages connected with a pasted token.
+   */
+  fbConnectedBy?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -58,6 +66,8 @@ const pagebotShopSchema = new Schema<IPagebotShop>(
     fbTokenErrorAt: { type: Date },
     fbLoginPages: { type: [Schema.Types.Mixed], select: false, default: undefined },
     fbLoginPagesAt: { type: Date, select: false },
+    fbLoginUserId: { type: String, select: false, index: { sparse: true } },
+    fbConnectedBy: { type: String, index: { sparse: true } },
   },
   { timestamps: true }
 );

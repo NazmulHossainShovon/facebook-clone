@@ -264,3 +264,35 @@ export async function listManagedPages(userToken: string): Promise<ManagedPage[]
   }
   return pages;
 }
+
+/** The logged-in person's app-scoped Facebook user id (the id Facebook's deletion callbacks use). */
+export async function facebookUserId(userToken: string): Promise<string> {
+  try {
+    const res = await axios.get(`${GRAPH}/me`, { params: { fields: "id", access_token: userToken }, timeout: 15000 });
+    return String(res.data.id);
+  } catch (error) {
+    throw graphError(error);
+  }
+}
+
+/**
+ * Reads a `signed_request` Facebook posts to our deauthorize and data deletion callbacks:
+ * "<signature>.<payload>", both base64url, signature = HMAC-SHA256(payload part, app secret).
+ * Returns the payload (with `user_id`), or null if the signature is wrong.
+ */
+export function parseSignedRequest(signedRequest: unknown, appSecret: string): { user_id: string; [key: string]: unknown } | null {
+  if (typeof signedRequest !== "string") return null;
+  const [sig, payload] = signedRequest.split(".");
+  if (!sig || !payload) return null;
+  const expected = crypto.createHmac("sha256", appSecret).update(payload).digest();
+  const given = Buffer.from(sig, "base64url");
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (data?.algorithm && String(data.algorithm).toUpperCase() !== "HMAC-SHA256") return null;
+    if (!data?.user_id) return null;
+    return { ...data, user_id: String(data.user_id) };
+  } catch {
+    return null;
+  }
+}

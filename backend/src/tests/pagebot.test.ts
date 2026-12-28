@@ -21,6 +21,7 @@ jest.mock("../services/pagebot/metaGraph", () => {
     sendText: jest.fn(),
     userTokenFromCode: jest.fn(),
     listManagedPages: jest.fn(),
+    facebookUserId: jest.fn(),
   };
 });
 jest.mock("../services/pagebot/aiResponder", () => {
@@ -64,6 +65,7 @@ import { PagebotConversation, PagebotMessage } from "../models/pagebotConversati
 import * as s3 from "../services/s3Service";
 import { mediaCopiesSettled } from "../services/pagebot/mediaStore";
 import { PagebotOrder } from "../models/pagebotOrderModel";
+import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
 
 const mockedGraph = graph as jest.Mocked<typeof graph>;
 const mockedAi = ai as jest.Mocked<typeof ai>;
@@ -1810,6 +1812,7 @@ describe("Connect with Facebook", () => {
     process.env.PAGEBOT_FB_LOGIN_CONFIG_ID = "cfg-123";
     process.env.FRONTEND_URL = "http://localhost:3000";
     mockedGraph.userTokenFromCode.mockResolvedValue("long-lived-user-token");
+    mockedGraph.facebookUserId.mockResolvedValue("fb-user-77");
     mockedGraph.listManagedPages.mockResolvedValue([
       { id: "5550001", name: "Nilachol Test", accessToken: "page-token-1", tasks: ["MESSAGING", "MODERATE"], pictureUrl: "https://fb/p1.jpg" },
       { id: "5550002", name: "Taken Page", accessToken: "page-token-2", tasks: ["MESSAGING"] },
@@ -1883,6 +1886,8 @@ describe("Connect with Facebook", () => {
     const shop = await PagebotShop.findById(shopId).select("+fbPageAccessTokenEnc +fbLoginPages");
     expect(decryptToken(shop!.fbPageAccessTokenEnc!)).toBe("page-token-1");
     expect(shop!.fbLoginPages).toBeUndefined();
+    // Remembers who connected it, for Facebook's deletion callbacks
+    expect(shop!.fbConnectedBy).toBe("fb-user-77");
     // The list is gone, so the same Page can't be connected from it again
     const again = await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/5550001`).set(auth());
     expect(again.status).toBe(404);
@@ -1908,5 +1913,110 @@ describe("Connect with Facebook", () => {
     const res = await request(app).post(`/api/pagebot/shops/${shopId}/facebook/pages/5550001`).set(auth());
     expect(res.status).toBe(200);
     expect(mockedGraph.unsubscribePageFromApp).toHaveBeenCalledWith("5550009", "old-token");
+  });
+});
+
+describe("Facebook's deauthorize and data deletion callbacks", () => {
+  const sign = (payload: object, secret = APP_SECRET) => {
+    const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const sig = crypto.createHmac("sha256", secret).update(body).digest("base64url");
+    return `${sig}.${body}`;
+  };
+  const signed = (userId: string) => sign({ algorithm: "HMAC-SHA256", issued_at: 1798460000, user_id: userId });
+  let connected: string;
+  let otherUsers: string;
+
+  beforeEach(async () => {
+    connected = String(
+      (
+        await PagebotShop.create({
+          ownerId: owner._id,
+          name: "Deauth Shop",
+          fbPageId: "6660001",
+          fbPageName: "Deauth Page",
+          fbPageAccessTokenEnc: encryptToken("page-token-x"),
+          fbConnectedAt: new Date(),
+          fbConnectedBy: "fb-user-900",
+        })
+      )._id
+    );
+    otherUsers = String(
+      (
+        await PagebotShop.create({
+          ownerId: owner._id,
+          name: "Other Person's Page",
+          fbPageId: "6660002",
+          fbPageAccessTokenEnc: encryptToken("page-token-y"),
+          fbConnectedBy: "fb-user-901",
+        })
+      )._id
+    );
+  });
+  afterEach(async () => {
+    await PagebotShop.deleteMany({ _id: { $in: [connected, otherUsers] } });
+  });
+
+  it("reads Facebook's signed_request and refuses a wrong signature", () => {
+    expect(graph.parseSignedRequest(signed("fb-user-900"), APP_SECRET)).toMatchObject({ user_id: "fb-user-900" });
+    expect(graph.parseSignedRequest(sign({ user_id: "fb-user-900" }, "wrong-secret"), APP_SECRET)).toBeNull();
+    expect(graph.parseSignedRequest("garbage", APP_SECRET)).toBeNull();
+    expect(graph.parseSignedRequest(undefined, APP_SECRET)).toBeNull();
+    expect(graph.parseSignedRequest(sign({ algorithm: "HMAC-SHA1", user_id: "x" }), APP_SECRET)).toBeNull();
+  });
+
+  it("marks the Pages of someone who removed the app as needing reconnecting", async () => {
+    const res = await request(app).post("/api/pagebot/facebook/deauthorize").type("form").send({ signed_request: signed("fb-user-900") });
+    expect(res.status).toBe(200);
+    const shop = await PagebotShop.findById(connected);
+    expect(shop!.fbTokenError).toMatch(/removed PageBot/);
+    expect(shop!.fbPageId).toBe("6660001"); // kept, so the dashboard offers to reconnect it
+    expect((await PagebotShop.findById(otherUsers))!.fbTokenError).toBeUndefined();
+  });
+
+  it("refuses a callback that Facebook did not sign", async () => {
+    const res = await request(app)
+      .post("/api/pagebot/facebook/deauthorize")
+      .type("form")
+      .send({ signed_request: sign({ user_id: "fb-user-900" }, "attacker") });
+    expect(res.status).toBe(400);
+    expect((await PagebotShop.findById(connected))!.fbTokenError).toBeUndefined();
+    const deletion = await request(app).post("/api/pagebot/facebook/data-deletion").type("form").send({});
+    expect(deletion.status).toBe(400);
+  });
+
+  it("deletes the person's Page tokens, answers with a status link, and the link works", async () => {
+    const res = await request(app)
+      .post("/api/pagebot/facebook/data-deletion")
+      .set("X-Forwarded-Proto", "https")
+      .type("form")
+      .send({ signed_request: signed("fb-user-900") });
+    expect(res.status).toBe(200);
+    expect(res.body.confirmation_code).toMatch(/^[0-9a-f]{16}$/);
+    expect(res.body.url).toMatch(new RegExp(`^https://.+/api/pagebot/facebook/data-deletion/${res.body.confirmation_code}$`));
+
+    const shop = await PagebotShop.findById(connected).select("+fbPageAccessTokenEnc");
+    expect(shop!.fbPageId).toBeUndefined();
+    expect(shop!.fbPageAccessTokenEnc).toBeUndefined();
+    expect(shop!.fbConnectedBy).toBeUndefined();
+    expect(shop!.name).toBe("Deauth Shop"); // the shop itself stays
+    expect((await PagebotShop.findById(otherUsers))!.fbPageId).toBe("6660002");
+    expect(await PagebotDataDeletion.findOne({ code: res.body.confirmation_code })).toMatchObject({ fbUserId: "fb-user-900", shopsDisconnected: 1 });
+
+    const status = await request(app).get(new URL(res.body.url).pathname);
+    expect(status.status).toBe(200);
+    expect(status.text).toContain(res.body.confirmation_code);
+    expect(status.text).toContain("1 shop(s)");
+    expect((await request(app).get("/api/pagebot/facebook/data-deletion/0000000000000000")).status).toBe(404);
+  });
+
+  it("a pasted-token connect forgets who connected the Page before", async () => {
+    mockedGraph.getPageInfo.mockImplementation(async (id: string) => ({ id, name: `Page ${id}` }));
+    mockedGraph.subscribePageToApp.mockResolvedValue(undefined);
+    const res = await request(app)
+      .post(`/api/pagebot/shops/${connected}/facebook`)
+      .set({ Authorization: `Bearer ${generateToken(owner)}` })
+      .send({ pageId: "6660001", pageAccessToken: "a-pasted-page-token-123456" });
+    expect(res.status).toBe(200);
+    expect((await PagebotShop.findById(connected))!.fbConnectedBy).toBeUndefined();
   });
 });

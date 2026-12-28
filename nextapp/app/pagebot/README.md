@@ -336,6 +336,17 @@ The old paste-a-token form is still there under "Advanced" for testing.
 
 Facebook also gives the token a **data access window** of about 90 days (`data_access_expires_at`), renewed while the person keeps using the app. If it lapses, sends fail with code 190 and the shop shows "Page needs reconnecting" (see above); one click on Connect with Facebook fixes it.
 
+### When someone removes the app or asks for their data to be deleted
+
+Connecting with Facebook saves who connected the Page (`fbConnectedBy`, their app-scoped Facebook user id; a pasted-token connect clears it). Facebook calls two links on our backend, set in the Meta app under **Facebook Login for Business → Settings**. Each sends a `signed_request` signed with `FB_APP_SECRET` (an unsigned or wrongly signed one gets 400):
+
+* **Deauthorize callback** (`POST /api/pagebot/facebook/deauthorize`): the person removed PageBot in their Facebook settings, so the Page tokens from their login stop working. Their shops get `fbTokenError` ("removed PageBot from their Facebook settings") and the dashboard shows "Page needs reconnecting". The Page id is kept so one click reconnects it.
+* **Data deletion request** (`POST /api/pagebot/facebook/data-deletion`): their shops are disconnected and the Page tokens deleted (the shops, products, chats and orders stay; they belong to the shop). We answer `{ url, confirmation_code }` as Meta requires; the url is a small status page, `GET /api/pagebot/facebook/data-deletion/:code`, and the request is kept in `PagebotDataDeletion`.
+
+These only cover shop owners who logged in. Messenger customers never log in to our app, so their deletion requests come by message or email; the privacy policy (still to write, needs the business details) must explain how.
+
+Pages connected before 2026-12-28 have no `fbConnectedBy`; connect them once more with Connect with Facebook so the callbacks can find them.
+
 ### Why the AI does not retype the order on "confirm"
 
 First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
@@ -379,6 +390,9 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | POST | `/api/pagebot/shops/facebook/callback` | `{ code, state }` from Facebook → `{ shopId, pages: [{ id, name, pictureUrl?, canMessage, inAnotherShop }] }`; 403 if the login was started by another PageBot user |
 | GET | `/api/pagebot/shops/:shopId/facebook/pages` | The Pages from the last login (empty after 15 minutes) |
 | POST | `/api/pagebot/shops/:shopId/facebook/pages/:pageId` | Connect one of those Pages |
+| POST | `/api/pagebot/facebook/deauthorize` | Facebook's deauthorize callback (`signed_request`); flags that person's shops as needing reconnecting |
+| POST | `/api/pagebot/facebook/data-deletion` | Facebook's data deletion callback (`signed_request`); disconnects that person's Pages, answers `{ url, confirmation_code }` |
+| GET | `/api/pagebot/facebook/data-deletion/:code` | Public status page for a deletion request |
 | POST | `/api/pagebot/shops/:shopId/facebook` | Advanced: connect with a pasted `{ pageId, pageAccessToken }`; checks the token and subscribes the Page to the app |
 | DELETE | `/api/pagebot/shops/:shopId/facebook` | Disconnect the Page |
 | GET / POST | `/api/pagebot/shops/:shopId/products` | List / create products |
@@ -404,6 +418,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `PAGEBOT_OWNER_RESUME_HOURS` | no | Default `6`. After an owner reply the bot stays paused for that customer until the owner has been quiet this long; then the customer's next message turns it back on. `0` = only the Inbox "Resume bot" button does |
 | `FB_APP_SECRET` | for Messenger | Meta app → App settings → Basic → App secret. Webhooks are rejected without it |
 | `PAGEBOT_FB_LOGIN_CONFIG_ID` | for Connect with Facebook | Facebook Login for Business → Configurations → the configuration's ID. Ours: `29184264364608614` ("PageBot Connect Page"). Not secret |
+| `PAGEBOT_PUBLIC_URL` | no | Public backend address used in the data deletion status link. Unset = the address Facebook called (`X-Forwarded-Proto` + host) |
 | `FRONTEND_URL` | for Connect with Facebook | Default `http://localhost:3000`. Facebook sends owners back to `FRONTEND_URL/pagebot/facebook-callback` |
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
 | `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
@@ -423,7 +438,8 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 5. **Facebook Login for Business** → Configurations → **Create configuration**: login variation General, token type **User access token**, permissions `pages_show_list`, `pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `business_management`. Put its ID in `PAGEBOT_FB_LOGIN_CONFIG_ID` and restart the backend. (A System-user token would need a business portfolio.)
 6. Redirect address: in development mode `http://localhost…` addresses are allowed automatically (Meta refuses to save them in "Valid OAuth Redirect URIs"). On a real domain, add `https://<frontend>/pagebot/facebook-callback` there.
 7. In PageBot → shop → **Connect with Facebook**, log in, choose the Page → **Connect**. This subscribes the Page to the app. (Advanced fallback: Messenger → Access tokens → Generate token, then paste the Page ID and token.)
-8. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
+8. Same Settings page: **Deauthorize callback URL** `https://<backend>/api/pagebot/facebook/deauthorize` and **Data Deletion Request URL** `https://<backend>/api/pagebot/facebook/data-deletion` → Save Changes.
+9. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
 
 ### Our test setup (done 2026-12-24, works end to end)
 
@@ -432,6 +448,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 * **Where things are in the new dashboard**: Use cases → Customize → **Messenger API Settings**: "1. Configure webhooks" (callback URL + verify token → Verify and save), "2. Generate access tokens" (Connect the Page in a Facebook popup → Add Subscriptions: `messages`, `message_echoes`, `messaging_postbacks` → Generate the Page token). App secret: App settings → Basic → Show.
 * **Tunnel**: `ngrok http --url=preparatorily-coriaceous-nathaniel.ngrok-free.dev 4000` (ngrok is installed as a snap and already has an auth token). This is the account's free fixed "dev domain" (dashboard.ngrok.com → Domains), so the webhook URL `https://preparatorily-coriaceous-nathaniel.ngrok-free.dev/api/pagebot/webhook` stays the same across restarts and never needs re-saving in Meta. (Plain `ngrok http 4000` gives a new random address each time.) The webhook check can be tried by hand: `curl "https://<tunnel>/api/pagebot/webhook?hub.mode=subscribe&hub.verify_token=<token>&hub.challenge=hi"` answers `hi`.
 * **Connect with Facebook** (tested 2026-12-28): configuration "PageBot Connect Page" (`29184264364608614`); logging in and choosing "Nilachol Fashion Test" connected it to the demo shop with a never-expiring Page token holding all 5 permissions, and the Page stayed subscribed to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`.
+* **Deletion callbacks** (set 2026-12-28): both point at the ngrok address (`…/api/pagebot/facebook/deauthorize` and `…/data-deletion`). A signed test request through ngrok got 200, and the status link opened over HTTPS. Change them to the real domain when we host it.
 * **Backend `.env`**: `PAGEBOT_VERIFY_TOKEN` (a random string we made), `FB_APP_SECRET` and `PAGEBOT_FB_LOGIN_CONFIG_ID`. Restart the backend after changing `.env` (ts-node-dev only restarts on code changes).
 * **"Object does not exist … requires pages_read_engagement" on Connect Page**: a new app's Page token could not read the Page's name, even with the permission added. `getPageInfo` now falls back to `/me` and then to the name "Facebook Page <id>"; subscribing the Page still proves the token belongs to it (fixed 2026-12-24).
 * Safety notes from setting this up with Claude: the person signs in, reveals and pastes secrets (verify token, app secret, Page token) and clicks Facebook's login popups themselves; Claude did the rest in the browser pane.
