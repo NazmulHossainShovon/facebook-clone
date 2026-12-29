@@ -166,7 +166,10 @@ export default function Orders() {
                 <div className="mt-3 text-xs text-green-700">✓ Customer told on Messenger that the order is {o.status}.</div>
               ) : (
                 <div className="mt-3 rounded bg-amber-50 p-2 text-xs text-amber-800">
-                  Customer not told that the order is {o.status}: {o.customerNotice.reason}
+                  {o.status === "pending"
+                    ? "⚠️ The customer didn't get the bot's message about this order. Please contact them"
+                    : `Customer not told that the order is ${o.status}`}
+                  : {o.customerNotice.reason}
                 </div>
               )
             ) : null}

@@ -32,6 +32,10 @@ const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমে
 export const AI_DOWN_REPLY =
   "দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 /** Sent when the customer says "confirm" but no order review is waiting (the AI must not claim an order). */
+/** Said before the summary when the customer confirms an order that was already placed. */
+export const ALREADY_PLACED = "জি, আপনার অর্ডারটি আগেই নেওয়া হয়েছে, নতুন করে কিছু করতে হবে না।";
+/** How long after placing an order a repeated "confirm" is taken to mean that order. */
+const ALREADY_PLACED_MS = 24 * 60 * 60 * 1000;
 export const NOTHING_TO_CONFIRM =
   "দুঃখিত, অর্ডারটা এখনো নেওয়া হয়নি। প্রোডাক্ট, সাইজ/কালার, আপনার নাম, ফোন নম্বর আর পুরো ঠিকানা আরেকবার লিখে দিন।";
 
@@ -264,8 +268,14 @@ export async function runAiTurn(
       result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
     }
   } else if (ai.confirmsOrder && !opts.pendingOrder) {
+    // Nothing waits for confirmation. If this chat placed an order lately the customer means that one
+    // ("confirm hoise?", a second "confirm", or they never got the confirmation): show it again.
+    const recent = placed.find(
+      (o) => !["cancelled", "returned"].includes(o.status) && Date.now() - o.createdAt.getTime() < ALREADY_PLACED_MS
+    );
+    if (recent) result.messages.push(`${ALREADY_PLACED}\n\n${orderSummary(recent)}`);
     // Nothing was reviewed (lost, never shown, or failed its checks): never let the AI say "order placed"
-    result.messages.push(NOTHING_TO_CONFIRM);
+    else result.messages.push(NOTHING_TO_CONFIRM);
   } else if (ai.reply) {
     result.messages.push(ai.reply);
   }
@@ -794,15 +804,44 @@ async function answerConversation(pageId: string, psid: string) {
     return;
   }
 
+  // Send the replies. If Facebook refuses one (after retries), the rest are not sent either (they
+  // would arrive out of order) and all of them are saved as "not delivered" for the Inbox.
+  let failure: string | undefined;
   for (const message of turn.messages) {
-    await sendBotMessage(shop._id, conversation._id, psid, message, token);
+    if (failure) {
+      await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text: message, notDelivered: failure });
+      continue;
+    }
+    try {
+      await sendBotMessage(shop._id, conversation._id, psid, message, token);
+    } catch (error: any) {
+      failure = error?.message || "Facebook did not accept the message";
+      console.error(`[pagebot] reply not delivered to ${psid}: ${failure}`);
+      const sent: string[] = error?.sentMids || [];
+      await PagebotMessage.create({
+        shopId: shop._id,
+        conversationId: conversation._id,
+        role: "bot",
+        text: message,
+        notDelivered: sent.length ? `Only the first part reached the customer. ${failure}` : failure,
+        ...(sent[0] ? { mid: sent[0] } : {}),
+      });
+      for (const extra of sent.slice(1)) {
+        await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text: "", mid: extra });
+      }
+    }
   }
+  // An order changed this turn but the customer was not told: the owner must contact them
+  const orderNote = failure ? await noteUndeliveredOrder(turn, failure) : undefined;
+
+  // Always saved, even when a reply failed: the order step is done, so a later "yes" (or a restart)
+  // must not place the same order again
   const last = turn.messages[turn.messages.length - 1];
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     {
       lastMessageAt: new Date(),
-      ...(last ? { lastMessagePreview: last.slice(0, 120) } : {}),
+      ...(last ? { lastMessagePreview: `${failure ? "⚠️ not delivered: " : ""}${last}`.slice(0, 120) } : {}),
       aiFailed: false,
       pendingOrder: turn.pendingOrder,
       pendingCancel: turn.pendingCancel,
@@ -810,8 +849,23 @@ async function answerConversation(pageId: string, psid: string) {
       // Off-topic limit reached: the bot goes quiet for this customer until the owner resumes it
       ...(turn.botStopped ? { botPaused: true, botStoppedOffTopic: true } : {}),
       ...(turn.handoff ? { botPaused: true, needsHuman: true, handoffReason: turn.handoffReason || "" } : {}),
+      ...(orderNote ? { needsHuman: true, handoffReason: orderNote } : {}),
     }
   );
+}
+
+/**
+ * A reply about an order didn't reach the customer: records it on the order (the Orders page shows
+ * it) and returns the note for the Inbox ("needs you"). Undefined when the turn didn't touch an order.
+ */
+async function noteUndeliveredOrder(turn: TurnResult, reason: string): Promise<string | undefined> {
+  const order = turn.order || turn.editedOrder || turn.cancelledOrder;
+  if (!order) return undefined;
+  const fresh = await PagebotOrder.findById(order._id).select("status code");
+  const status = fresh?.status || order.status;
+  await PagebotOrder.updateOne({ _id: order._id }, { customerNotice: { status, at: new Date(), sent: false, reason } });
+  const what = turn.order ? "was placed" : turn.cancelledOrder ? "was cancelled" : "was changed";
+  return `Order ${order.code} ${what}, but the customer didn't get the bot's message about it (${reason}). Please contact them.`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -944,6 +998,8 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<Cha
     // A shared post's caption is plain text, so the AI always gets it, however old the message
     const shares = m.attachments.filter(isShared);
     const turn: ChatTurn = { role: m.role, text: [...shares.map(shareNote), m.text].filter(Boolean).join(" ") };
+    // The AI must not assume the customer read a reply Facebook refused
+    if (m.notDelivered) turn.text = `[this message did NOT reach the customer] ${turn.text}`;
     const files = m.attachments.filter((a) => !isShared(a) || a.imageUrl);
     if (files.length) {
       if (i >= firstRecent || i === keepPhoto) {

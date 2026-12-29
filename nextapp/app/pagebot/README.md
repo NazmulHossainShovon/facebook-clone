@@ -314,6 +314,16 @@ Facebook's links to customer photos, videos and voice messages stop working afte
 * **Tested on real data (2026-12-27)**: at startup the job copied a voice message and two photos from earlier real Messenger chats into `fb-clone-private`; a direct link answers 403, the signed link loads the file, and product photos in the public bucket still load. Gotcha: if the private bucket gets created while SeaweedFS is restarting, SeaweedFS can answer "NoSuchBucket" to reads until it is restarted again (`docker restart fb-storage`).
 * **On a server**: create a private bucket (Backblaze B2: "Private" bucket type) and set `STORAGE_PRIVATE_BUCKET`. Without it customer files fall back to the public bucket (random, unguessable names, but readable by anyone who has the link) and the backend logs a warning.
 
+### When Facebook refuses a reply
+
+Before 2026-12-29 a failed send stopped the bot's turn halfway: the order was already saved but the chat still had it as "waiting for confirmation", so the customer's next "yes" (or a restart re-answering the chat) could place **the same order twice**, and nobody was told. Now:
+
+* **Retries**: `sendText` retries each part of a message after 1 s and 3 s (`PAGEBOT_SEND_RETRY_MS`) when the failure usually passes (no answer, Facebook codes 1, 2, 4, 17, 32, 613). A dead token (190), a customer who blocked the Page (551) or the 24-hour rule (10) are not retried. A part that went out is never sent again; the error lists the parts that did (`sentMids`).
+* **The chat state is always saved** after the turn (pending order, pending cancel, off-topic count), even if a reply failed, so the order step can't run twice.
+* **Undelivered messages are kept** with `notDelivered` (the reason). After the first failure the turn's later messages aren't tried (they'd arrive out of order) and are saved the same way. The Inbox shows them with a dashed red border and "⚠️ Not delivered", and the chat list preview starts with "⚠️ not delivered". When the customer writes again the AI sees them marked "[this message did NOT reach the customer]".
+* **The owner is told when it matters**: if the turn placed, cancelled or changed an order, the chat gets "needs you" with a note ("Order BDJNM was placed, but the customer didn't get the bot's message about it (…). Please contact them.") and the order gets `customerNotice` with `sent: false`, shown on the Orders page. The bot is not paused. An ordinary reply that fails is only marked.
+* **"Confirm" when the order is already placed**: if the customer confirms again with nothing waiting ("confirm hoise?", a second "confirm", or they never got the confirmation) and this chat placed an order in the last 24 hours that isn't cancelled or returned, the bot says it was already placed and repeats the summary, which delivers the missing confirmation. It used to answer "the order hasn't been placed yet, send your details again", which invited a duplicate order. Without a recent order it still says that.
+
 ### When the Page token stops working
 
 A Page token stops working when the admin changes their Facebook password, loses their role on the Page, or removes the app. Facebook then answers code 190. On the first such failure (a bot reply, an owner reply from the PageBot inbox) the shop gets `fbTokenError` and `fbTokenErrorAt`:
@@ -427,6 +437,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `STORAGE_PRIVATE_BUCKET` | on a server | Private bucket for customer files (dev default `fb-clone-private`). Unset in production = the public bucket, with a warning |
 | `PAGEBOT_MEDIA_KEEP_DAYS` | no | Default `90`. Copies of customer photos, voice messages and files are deleted after this many days |
 | `PAGEBOT_VIDEO_KEEP_DAYS` | no | Default `30`. The same for videos |
+| `PAGEBOT_SEND_RETRY_MS` | no | Default `1000,3000`: waits before each retry of a failed Facebook send (two retries). `""` = no retries |
 | `PAGEBOT_STORE_MEDIA` | no | `false` = don't copy customer files (only Facebook's expiring links are kept) |
 
 ## Setting Up Facebook (development, no App Review needed)

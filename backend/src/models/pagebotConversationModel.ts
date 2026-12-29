@@ -103,6 +103,8 @@ export interface IPagebotMessage extends Document {
   replyToMid?: string;
   /** On Page messages not sent by PageBot: the app Facebook says sent it (Page inbox, a phone app, an automation). */
   appId?: string;
+  /** A bot message Facebook did not accept (after retries): why. It never reached the customer. */
+  notDelivered?: string;
   createdAt: Date;
 }
 
@@ -132,6 +134,7 @@ const pagebotMessageSchema = new Schema<IPagebotMessage>(
     mid: { type: String, index: { unique: true, sparse: true } },
     replyToMid: { type: String },
     appId: { type: String },
+    notDelivered: { type: String },
   },
   { timestamps: { createdAt: true, updatedAt: false } }
 );

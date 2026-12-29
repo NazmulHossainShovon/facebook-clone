@@ -54,6 +54,8 @@ export type Message = {
    * removed: our copy was deleted after the keep period (90 days, videos 30), so there is nothing to show.
    */
   attachments: { type: string; url: string; title?: string; imageUrl?: string; ref?: string; removed?: boolean }[];
+  /** A bot message Facebook refused (after retries): why. The customer never got it. */
+  notDelivered?: string;
   createdAt: string;
 };
 

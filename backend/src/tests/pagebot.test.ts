@@ -40,6 +40,7 @@ import {
   dropConfirmedClaims,
   enqueueMessagingEvent,
   NOTHING_TO_CONFIRM,
+  ALREADY_PLACED,
   NO_ORDER_TO_CANCEL,
   OFF_TOPIC_REPLIES,
   AI_DOWN_REPLY,
@@ -2018,5 +2019,135 @@ describe("Facebook's deauthorize and data deletion callbacks", () => {
       .send({ pageId: "6660001", pageAccessToken: "a-pasted-page-token-123456" });
     expect(res.status).toBe(200);
     expect((await PagebotShop.findById(connected))!.fbConnectedBy).toBeUndefined();
+  });
+});
+
+describe("when Facebook refuses the bot's reply", () => {
+  const PAGE = "4242424242";
+  let shopId: mongoose.Types.ObjectId;
+  let productId: mongoose.Types.ObjectId;
+  const send = (psid: string, text: string) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, message: { mid: `f_${++midCounter}`, text } } as any);
+  const blocked = () => Object.assign(new Error("Facebook: This person isn't available right now. (code 551)"), { code: 551 });
+  const draft = () => ({
+    customerName: "Mitu",
+    phone: "01712345678",
+    address: "House 9, Road 4, Mirpur, Dhaka",
+    deliveryArea: "inside_dhaka",
+    items: [{ productId: String(productId), quantity: 1 }],
+  });
+  /** Reviews an order, then the customer confirms while every send fails */
+  const confirmWhileFailing = async (psid: string) => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft() as any });
+    await send(psid, "Mitu, 01712345678, Mirpur");
+    mockedGraph.sendText.mockRejectedValue(blocked());
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "ধন্যবাদ আপু!", handoff: false, confirmsOrder: true });
+    await send(psid, "ji confirm");
+    mockedGraph.sendText.mockImplementation(async () => [`bot_${++midCounter}`]);
+  };
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Send Fail Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("tok") }))._id;
+    productId = (await PagebotProduct.create({ shopId, name: "Green Saree", price: 1200, stock: 10 }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("saves the chat state anyway, so a later 'yes' does not place the order twice", async () => {
+    await confirmWhileFailing("fail-1");
+    expect(await PagebotOrder.countDocuments({ shopId })).toBe(1);
+    const conversation = await PagebotConversation.findOne({ shopId, psid: "fail-1" });
+    expect(conversation!.pendingOrder).toBeNull();
+
+    // The customer says "yes" again (or a restart re-reads the chat): still one order, and the bot
+    // shows the placed order again instead of saying it was not placed
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু", handoff: false, confirmsOrder: true });
+    mockedGraph.sendText.mockClear();
+    await send("fail-1", "hello? confirm?");
+    expect(await PagebotOrder.countDocuments({ shopId })).toBe(1);
+    const order = await PagebotOrder.findOne({ shopId });
+    const reply = mockedGraph.sendText.mock.calls.at(-1)![1];
+    expect(reply).toContain(ALREADY_PLACED);
+    expect(reply).toContain(order!.code);
+    expect(reply).not.toContain(NOTHING_TO_CONFIRM);
+  });
+
+  it("keeps the undelivered messages in the Inbox and flags the chat and the order for the owner", async () => {
+    await confirmWhileFailing("fail-2");
+    const order = await PagebotOrder.findOne({ shopId, conversationId: (await PagebotConversation.findOne({ shopId, psid: "fail-2" }))!._id });
+    const conversation = await PagebotConversation.findOne({ shopId, psid: "fail-2" });
+    expect(conversation!.needsHuman).toBe(true);
+    expect(conversation!.handoffReason).toContain(`Order ${order!.code} was placed`);
+    expect(conversation!.handoffReason).toContain("code 551");
+    expect(conversation!.botPaused).toBe(false); // the bot still answers the customer's next message
+    expect(conversation!.lastMessagePreview).toMatch(/^⚠️ not delivered/);
+
+    // Both the summary and the AI's reply are kept, marked; the second was not even tried
+    const bot = await PagebotMessage.find({ conversationId: conversation!._id, role: "bot", notDelivered: { $exists: true } }).sort({ createdAt: 1 });
+    expect(bot.map((m) => m.text)).toEqual([expect.stringContaining(order!.code), "ধন্যবাদ আপু!"]);
+    expect(bot[0].notDelivered).toContain("code 551");
+    expect(order!.customerNotice).toMatchObject({ status: "pending", sent: false });
+    expect(order!.customerNotice!.reason).toContain("code 551");
+
+    // The messages API gives the Inbox the reason
+    const res = await request(app)
+      .get(`/api/pagebot/shops/${shopId}/conversations/${conversation!._id}/messages`)
+      .set({ Authorization: `Bearer ${generateToken(owner)}` });
+    expect(res.body.filter((m: any) => m.notDelivered)).toHaveLength(2);
+
+    // Next time, the AI is told the customer never saw them
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু, আপনার অর্ডার হয়েছে", handoff: false });
+    await send("fail-2", "order hoise?");
+    const history = mockedAi.generateReply.mock.calls.at(-1)![2] as any[];
+    expect(history.filter((t) => t.text?.startsWith("[this message did NOT reach the customer]"))).toHaveLength(2);
+  });
+
+  it("an ordinary reply that fails is only marked, without calling the owner", async () => {
+    mockedGraph.sendText.mockRejectedValueOnce(blocked());
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "সবুজ শাড়ি ৳1200", handoff: false });
+    await send("fail-3", "price?");
+    const conversation = await PagebotConversation.findOne({ shopId, psid: "fail-3" });
+    expect(conversation!.needsHuman).toBe(false);
+    expect(await PagebotMessage.exists({ conversationId: conversation!._id, text: "সবুজ শাড়ি ৳1200", notDelivered: { $exists: true } })).toBeTruthy();
+  });
+});
+
+describe("sendText retries short Facebook failures", () => {
+  const actual = jest.requireActual("../services/pagebot/metaGraph") as typeof graph;
+  const fbError = (code: number) => Object.assign(new Error("fb"), { response: { data: { error: { message: "x", code } } } });
+  let post: jest.SpyInstance;
+  beforeEach(() => {
+    process.env.PAGEBOT_SEND_RETRY_MS = "0,0";
+    post = jest.spyOn(axios, "post");
+  });
+  afterEach(() => {
+    post.mockRestore();
+    delete process.env.PAGEBOT_SEND_RETRY_MS;
+  });
+
+  it("tries again after a temporary error or a timeout", async () => {
+    post.mockRejectedValueOnce(fbError(2)).mockRejectedValueOnce(new Error("timeout of 15000ms exceeded")).mockResolvedValueOnce({ data: { message_id: "mid-ok" } });
+    await expect(actual.sendText("p", "hi", "tok")).resolves.toEqual(["mid-ok"]);
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
+  it("gives up after two retries", async () => {
+    post.mockRejectedValue(fbError(613));
+    await expect(actual.sendText("p", "hi", "tok")).rejects.toMatchObject({ code: 613 });
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not retry errors that won't go away", async () => {
+    for (const code of [190, 551, 10]) {
+      post.mockReset().mockRejectedValue(fbError(code));
+      await expect(actual.sendText("p", "hi", "tok")).rejects.toMatchObject({ code });
+      expect(post).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("never sends a part twice, and says which parts got through", async () => {
+    const long = `${"ক".repeat(1990)} ${"খ".repeat(500)}`;
+    post.mockResolvedValueOnce({ data: { message_id: "part-1" } }).mockRejectedValue(fbError(551));
+    await expect(actual.sendText("p", long, "tok")).rejects.toMatchObject({ sentMids: ["part-1"] });
+    expect(post).toHaveBeenCalledTimes(2);
   });
 });

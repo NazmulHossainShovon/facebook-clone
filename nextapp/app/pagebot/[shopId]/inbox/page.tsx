@@ -224,10 +224,20 @@ export default function Inbox() {
 
               <div className="flex flex-1 flex-col gap-2 overflow-y-auto p-3">
                 {messages.map((m) => (
-                  <div key={m._id} className={`max-w-[75%] whitespace-pre-wrap rounded-lg px-3 py-2 text-sm ${roleStyle[m.role]}`}>
+                  <div
+                    key={m._id}
+                    className={`max-w-[75%] whitespace-pre-wrap rounded-lg px-3 py-2 text-sm ${roleStyle[m.role]} ${
+                      m.notDelivered ? "border-2 border-dashed border-red-400 opacity-80" : ""
+                    }`}
+                  >
                     <div className="mb-0.5 text-[10px] opacity-70">
                       {roleLabel[m.role]} · {new Date(m.createdAt).toLocaleTimeString()}
                     </div>
+                    {m.notDelivered ? (
+                      <div className="mb-1 rounded bg-red-100 px-1.5 py-0.5 text-xs font-medium text-red-700">
+                        ⚠️ Not delivered: the customer never got this. {m.notDelivered}
+                      </div>
+                    ) : null}
                     {m.text}
                     {m.attachments.map((a, i) => (
                       <Attachment key={i} a={a} />

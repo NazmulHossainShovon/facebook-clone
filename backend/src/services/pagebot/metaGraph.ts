@@ -10,7 +10,7 @@ const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 const MAX_TEXT = 1900;
 
 /** A failed Graph API call, with Facebook's error code when there is one. */
-export type GraphError = Error & { code?: number; subcode?: number };
+export type GraphError = Error & { code?: number; subcode?: number; sentMids?: string[] };
 
 function graphError(error: any): GraphError {
   const fb = error?.response?.data?.error;
@@ -160,18 +160,53 @@ function splitText(text: string): string[] {
  * customer's last message, which is always the case for a bot replying to that message.
  * Returns the Facebook message ids so the echo webhooks for them can be recognised and ignored.
  */
+/**
+ * Facebook errors that usually go away by themselves: no answer at all (network, timeout), a
+ * temporary server problem (codes 1, 2), or rate limits (4, 17, 32, 613). A dead token (190), a
+ * customer who blocked the Page (551) or the 24-hour rule (10) won't, so those are not retried.
+ */
+const TRANSIENT_CODES = new Set([1, 2, 4, 17, 32, 613]);
+export function isTransientSendError(error: any): boolean {
+  if (error?.code === undefined) return true;
+  return TRANSIENT_CODES.has(Number(error.code));
+}
+
+/** Waits before each retry of a failed send. PAGEBOT_SEND_RETRY_MS="1000,3000" (the default) = two retries. */
+function sendRetryDelays(): number[] {
+  const raw = process.env.PAGEBOT_SEND_RETRY_MS ?? "1000,3000";
+  return raw
+    .split(",")
+    .map((v) => Number(v.trim()))
+    .filter((v) => Number.isFinite(v) && v >= 0);
+}
+
+/**
+ * Sends a text message (long texts as several parts) and returns the Facebook message ids. Each
+ * part is retried on a short failure, so a part that already went out is never sent twice. If a
+ * part still fails, the error carries `sentMids`: the parts that did reach the customer.
+ */
 export async function sendText(psid: string, text: string, token: string): Promise<string[]> {
   const mids: string[] = [];
+  const delays = sendRetryDelays();
   for (const part of splitText(text)) {
-    try {
-      const res = await axios.post(
-        `${GRAPH}/me/messages`,
-        { recipient: { id: psid }, messaging_type: "RESPONSE", message: { text: part } },
-        { params: { access_token: token }, timeout: 15000 }
-      );
-      if (res.data?.message_id) mids.push(res.data.message_id);
-    } catch (error) {
-      throw graphError(error);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await axios.post(
+          `${GRAPH}/me/messages`,
+          { recipient: { id: psid }, messaging_type: "RESPONSE", message: { text: part } },
+          { params: { access_token: token }, timeout: 15000 }
+        );
+        if (res.data?.message_id) mids.push(res.data.message_id);
+        break;
+      } catch (raw) {
+        const error = graphError(raw);
+        if (attempt < delays.length && isTransientSendError(error)) {
+          await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+          continue;
+        }
+        error.sentMids = mids;
+        throw error;
+      }
     }
   }
   return mids;
