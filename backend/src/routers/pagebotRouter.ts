@@ -89,7 +89,7 @@ pagebotRouter.post("/webhook", (req, res) => {
   for (const entry of payload.entry || []) {
     const pageId = String(entry.id);
     for (const event of (entry.messaging || []) as FbMessagingEvent[]) {
-      if (event.message || event.postback || event.referral) enqueueMessagingEvent(pageId, event);
+      if (event.message || event.postback || event.referral || event.message_edit) enqueueMessagingEvent(pageId, event);
     }
   }
 });

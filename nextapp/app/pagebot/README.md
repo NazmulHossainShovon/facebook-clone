@@ -314,6 +314,18 @@ Facebook's links to customer photos, videos and voice messages stop working afte
 * **Tested on real data (2026-12-27)**: at startup the job copied a voice message and two photos from earlier real Messenger chats into `fb-clone-private`; a direct link answers 403, the signed link loads the file, and product photos in the public bucket still load. Gotcha: if the private bucket gets created while SeaweedFS is restarting, SeaweedFS can answer "NoSuchBucket" to reads until it is restarted again (`docker restart fb-storage`).
 * **On a server**: create a private bucket (Backblaze B2: "Private" bucket type) and set `STORAGE_PRIVATE_BUCKET`. Without it customer files fall back to the public bucket (random, unguessable names, but readable by anyone who has the link) and the backend logs a warning.
 
+### Colors and sizes must come from the customer
+
+The AI is told never to choose a color or size, but it sometimes did: in a test (2026-12-29) it put "Navy Blue" on an order where the customer never named a color. `variantCheck.ts` now checks every order draft before the 📋 review: for a product with more than one color (or size), the chosen one must appear in the customer's own messages. Colors are recognised in English, Banglish and Bangla (`navy`, `nil`/`নীল`, `lal`/`লাল`, `merun`, …), sizes as whole words (`M`, `xl`, `৩৮`; the `l` in "xl" doesn't count as L). If it is missing, the customer gets "Block Print Kurti এর কোন কালারটা নেবেন? (Red, Navy Blue, Maroon)" instead of a review. The AI is trusted when the customer may have chosen without typing (a photo or video, a voice message, a shared post, an ad or product link, a reply to an earlier message), when the product has only one option, and, when changing a placed order, for a color or size that stays the same.
+
+### Edited messages (and why unsends can't be handled)
+
+Facebook's `message_edits` webhook sends the new text when a customer edits a message (Messenger allows 5 edits). The message keeps its first text (`originalText`, `editedAt`, `editCount`) and the Inbox shows "✏️ edited · first said: …". If the bot hasn't answered it yet, its answer just reads the new text. If it already answered (within 2 hours), a note `[edited an earlier message: was "L size ache?", now "XL size ache?"]` is added (`editOf`), shown in the Inbox as a small ✏️ line, and the bot answers it, so a changed size, address or quantity reaches the pending review or the order (through the normal change flow). Retries of the same edit are ignored; a paused bot only saves it.
+
+**Unsends**: Meta has no webhook for a customer unsending ("remove for everyone") a message (checked against the 19 Messenger webhook fields, 2026-12-29), so no bot can know. Our copy stays.
+
+Connecting a Page subscribes it to `message_edits` too, and the Meta app's webhook must have the `message_edits` field on. A Page connected earlier needs reconnecting. **Tested on real Messenger (2026-12-29)**: `message_edits` turned on in the test app's webhook fields, the test Page re-subscribed, and a sent-then-edited message was answered again and shown as edited in the Inbox.
+
 ### When Facebook refuses a reply
 
 Before 2026-12-29 a failed send stopped the bot's turn halfway: the order was already saved but the chat still had it as "waiting for confirmation", so the customer's next "yes" (or a restart re-answering the chat) could place **the same order twice**, and nobody was told. Now:
@@ -445,7 +457,7 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 1. Go to developers.facebook.com → **Create app** → type **Business**.
 2. Add the **Messenger** product.
 3. Expose the backend over public HTTPS, e.g. `cloudflared tunnel --url http://localhost:4000` or `ngrok http 4000`.
-4. Messenger → **Webhooks**: callback URL `https://<tunnel>/api/pagebot/webhook`, verify token = `PAGEBOT_VERIFY_TOKEN`. Subscribe to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`.
+4. Messenger → **Webhooks**: callback URL `https://<tunnel>/api/pagebot/webhook`, verify token = `PAGEBOT_VERIFY_TOKEN`. Subscribe to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`, `message_edits`.
 5. **Facebook Login for Business** → Configurations → **Create configuration**: login variation General, token type **User access token**, permissions `pages_show_list`, `pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `business_management`. Put its ID in `PAGEBOT_FB_LOGIN_CONFIG_ID` and restart the backend. (A System-user token would need a business portfolio.)
 6. Redirect address: in development mode `http://localhost…` addresses are allowed automatically (Meta refuses to save them in "Valid OAuth Redirect URIs"). On a real domain, add `https://<frontend>/pagebot/facebook-callback` there.
 7. In PageBot → shop → **Connect with Facebook**, log in, choose the Page → **Connect**. This subscribes the Page to the app. (Advanced fallback: Messenger → Access tokens → Generate token, then paste the Page ID and token.)

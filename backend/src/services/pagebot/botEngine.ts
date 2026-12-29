@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { IPagebotShop, PagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
 import { PagebotOrder, IPagebotOrder } from "../../models/pagebotOrderModel";
+import { unchosenOption } from "./variantCheck";
 import {
   IPagebotAttachment,
   IPagebotConversation,
@@ -251,21 +252,28 @@ export async function runAiTurn(
       result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
     }
   } else if (ai.orderDraft?.replacesOrder && changedDraft) {
-    await reviewEdit(shop, ai.orderDraft, placed, result);
+    await reviewEdit(shop, ai.orderDraft, placed, result, history);
   } else if (ai.orderDraft && changedDraft && tooManyPending(placed, result)) {
     // A new order while this chat already has the maximum waiting: the shop looks first
     result.pendingOrder = null;
   } else if (ai.orderDraft && changedDraft) {
     // All details collected: show them back from our own data and ask the customer to confirm.
     // The AI's text is dropped so it can't contradict the review.
-    const checked = await checkOrder(shop, ai.orderDraft);
-    if (checked.ok) {
-      result.messages.push(reviewMessage(checked.order));
-      result.pendingOrder = { ...ai.orderDraft, reviewedTotal: checked.order.total };
-    } else {
-      // The customer was changing something: the old review no longer stands
+    const unchosen = await unchosenOption(shop._id, ai.orderDraft, history);
+    if (unchosen) {
+      // The AI chose a color or size the customer never named: ask instead of reviewing
       result.pendingOrder = null;
-      result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+      result.messages.push(unchosen);
+    } else {
+      const checked = await checkOrder(shop, ai.orderDraft);
+      if (checked.ok) {
+        result.messages.push(reviewMessage(checked.order));
+        result.pendingOrder = { ...ai.orderDraft, reviewedTotal: checked.order.total };
+      } else {
+        // The customer was changing something: the old review no longer stands
+        result.pendingOrder = null;
+        result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+      }
     }
   } else if (ai.confirmsOrder && !opts.pendingOrder) {
     // Nothing waits for confirmation. If this chat placed an order lately the customer means that one
@@ -324,10 +332,16 @@ function editTarget(code: string, placed: IPagebotOrder[], result: TurnResult): 
 }
 
 /** The customer asked to change a placed order: show the new version for review. */
-async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
+async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOrder[], result: TurnResult, history: ChatTurn[]) {
   result.pendingOrder = null;
   const target = editTarget(draft.replacesOrder!, placed, result);
   if (!target) return;
+  // A new color or size the customer never named: ask instead of reviewing
+  const unchosen = await unchosenOption(shop._id, draft, history, target.items);
+  if (unchosen) {
+    result.messages.push(unchosen);
+    return;
+  }
   const checked = await checkOrder(shop, draft, target.items);
   if (!checked.ok) {
     result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
@@ -469,6 +483,8 @@ export type FbMessagingEvent = {
   postback?: { title?: string; payload?: string; mid?: string; referral?: FbReferral };
   /** messaging_referrals: the customer opened an existing chat from an ad or an m.me link, without typing. */
   referral?: FbReferral;
+  /** message_edits: the customer changed the text of a message they sent (Messenger allows 5 edits). */
+  message_edit?: { mid: string; text?: string; num_edit?: number };
 };
 /** Where the customer opened the chat from: a click-to-Messenger ad (source ADS) or an m.me link (SHORTLINK, with ref). */
 export type FbReferral = {
@@ -532,8 +548,69 @@ export async function enqueueMessagingEvent(pageId: string, event: FbMessagingEv
   const echo = Boolean(event.message?.is_echo);
   const psid = echo ? event.recipient.id : event.sender.id;
   const key = `${pageId}:${psid}`;
-  const shouldAnswer = await inChain(key, () => saveMessagingEvent(pageId, psid, event));
+  const shouldAnswer = await inChain(key, () =>
+    event.message_edit ? saveMessageEdit(pageId, psid, event.message_edit) : saveMessagingEvent(pageId, psid, event)
+  );
   if (shouldAnswer) await answerWhenQuiet(pageId, psid, key);
+}
+
+/** An edit to a message the bot already answered is answered only this soon after the message. */
+export const EDIT_ANSWER_WINDOW_MS = 2 * 60 * 60 * 1000;
+const EDIT_QUOTE = 300;
+const quote = (text: string) => (text.length > EDIT_QUOTE ? `${text.slice(0, EDIT_QUOTE)}…` : text);
+
+/**
+ * The customer edited a message (Facebook sends only the new text; there is no event for unsending).
+ * The saved message gets the new text and keeps the first one. If the bot hasn't answered it yet,
+ * its answer simply uses the new text. If it already answered (within EDIT_ANSWER_WINDOW_MS), a
+ * note "[edited an earlier message: was "L", now "XL"]" is added for the bot to answer, so a
+ * changed size or address reaches the order. Returns whether the bot should answer.
+ */
+async function saveMessageEdit(pageId: string, psid: string, edit: NonNullable<FbMessagingEvent["message_edit"]>): Promise<boolean> {
+  const shop = await PagebotShop.findOne({ fbPageId: pageId });
+  if (!shop || !edit?.mid) return false;
+  const original = await PagebotMessage.findOne({ shopId: shop._id, mid: edit.mid });
+  if (!original || original.role !== "customer") return false; // unknown, or an edit of a Page message
+  const newText = (edit.text || "").trim();
+  // A retry of the same edit
+  if (newText === original.text || (edit.num_edit !== undefined && (original.editCount ?? 0) >= edit.num_edit)) return false;
+
+  const previous = original.text;
+  await PagebotMessage.updateOne(
+    { _id: original._id },
+    {
+      text: newText,
+      editedAt: new Date(),
+      ...(edit.num_edit !== undefined ? { editCount: edit.num_edit } : {}),
+      ...(original.originalText === undefined ? { originalText: previous } : {}),
+    }
+  );
+  const conversation = await PagebotConversation.findById(original.conversationId);
+  if (!conversation) return false;
+  const canAnswer = Boolean(shop.botEnabled && !conversation.botPaused && !shop.fbTokenError);
+
+  // Not answered yet (e.g. the bot is still waiting for more messages): the answer reads the new text
+  const answered = await PagebotMessage.exists({
+    conversationId: conversation._id,
+    role: { $in: ["bot", "owner"] },
+    text: { $ne: "" },
+    createdAt: { $gt: original.createdAt },
+  });
+  if (!answered) return canAnswer;
+  if (Date.now() - original.createdAt.getTime() > EDIT_ANSWER_WINDOW_MS) return false;
+
+  await PagebotMessage.create({
+    shopId: shop._id,
+    conversationId: conversation._id,
+    role: "customer",
+    text: `[edited an earlier message: was "${quote(previous)}", now "${quote(newText)}"]`,
+    editOf: original._id,
+  });
+  await PagebotConversation.updateOne(
+    { _id: conversation._id },
+    { lastMessageAt: new Date(), lastMessagePreview: `✏️ edited: ${newText}`.slice(0, 120) }
+  );
+  return canAnswer;
 }
 
 async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: string) {

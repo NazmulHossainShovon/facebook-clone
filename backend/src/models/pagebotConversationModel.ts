@@ -105,6 +105,12 @@ export interface IPagebotMessage extends Document {
   appId?: string;
   /** A bot message Facebook did not accept (after retries): why. It never reached the customer. */
   notDelivered?: string;
+  /** The customer edited this message in Messenger: what it first said, when, and how many edits. */
+  originalText?: string;
+  editedAt?: Date;
+  editCount?: number;
+  /** A note we added because the customer edited an earlier message the bot had already answered. */
+  editOf?: mongoose.Types.ObjectId;
   createdAt: Date;
 }
 
@@ -135,6 +141,10 @@ const pagebotMessageSchema = new Schema<IPagebotMessage>(
     replyToMid: { type: String },
     appId: { type: String },
     notDelivered: { type: String },
+    originalText: { type: String },
+    editedAt: { type: Date },
+    editCount: { type: Number },
+    editOf: { type: Schema.Types.ObjectId },
   },
   { timestamps: { createdAt: true, updatedAt: false } }
 );

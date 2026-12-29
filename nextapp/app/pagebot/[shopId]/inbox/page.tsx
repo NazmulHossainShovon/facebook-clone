@@ -223,7 +223,13 @@ export default function Inbox() {
               </div>
 
               <div className="flex flex-1 flex-col gap-2 overflow-y-auto p-3">
-                {messages.map((m) => (
+                {messages.map((m) =>
+                  m.editOf ? (
+                    // The customer edited a message the bot had already answered: shown as a note, not a bubble
+                    <div key={m._id} className="self-center rounded bg-amber-50 px-3 py-1 text-center text-xs text-amber-800">
+                      ✏️ {m.text.replace(/^\[edited an earlier message: /, "Customer edited an earlier message: ").replace(/\]$/, "")}
+                    </div>
+                  ) : (
                   <div
                     key={m._id}
                     className={`max-w-[75%] whitespace-pre-wrap rounded-lg px-3 py-2 text-sm ${roleStyle[m.role]} ${
@@ -239,11 +245,17 @@ export default function Inbox() {
                       </div>
                     ) : null}
                     {m.text}
+                    {m.editedAt ? (
+                      <div className="mt-1 text-[11px] italic opacity-70">
+                        ✏️ edited{m.originalText !== undefined ? ` · first said: “${m.originalText}”` : ""}
+                      </div>
+                    ) : null}
                     {m.attachments.map((a, i) => (
                       <Attachment key={i} a={a} />
                     ))}
                   </div>
-                ))}
+                  )
+                )}
                 <div ref={bottomRef} />
               </div>
 

@@ -67,6 +67,8 @@ import * as s3 from "../services/s3Service";
 import { mediaCopiesSettled } from "../services/pagebot/mediaStore";
 import { PagebotOrder } from "../models/pagebotOrderModel";
 import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
+import { customerNamedColor, customerNamedSize } from "../services/pagebot/variantCheck";
+import { EDIT_ANSWER_WINDOW_MS } from "../services/pagebot/botEngine";
 
 const mockedGraph = graph as jest.Mocked<typeof graph>;
 const mockedAi = ai as jest.Mocked<typeof ai>;
@@ -239,7 +241,7 @@ describe("conversation flow", () => {
         items: [{ productId: String(productId), size: "m", quantity: 2 }],
       },
     });
-    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-2", "Rahim, 01712345678, Dhanmondi") as any);
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-2", "Rahim, 01712345678, Dhanmondi, M size 2 ta") as any);
     expect(await PagebotOrder.countDocuments({ shopId })).toBe(0);
     const conversation = await PagebotConversation.findOne({ shopId, psid: "psid-2" });
     expect(conversation?.pendingOrder?.customerName).toBe("Rahim");
@@ -282,7 +284,7 @@ describe("conversation flow", () => {
         items: [{ productId: String(productId), size: "L", quantity: 5 }],
       },
     });
-    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-3", "Karim, 01812345678, Rajshahi") as any);
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-3", "Karim, 01812345678, Rajshahi, L size") as any);
     expect(await PagebotOrder.countDocuments({ shopId })).toBe(1);
     const sent = mockedGraph.sendText.mock.calls.map((c) => c[1]);
     expect(sent).not.toContain("Order placed!");
@@ -302,7 +304,7 @@ describe("conversation flow", () => {
         items: [{ productId: String(productId), size: "L", quantity: 1 }],
       },
     });
-    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-review", "Salma, 01912345678, Uttara") as any);
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-review", "Salma, 01912345678, Uttara, size L") as any);
 
     const sent = mockedGraph.sendText.mock.calls.filter((c) => c[0] === "psid-review").map((c) => c[1]);
     expect(sent).toHaveLength(1);
@@ -326,7 +328,7 @@ describe("conversation flow", () => {
         items: [{ productId: String(productId), size: "L", quantity: 1 }],
       },
     });
-    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-review2", "Salma, 12345") as any);
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-review2", "Salma, 12345, L") as any);
     const sent = mockedGraph.sendText.mock.calls.filter((c) => c[0] === "psid-review2").map((c) => c[1]);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain("ফোন নম্বরটা সঠিক মনে হচ্ছে না");
@@ -342,7 +344,7 @@ describe("conversation flow", () => {
       items: [{ productId: String(productId), size: "M", quantity: 1 }],
     };
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft });
-    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-change", "Nila, 01612345678, Mirpur") as any);
+    await enqueueMessagingEvent(PAGE_ID, customerEvent("psid-change", "Nila, 01612345678, Mirpur, M") as any);
     expect((await PagebotConversation.findOne({ shopId, psid: "psid-change" }))?.pendingOrder).toBeTruthy();
 
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: { ...draft, phone: "999" } });
@@ -651,7 +653,7 @@ describe("customer changes an order", () => {
 
   async function placeOrder(psid: string, item: { productId: string; size?: string; quantity: number }) {
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft(psid, item) });
-    await enqueueMessagingEvent(PAGE, event(psid, "details") as any);
+    await enqueueMessagingEvent(PAGE, event(psid, `details, size ${item.size || ""}`) as any);
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, confirmsOrder: true });
     await enqueueMessagingEvent(PAGE, event(psid, "confirm") as any);
     const conversation = await PagebotConversation.findOne({ shopId, psid });
@@ -661,7 +663,7 @@ describe("customer changes an order", () => {
   /** The AI asks for a change; the customer then says yes. */
   async function change(psid: string, newDraft: ReturnType<typeof draft>, code: string) {
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: { ...newDraft, replacesOrder: code } });
-    await enqueueMessagingEvent(PAGE, event(psid, "change it") as any);
+    await enqueueMessagingEvent(PAGE, event(psid, `change it, size ${newDraft.items[0]?.size || ""}`) as any);
     const review = sentTo(psid).at(-1)!;
     mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, confirmsOrder: true });
     await enqueueMessagingEvent(PAGE, event(psid, "ok") as any);
@@ -2149,5 +2151,178 @@ describe("sendText retries short Facebook failures", () => {
     post.mockResolvedValueOnce({ data: { message_id: "part-1" } }).mockRejectedValue(fbError(551));
     await expect(actual.sendText("p", long, "tok")).rejects.toMatchObject({ sentMids: ["part-1"] });
     expect(post).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the customer must choose the color and size themselves", () => {
+  const PAGE = "5656565656";
+  let shopId: mongoose.Types.ObjectId;
+  let kurtiId: mongoose.Types.ObjectId;
+  let plainId: mongoose.Types.ObjectId;
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+  const send = (psid: string, text: string, attachments?: any[]) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, message: { mid: `v_${++midCounter}`, text, attachments } } as any);
+  const draft = (item: object) => ({
+    customerName: "Ayesha",
+    phone: "01712345678",
+    address: "House 12, Road 5, Dhanmondi, Dhaka",
+    deliveryArea: "inside_dhaka",
+    items: [{ productId: String(kurtiId), quantity: 1, ...item }],
+  });
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Variant Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("tok") }))._id;
+    kurtiId = (await PagebotProduct.create({ shopId, name: "Block Print Kurti", price: 850, sizes: ["M", "L", "XL"], colors: ["Red", "Navy Blue", "Maroon"], stock: 10 }))._id;
+    plainId = (await PagebotProduct.create({ shopId, name: "Plain Scarf", price: 300, colors: ["Black"], stock: 10 }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("knows how customers write colors and sizes", () => {
+    expect(customerNamedColor("Navy Blue", ["navy ta nibo"])).toBe(true);
+    expect(customerNamedColor("Navy Blue", ["nil colour ta"])).toBe(true);
+    expect(customerNamedColor("Red", ["লাল টা দিন"])).toBe(true);
+    expect(customerNamedColor("Maroon", ["merun"])).toBe(true);
+    expect(customerNamedColor("Red", ["ok price koto?"])).toBe(false);
+    expect(customerNamedColor("Red", ["ordered"])).toBe(false); // "red" inside another word
+    expect(customerNamedSize("M", ["M size 1 ta"])).toBe(true);
+    expect(customerNamedSize("XL", ["xl dien"])).toBe(true);
+    expect(customerNamedSize("L", ["xl dien"])).toBe(false); // "l" inside "xl"
+    expect(customerNamedSize("38", ["৩৮ সাইজ"])).toBe(true);
+    expect(customerNamedSize("M", ["ami nibo"])).toBe(false);
+  });
+
+  it("asks for the color instead of showing a review when the AI chose it", async () => {
+    await send("v-1", "Block Print Kurti M size 1 ta nibo");
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft({ size: "M", color: "Navy Blue" }) as any });
+    await send("v-1", "Ayesha, 01712345678, House 12 Road 5 Dhanmondi");
+    const reply = sentTo("v-1").at(-1)!;
+    expect(reply).toContain("কোন কালারটা নেবেন");
+    expect(reply).toContain("Red, Navy Blue, Maroon");
+    expect(reply).not.toContain("📋");
+    expect((await PagebotConversation.findOne({ shopId, psid: "v-1" }))!.pendingOrder).toBeNull();
+
+    // Once the customer names it, the review is shown
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft({ size: "M", color: "Navy Blue" }) as any });
+    await send("v-1", "navy blue ta");
+    expect(sentTo("v-1").at(-1)).toContain("📋");
+  });
+
+  it("asks for the size the same way", async () => {
+    await send("v-2", "red kurti ta nibo");
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft({ size: "L", color: "Red" }) as any });
+    await send("v-2", "Ayesha, 01712345678, Dhanmondi House 12");
+    expect(sentTo("v-2").at(-1)).toContain("কোন সাইজটা নেবেন? (M, L, XL)");
+  });
+
+  it("trusts the AI when the customer chose by photo, or the product has one option", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু ৳850", handoff: false });
+    const get = jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("img"), headers: { "content-type": "image/jpeg" } } as any);
+    await send("v-3", "M size eta", [{ type: "image", payload: { url: "https://fb/photo.jpg" } }]);
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft({ size: "M", color: "Maroon" }) as any });
+    await send("v-3", "Ayesha, 01712345678, House 12 Road 5 Dhanmondi");
+    expect(sentTo("v-3").at(-1)).toContain("📋");
+    get.mockRestore();
+
+    mockedAi.generateReply.mockResolvedValueOnce({
+      reply: "",
+      handoff: false,
+      orderDraft: { ...draft({}), items: [{ productId: String(plainId), color: "Black", quantity: 1 }] } as any,
+    });
+    await send("v-4", "scarf ta nibo, Ayesha, 01712345678, House 12 Road 5 Dhanmondi");
+    expect(sentTo("v-4").at(-1)).toContain("📋");
+  });
+});
+
+describe("customer edits a message", () => {
+  const PAGE = "6767676767";
+  let shopId: mongoose.Types.ObjectId;
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+  const send = (psid: string, mid: string, text: string) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, message: { mid, text } } as any);
+  const edit = (psid: string, mid: string, text: string, num = 1) =>
+    enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, message_edit: { mid, text, num_edit: num } } as any);
+  const lastHistory = () => mockedAi.generateReply.mock.calls.at(-1)![2] as any[];
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Edit Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("tok") }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("keeps the first text, and a note makes the bot answer an edit to a message it already answered", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু, L সাইজ আছে", handoff: false });
+    await send("ed-1", "ed-m1", "L size ache?");
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি, XL সাইজও আছে", handoff: false });
+    await edit("ed-1", "ed-m1", "XL size ache?");
+
+    const original = await PagebotMessage.findOne({ mid: "ed-m1" });
+    expect(original).toMatchObject({ text: "XL size ache?", originalText: "L size ache?", editCount: 1 });
+    expect(original!.editedAt).toBeTruthy();
+    const note = await PagebotMessage.findOne({ editOf: original!._id });
+    expect(note!.text).toBe('[edited an earlier message: was "L size ache?", now "XL size ache?"]');
+    expect(lastHistory().at(-1).text).toContain('now "XL size ache?"');
+    expect(sentTo("ed-1").at(-1)).toBe("জি, XL সাইজও আছে");
+
+    // Facebook sends the same edit again: nothing happens
+    const calls = mockedAi.generateReply.mock.calls.length;
+    await edit("ed-1", "ed-m1", "XL size ache?");
+    expect(mockedAi.generateReply.mock.calls.length).toBe(calls);
+    expect(await PagebotMessage.countDocuments({ editOf: original!._id })).toBe(1);
+
+    // A second edit keeps the very first text
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি, M ও আছে", handoff: false });
+    await edit("ed-1", "ed-m1", "M size ache?", 2);
+    expect((await PagebotMessage.findOne({ mid: "ed-m1" }))!.originalText).toBe("L size ache?");
+    expect((await PagebotMessage.findOne({ editOf: original!._id }).sort({ createdAt: -1 }))!.text).toContain('was "XL size ache?"');
+  });
+
+  it("an edit before the bot answered just changes the text the bot reads", async () => {
+    await PagebotShop.updateOne({ _id: shopId }, { botEnabled: false });
+    await send("ed-2", "ed-m2", "red ta koto?");
+    await PagebotShop.updateOne({ _id: shopId }, { botEnabled: true });
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "নীল টা ৳850", handoff: false });
+    await edit("ed-2", "ed-m2", "nil ta koto?");
+    expect(await PagebotMessage.countDocuments({ editOf: { $exists: true }, conversationId: (await PagebotMessage.findOne({ mid: "ed-m2" }))!.conversationId })).toBe(0);
+    expect(lastHistory().at(-1).text).toBe("nil ta koto?");
+    expect(sentTo("ed-2").at(-1)).toBe("নীল টা ৳850");
+  });
+
+  it("only saves an edit when the bot is paused, the message is old, or it isn't a customer message", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "ok", handoff: false });
+    await send("ed-3", "ed-m3", "address Mirpur");
+    await PagebotConversation.updateOne({ shopId, psid: "ed-3" }, { botPaused: true });
+    await edit("ed-3", "ed-m3", "address Uttara");
+    expect(mockedAi.generateReply).toHaveBeenCalledTimes(1);
+    expect((await PagebotMessage.findOne({ mid: "ed-m3" }))!.text).toBe("address Uttara");
+    await PagebotConversation.updateOne({ shopId, psid: "ed-3" }, { botPaused: false });
+
+    // Older than the window: saved, not answered
+    // (straight to the collection: Mongoose won't change createdAt)
+    await PagebotMessage.collection.updateOne({ mid: "ed-m3" }, { $set: { createdAt: new Date(Date.now() - EDIT_ANSWER_WINDOW_MS - 60_000) } });
+    await edit("ed-3", "ed-m3", "address Banani", 2);
+    expect(mockedAi.generateReply).toHaveBeenCalledTimes(1);
+    expect((await PagebotMessage.findOne({ mid: "ed-m3" }))!.text).toBe("address Banani");
+
+    // Unknown message id: ignored
+    await edit("ed-3", "nope", "hello");
+    expect(mockedAi.generateReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("the webhook passes edits on, and the Page is subscribed to them", async () => {
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু", handoff: false });
+    await send("ed-4", "ed-m4", "1 ta nibo");
+    const body = JSON.stringify({ object: "page", entry: [{ id: PAGE, messaging: [{ sender: { id: "ed-4" }, recipient: { id: PAGE }, message_edit: { mid: "ed-m4", text: "2 ta nibo", num_edit: 1 } }] }] });
+    const sig = "sha256=" + crypto.createHmac("sha256", APP_SECRET).update(body).digest("hex");
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি, 2 টা", handoff: false });
+    const res = await request(app).post("/api/pagebot/webhook").set("x-hub-signature-256", sig).set("content-type", "application/json").send(body);
+    expect(res.status).toBe(200);
+    for (let i = 0; i < 50 && sentTo("ed-4").at(-1) !== "জি, 2 টা"; i++) await new Promise((r) => setTimeout(r, 20));
+    expect((await PagebotMessage.findOne({ mid: "ed-m4" }))!.text).toBe("2 ta nibo");
+    expect(sentTo("ed-4").at(-1)).toBe("জি, 2 টা");
+
+    const actual = jest.requireActual("../services/pagebot/metaGraph") as typeof graph;
+    const post = jest.spyOn(axios, "post").mockResolvedValueOnce({ data: { success: true } });
+    await actual.subscribePageToApp(PAGE, "tok");
+    expect(String(post.mock.calls[0][2]?.params?.subscribed_fields)).toContain("message_edits");
+    post.mockRestore();
   });
 });

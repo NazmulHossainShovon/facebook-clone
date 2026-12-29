@@ -56,6 +56,11 @@ export type Message = {
   attachments: { type: string; url: string; title?: string; imageUrl?: string; ref?: string; removed?: boolean }[];
   /** A bot message Facebook refused (after retries): why. The customer never got it. */
   notDelivered?: string;
+  /** The customer edited this message in Messenger: what it first said. */
+  originalText?: string;
+  editedAt?: string;
+  /** A note added because the customer edited an earlier message the bot had already answered. */
+  editOf?: string;
   createdAt: string;
 };
 
