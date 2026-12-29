@@ -27,7 +27,7 @@ import {
   reviewMessage,
   sameOrder,
 } from "./orderService";
-import { decryptToken } from "./tokenCrypto";
+import { tryDecryptToken, UNREADABLE_TOKEN_MESSAGE } from "./tokenCrypto";
 import { getCustomerName, getPostPicture, isDeadTokenError, sendText, sendTyping } from "./metaGraph";
 
 export const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
@@ -831,7 +831,8 @@ function sentByUs(appId: number | string | undefined): boolean {
 async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent): Promise<boolean> {
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
   if (!shop || !shop.fbPageAccessTokenEnc) return false;
-  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  // Unreadable: the message is still saved (the Graph lookups below just come back empty), the bot won't answer
+  const token = (await pageToken(shop)) ?? "";
 
   const msg = event.message;
   const mid = msg?.mid || event.postback?.mid;
@@ -977,6 +978,25 @@ async function noteDeadToken(shopId: mongoose.Types.ObjectId, error: any) {
   if (result.modifiedCount) console.error(`[pagebot] shop ${shopId}: the Page token no longer works, the owner must reconnect`);
 }
 
+/**
+ * The shop's Page token, or undefined when no encryption key can read it (B3: the key changed and
+ * the old one is gone). Then the shop is flagged like a dead token, so the owner is asked to
+ * reconnect, the bot stops answering, and nothing crashes.
+ */
+async function pageToken(shop: IPagebotShop): Promise<string | undefined> {
+  const token = shop.fbPageAccessTokenEnc ? tryDecryptToken(shop.fbPageAccessTokenEnc) : undefined;
+  if (token !== undefined) return token;
+  if (!shop.fbTokenError) {
+    shop.fbTokenError = UNREADABLE_TOKEN_MESSAGE;
+    const result = await PagebotShop.updateOne(
+      { _id: shop._id, fbTokenError: { $exists: false } },
+      { fbTokenError: UNREADABLE_TOKEN_MESSAGE, fbTokenErrorAt: new Date() }
+    );
+    if (result.modifiedCount) console.error(`[pagebot] shop ${shop._id}: its saved Page token can't be read, the owner must reconnect`);
+  }
+  return undefined;
+}
+
 /** How long a server may hold a chat while answering it (the AI's retries can take minutes). */
 const ANSWER_LOCK_MS = 8 * 60 * 1000;
 
@@ -1048,7 +1068,8 @@ async function answerConversationNow(pageId: string, psid: string) {
   if (!conversation || conversation.botPaused) return;
   // Nothing new to answer (an earlier turn already covered these messages)
   if (!(await waitsForReply(conversation._id))) return;
-  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  const token = await pageToken(shop);
+  if (token === undefined) return;
 
   await sendTyping(psid, token);
   // Customer messages up to this one are covered by this answer; any saved later get the next one
@@ -1195,7 +1216,8 @@ export async function notifyOrderStatus(
     return record(false, "More than 24 hours since the customer's last message, so Facebook doesn't allow it. Please call them.");
   }
 
-  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  const token = await pageToken(shop);
+  if (token === undefined) return record(false, UNREADABLE_TOKEN_MESSAGE);
   const text = notice(order.code);
   // In the customer's chain, so the echo of this message is recognised as ours, not as an owner reply
   const ok = await inChain(`${shop.fbPageId}:${conversation.psid}`, async () => {
@@ -1399,7 +1421,8 @@ export async function sendOwnerReply(shopId: string, conversationId: string, tex
   if (!shop?.fbPageAccessTokenEnc) throw new Error("This shop has no connected Facebook Page");
   const conversation = await PagebotConversation.findOne({ _id: conversationId, shopId: shop._id });
   if (!conversation) throw new Error("Conversation not found");
-  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  const token = await pageToken(shop);
+  if (token === undefined) throw new Error(UNREADABLE_TOKEN_MESSAGE);
   let mids: string[];
   try {
     mids = await sendText(conversation.psid, text, token);

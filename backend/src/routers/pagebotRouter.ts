@@ -8,7 +8,7 @@ import { IPagebotShop, PagebotShop } from "../models/pagebotShopModel";
 import { PagebotProduct } from "../models/pagebotProductModel";
 import { PagebotConversation, PagebotMessage } from "../models/pagebotConversationModel";
 import { FINAL_ORDER_STATUSES, PAGEBOT_ORDER_STATUSES, PagebotOrder } from "../models/pagebotOrderModel";
-import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
+import { encryptToken, decryptToken, tryDecryptToken } from "../services/pagebot/tokenCrypto";
 import { unsafeUrlReason } from "../services/pagebot/safeFetch";
 import {
   getPageInfo,
@@ -320,9 +320,9 @@ shops.delete(
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
     const shop = await PagebotShop.findById(req.shop!._id).select("+fbPageAccessTokenEnc");
-    if (shop?.fbPageId && shop.fbPageAccessTokenEnc) {
-      await unsubscribePageFromApp(shop.fbPageId, decryptToken(shop.fbPageAccessTokenEnc)).catch(() => undefined);
-    }
+    // An unreadable token (the encryption key changed) must not stop the delete (B3)
+    const token = shop?.fbPageAccessTokenEnc ? tryDecryptToken(shop.fbPageAccessTokenEnc) : undefined;
+    if (shop?.fbPageId && token) await unsubscribePageFromApp(shop.fbPageId, token).catch(() => undefined);
     await deleteShopData(req.shop!._id, {});
     res.status(204).end();
   })
@@ -379,8 +379,9 @@ async function connectPage(shop: IPagebotShop, pageId: string, token: string, re
     return;
   }
   // Switched to another Page: stop the old one's webhook (only now that the new one is saved)
-  if (previous?.fbPageId && previous.fbPageId !== pageId && previous.fbPageAccessTokenEnc) {
-    await unsubscribePageFromApp(previous.fbPageId, decryptToken(previous.fbPageAccessTokenEnc)).catch(() => undefined);
+  const previousToken = previous?.fbPageAccessTokenEnc ? tryDecryptToken(previous.fbPageAccessTokenEnc) : undefined;
+  if (previous?.fbPageId && previous.fbPageId !== pageId && previousToken) {
+    await unsubscribePageFromApp(previous.fbPageId, previousToken).catch(() => undefined);
   }
   res.json(await PagebotShop.findById(shop._id));
 }
@@ -435,6 +436,22 @@ const facebookRedirectUri = () => `${(process.env.FRONTEND_URL || "http://localh
 
 type LoginState = { shopId: string; uid: string; purpose: string };
 
+/**
+ * The login step's `state` is signed with a key of its own (B10), derived from JWT_SECRET under a
+ * fixed label: a dashboard login token can't pass as a state, and a state can't pass as a login
+ * token (it isn't signed with JWT_SECRET itself). No extra setting needed.
+ */
+const LOGIN_STATE_AUDIENCE = "pagebot-fb-login";
+function loginStateKey(): string {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) throw new Error("JWT_SECRET must be set");
+  return crypto.createHmac("sha256", secret).update("pagebot-fb-login-state-v1").digest("hex");
+}
+
+/** For tests: a state as the login link would carry it. */
+export const signLoginState = (state: LoginState, expiresIn: jwt.SignOptions["expiresIn"] = "15m") =>
+  jwt.sign(state, loginStateKey(), { expiresIn, audience: LOGIN_STATE_AUDIENCE, algorithm: "HS256" });
+
 shops.get(
   "/:shopId/facebook/login",
   loadShop,
@@ -446,8 +463,8 @@ shops.get(
     }
     const state = jwt.sign(
       { shopId: String(req.shop!._id), uid: String(req.user!._id), purpose: "pagebot-fb-login" },
-      process.env.JWT_SECRET as string,
-      { expiresIn: "15m" }
+      loginStateKey(),
+      { expiresIn: "15m", audience: LOGIN_STATE_AUDIENCE, algorithm: "HS256" }
     );
     res.json({ url: loginDialogUrl(configId, facebookRedirectUri(), state) });
   }
@@ -460,7 +477,7 @@ shops.post(
     if (!body) return;
     let state: LoginState;
     try {
-      state = jwt.verify(body.state, process.env.JWT_SECRET as string) as LoginState;
+      state = jwt.verify(body.state, loginStateKey(), { audience: LOGIN_STATE_AUDIENCE, algorithms: ["HS256"] }) as LoginState;
     } catch {
       res.status(400).json({ message: "This Facebook login has expired. Click Connect with Facebook again." });
       return;
@@ -535,7 +552,12 @@ shops.post(
       res.status(400).json({ message: "Your role on this Page can't send messages. A Page admin must connect it." });
       return;
     }
-    await connectPage(req.shop!, page.id, decryptToken(page.tokenEnc), res, shop!.fbLoginUserId);
+    const loginToken = tryDecryptToken(page.tokenEnc);
+    if (!loginToken) {
+      res.status(400).json({ message: "This Facebook login can't be used any more. Click Connect with Facebook again." });
+      return;
+    }
+    await connectPage(req.shop!, page.id, loginToken, res, shop!.fbLoginUserId);
   })
 );
 
@@ -544,9 +566,8 @@ shops.delete(
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
     const shop = await PagebotShop.findById(req.shop!._id).select("+fbPageAccessTokenEnc");
-    if (shop?.fbPageId && shop.fbPageAccessTokenEnc) {
-      await unsubscribePageFromApp(shop.fbPageId, decryptToken(shop.fbPageAccessTokenEnc)).catch(() => undefined);
-    }
+    const token = shop?.fbPageAccessTokenEnc ? tryDecryptToken(shop.fbPageAccessTokenEnc) : undefined;
+    if (shop?.fbPageId && token) await unsubscribePageFromApp(shop.fbPageId, token).catch(() => undefined);
     await PagebotShop.updateOne(
       { _id: req.shop!._id },
       { $unset: { fbPageId: 1, fbPageName: 1, fbPageAccessTokenEnc: 1, fbConnectedAt: 1, fbTokenError: 1, fbTokenErrorAt: 1 } }

@@ -402,7 +402,18 @@ Tests: "group B batch 2" in `pagebot.test.ts` and "B5" in `pagebotMedia.test.ts`
 * **Pasted Page tokens are checked with Facebook** (B7). Before saving, `checkPageToken` asks Facebook's `GET /debug_token` (with our app's ID and secret) and refuses, with a message saying what to fix, a token that is not valid, was made for another Meta app (e.g. the Graph API Explorer's own app, which would subscribe the Page to that app so our bot never heard from it), is not a Page token, belongs to another Page, or lacks `pages_messaging` / `pages_manage_metadata`. Tokens from "Connect with Facebook" come from our own app and aren't checked again. Checked against the real test Page's token (2026-12-29): it passes, and the same token with a wrong Page ID is refused.
 * **A data deletion request also stops the Page's webhook** (B9). The callback reads the person's Page tokens before deleting them, answers Facebook, then unsubscribes each Page (`unsubscribeAll`, best effort: if the person also removed the app the tokens are already dead and Facebook has dropped the subscription itself). Either way no shop has the Page any more, so its events are ignored.
 
-Still open from that review: splitting the one JWT secret (B3, B10), planned as its own step because it changes how stored Page tokens are encrypted.
+### Security fixes: separate secrets (B3, B10, 2026-12-29)
+
+Before this, one secret (`JWT_SECRET`) signed every dashboard login, signed the "Connect with Facebook" step, and (with no `PAGEBOT_ENCRYPTION_KEY` set, as on our machines) encrypted the saved Page tokens. Changing it after a leak made every Page token unreadable: deleting a shop or disconnecting a Page then crashed (500) and every shop had to reconnect. Tests: "B3 and B10" in `pagebot.test.ts`.
+
+* **Page tokens have their own key**, `PAGEBOT_ENCRYPTION_KEY` (`tokenCrypto.ts`). Reading tries the current key, then `PAGEBOT_ENCRYPTION_KEY_OLD` (earlier keys), then `JWT_SECRET` (tokens saved before today). Production won't start without the key (`checkEncryptionKey`); dev still falls back to `JWT_SECRET` so a fresh checkout works.
+* **Tokens move to the current key by themselves**: at startup `reencryptStoredTokens` (`tokenMigration.ts`) re-encrypts every token read with an older key, the connected Page tokens and a login's waiting ones. Each save only goes through if the token is unchanged, so a Page reconnected meanwhile isn't overwritten. Running it again does nothing. On our dev machine (2026-12-29) a key was added to `backend/.env` and the restart printed "re-encrypted 1 Page token(s)"; the test Page's token is now on the new key and Facebook still accepts it.
+* **A token no key can read breaks nothing** (B3): the shop gets "PageBot can't read this shop's saved Page token … Reconnect the Page." (shown as "Page needs reconnecting"), customer messages are still saved but not answered, owner replies and order notices say to reconnect, and disconnecting or deleting the shop works.
+* **The login step has its own signing key** (B10): the `state` of "Connect with Facebook" is signed with a key derived from `JWT_SECRET` under a fixed label, with audience `pagebot-fb-login`, so a dashboard login token can't be used as a state and a state can't be used as a login. No new setting.
+* **To change the key later**: set the new `PAGEBOT_ENCRYPTION_KEY`, put the old one in `PAGEBOT_ENCRYPTION_KEY_OLD`, restart, and remove the old one after that startup has logged "re-encrypted". Changing `JWT_SECRET` now only logs everyone out of the dashboard (and drops any half-done Facebook login); once the startup job has run, Page tokens no longer depend on it.
+* Deploys: `docker-compose.local-aws.yaml` got a placeholder key. `deploy/vm.env` (not in git) needs a `PAGEBOT_ENCRYPTION_KEY` line before the next VM deploy, or the backend won't start.
+
+All of group B from the review is now fixed.
 
 ### Why the AI does not retype the order on "confirm"
 
@@ -478,7 +489,8 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `PAGEBOT_PUBLIC_URL` | no | Public backend address used in the data deletion status link. Unset = the address Facebook called (`X-Forwarded-Proto` + host) |
 | `FRONTEND_URL` | for Connect with Facebook | Default `http://localhost:3000`. Facebook sends owners back to `FRONTEND_URL/pagebot/facebook-callback` |
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
-| `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
+| `PAGEBOT_ENCRYPTION_KEY` | yes in production | Secret for encrypting Page tokens (`openssl rand -hex 32`). Production refuses to start without it; dev falls back to `JWT_SECRET`. To change it, put the old value in `PAGEBOT_ENCRYPTION_KEY_OLD`: tokens are re-encrypted at startup, nobody reconnects |
+| `PAGEBOT_ENCRYPTION_KEY_OLD` | no | Earlier encryption keys, comma-separated, still accepted for reading while a key changes. Can be removed after one startup with the new key |
 | `FB_GRAPH_VERSION` | no | Default `v23.0` |
 | `FFMPEG_PATH` | no | Default `ffmpeg`. Used to take key frames from customer videos; without it videos are sent whole |
 | `STORAGE_PRIVATE_BUCKET` | on a server | Private bucket for customer files (dev default `fb-clone-private`). Unset in production = the public bucket, with a warning |

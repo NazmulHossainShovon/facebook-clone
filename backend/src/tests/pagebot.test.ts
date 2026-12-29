@@ -60,7 +60,8 @@ import path from "path";
 import fs from "fs";
 import { pickKeyFrames, extractKeyFrames, videoToFrames, VIDEO_FRAMES_NOTE, MAX_VIDEO_FRAMES } from "../services/pagebot/videoFrames";
 import { normalizeBdPhone } from "../services/pagebot/orderService";
-import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
+import { encryptToken, decryptToken, tryDecryptToken, reencryptToken, checkEncryptionKey, UnreadableTokenError, UNREADABLE_TOKEN_MESSAGE } from "../services/pagebot/tokenCrypto";
+import { reencryptStoredTokens } from "../services/pagebot/tokenMigration";
 import { PagebotShop } from "../models/pagebotShopModel";
 import { PagebotProduct } from "../models/pagebotProductModel";
 import { PagebotConversation, PagebotMessage } from "../models/pagebotConversationModel";
@@ -72,7 +73,7 @@ import { customerNamedColor, customerNamedSize } from "../services/pagebot/varia
 import { PagebotWebhookEvent } from "../models/pagebotWebhookEventModel";
 import { replayWebhookEvents } from "../services/pagebot/botEngine";
 import { isPublicAddress, MAX_REDIRECTS, safeGet, unsafeUrlReason } from "../services/pagebot/safeFetch";
-import { clearExpiredLoginPages, PLAYGROUND_LIMITS, resetPlaygroundLimit, unsubscribeAll } from "../routers/pagebotRouter";
+import { clearExpiredLoginPages, PLAYGROUND_LIMITS, resetPlaygroundLimit, signLoginState, unsubscribeAll } from "../routers/pagebotRouter";
 import { DEMO_SHOP_NAME } from "../services/pagebot/demoShop";
 import { EDIT_ANSWER_WINDOW_MS, answerConversation, runAiTurn, HANDOFF_FALLBACK, REVIEW_TTL_MS, NO_ANSWER_REASON } from "../services/pagebot/botEngine";
 
@@ -1809,8 +1810,7 @@ describe("our copies of customer files", () => {
 describe("Connect with Facebook", () => {
   const auth = (user = owner) => ({ Authorization: `Bearer ${generateToken(user)}` });
   let shopId: string;
-  const stateFor = (shop: string, uid = owner._id, purpose = "pagebot-fb-login") =>
-    jwt.sign({ shopId: shop, uid, purpose }, process.env.JWT_SECRET as string, { expiresIn: "15m" });
+  const stateFor = (shop: string, uid = owner._id, purpose = "pagebot-fb-login") => signLoginState({ shopId: shop, uid, purpose });
 
   beforeAll(async () => {
     shopId = String((await PagebotShop.create({ ownerId: owner._id, name: "Login Shop" }))._id);
@@ -1844,8 +1844,10 @@ describe("Connect with Facebook", () => {
     expect(url.searchParams.get("client_id")).toBe("1931914158180350");
     expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:3000/pagebot/facebook-callback");
     expect(url.searchParams.get("response_type")).toBe("code");
-    const state = jwt.verify(url.searchParams.get("state")!, process.env.JWT_SECRET as string) as any;
-    expect(state).toMatchObject({ shopId, uid: owner._id, purpose: "pagebot-fb-login" });
+    const state = jwt.decode(url.searchParams.get("state")!) as any;
+    expect(state).toMatchObject({ shopId, uid: owner._id, purpose: "pagebot-fb-login", aud: "pagebot-fb-login" });
+    // Signed with the login step's own key, not the dashboard login secret
+    expect(() => jwt.verify(url.searchParams.get("state")!, process.env.JWT_SECRET as string)).toThrow();
   });
 
   it("says so when the server has no login configuration", async () => {
@@ -2848,5 +2850,125 @@ describe("group B batch 2: security", () => {
       mockedGraph.unsubscribePageFromApp.mockResolvedValue(undefined);
       await expect(unsubscribeAll([{ pageId: "1", tokenEnc: "not-encrypted" }, { pageId: "2", tokenEnc: encryptToken("t") }])).resolves.toBe(1);
     });
+  });
+});
+
+describe("B3 and B10: Page tokens have their own key, and a key change breaks nothing", () => {
+  const auth = () => ({ Authorization: `Bearer ${generateToken(owner)}` });
+  const saved = { key: process.env.PAGEBOT_ENCRYPTION_KEY, old: process.env.PAGEBOT_ENCRYPTION_KEY_OLD, env: process.env.NODE_ENV };
+  const restore = (name: string, value: string | undefined) => (value === undefined ? delete process.env[name] : (process.env[name] = value));
+  afterEach(() => {
+    restore("PAGEBOT_ENCRYPTION_KEY", saved.key);
+    restore("PAGEBOT_ENCRYPTION_KEY_OLD", saved.old);
+    restore("NODE_ENV", saved.env);
+    jest.restoreAllMocks();
+  });
+
+  it("reads tokens saved with JWT_SECRET after PAGEBOT_ENCRYPTION_KEY is added, and moves them to it", () => {
+    delete process.env.PAGEBOT_ENCRYPTION_KEY;
+    const legacy = encryptToken("page-token-legacy"); // dev without a key: JWT_SECRET, as before today
+    process.env.PAGEBOT_ENCRYPTION_KEY = "key-one";
+    expect(decryptToken(legacy)).toBe("page-token-legacy");
+    const moved = reencryptToken(legacy);
+    expect(moved).not.toBe("current");
+    expect(decryptToken(moved)).toBe("page-token-legacy");
+    expect(reencryptToken(moved)).toBe("current");
+  });
+
+  it("keeps reading with PAGEBOT_ENCRYPTION_KEY_OLD while the key changes, and says so when no key fits", () => {
+    process.env.PAGEBOT_ENCRYPTION_KEY = "key-one";
+    const one = encryptToken("page-token-1");
+    process.env.PAGEBOT_ENCRYPTION_KEY = "key-two";
+    process.env.PAGEBOT_ENCRYPTION_KEY_OLD = "something-else, key-one";
+    expect(decryptToken(one)).toBe("page-token-1");
+    delete process.env.PAGEBOT_ENCRYPTION_KEY_OLD;
+    expect(() => decryptToken(one)).toThrow(UnreadableTokenError);
+    expect(tryDecryptToken(one)).toBeUndefined();
+    expect(reencryptToken(one)).toBe("unreadable");
+    expect(tryDecryptToken("garbage")).toBeUndefined();
+  });
+
+  it("won't run in production without its own key", () => {
+    delete process.env.PAGEBOT_ENCRYPTION_KEY;
+    process.env.NODE_ENV = "production";
+    expect(() => checkEncryptionKey()).toThrow(/PAGEBOT_ENCRYPTION_KEY must be set in production/);
+    expect(() => encryptToken("x")).toThrow(/production/);
+    process.env.PAGEBOT_ENCRYPTION_KEY = "prod-key";
+    expect(() => checkEncryptionKey()).not.toThrow();
+  });
+
+  it("re-encrypts stored tokens at startup, and flags a shop whose token no key reads", async () => {
+    process.env.PAGEBOT_ENCRYPTION_KEY = "key-one";
+    const waiting = [{ id: "1", name: "P", tokenEnc: encryptToken("login-token"), canMessage: true }];
+    const movable = await PagebotShop.create({ ownerId: owner._id, name: "Mig Movable", fbPageId: "9191910001", fbPageAccessTokenEnc: encryptToken("page-a"), fbLoginPages: waiting, fbLoginPagesAt: new Date() });
+    process.env.PAGEBOT_ENCRYPTION_KEY = "lost-key";
+    const lost = await PagebotShop.create({ ownerId: owner._id, name: "Mig Lost", fbPageId: "9191910002", fbPageAccessTokenEnc: encryptToken("page-b") });
+    process.env.PAGEBOT_ENCRYPTION_KEY = "key-two";
+    process.env.PAGEBOT_ENCRYPTION_KEY_OLD = "key-one";
+    const result = await reencryptStoredTokens();
+    expect(result.reencrypted).toBeGreaterThanOrEqual(2);
+    expect(result.unreadable).toBeGreaterThanOrEqual(1);
+    delete process.env.PAGEBOT_ENCRYPTION_KEY_OLD; // now only the new key (and JWT_SECRET) can read
+    const moved = await PagebotShop.findById(movable._id).select("+fbPageAccessTokenEnc +fbLoginPages");
+    expect(decryptToken(moved!.fbPageAccessTokenEnc!)).toBe("page-a");
+    expect(decryptToken(moved!.fbLoginPages![0].tokenEnc)).toBe("login-token");
+    expect(moved!.fbTokenError).toBeUndefined();
+    const flagged = await PagebotShop.findById(lost._id);
+    expect(flagged!.fbTokenError).toBe(UNREADABLE_TOKEN_MESSAGE);
+    expect(flagged!.fbPageId).toBe("9191910002"); // kept, so one click reconnects it
+    // Running again changes nothing
+    expect((await reencryptStoredTokens()).reencrypted).toBe(0);
+    await PagebotShop.deleteMany({ _id: { $in: [movable._id, lost._id] } });
+  });
+
+  describe("a shop whose token can't be read", () => {
+    const PAGE = "9292929292";
+    let shopId: string;
+    beforeEach(async () => {
+      process.env.PAGEBOT_ENCRYPTION_KEY = "gone-key";
+      const shop = await PagebotShop.create({ ownerId: owner._id, name: "Unreadable Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-x") });
+      shopId = String(shop._id);
+      process.env.PAGEBOT_ENCRYPTION_KEY = "new-key";
+    });
+    afterEach(async () => {
+      await PagebotShop.deleteOne({ _id: shopId });
+    });
+
+    it("still saves customer messages, doesn't answer, and asks the owner to reconnect", async () => {
+      mockedAi.generateReply.mockReset();
+      await enqueueMessagingEvent(PAGE, { sender: { id: "unr-1" }, recipient: { id: PAGE }, message: { mid: "unr-m1", text: "Kurti ache?" } } as any);
+      expect(await PagebotMessage.countDocuments({ mid: "unr-m1" })).toBe(1);
+      expect(mockedAi.generateReply).not.toHaveBeenCalled();
+      expect((await PagebotShop.findById(shopId))!.fbTokenError).toBe(UNREADABLE_TOKEN_MESSAGE);
+    });
+
+    it("an owner reply says to reconnect instead of crashing", async () => {
+      const chat = await PagebotConversation.create({ shopId, psid: "unr-2" });
+      const res = await request(app).post(`/api/pagebot/shops/${shopId}/conversations/${chat._id}/reply`).set(auth()).send({ text: "Hello" });
+      expect(res.status).toBe(400);
+      expect(res.body.message).toMatch(/Reconnect the Page/);
+    });
+
+    it("disconnecting and deleting still work", async () => {
+      mockedGraph.unsubscribePageFromApp.mockClear();
+      const disconnect = await request(app).delete(`/api/pagebot/shops/${shopId}/facebook`).set(auth());
+      expect(disconnect.status).toBe(200);
+      expect(disconnect.body.fbPageId).toBeUndefined();
+      expect(mockedGraph.unsubscribePageFromApp).not.toHaveBeenCalled();
+      await PagebotShop.updateOne({ _id: shopId }, { fbPageId: PAGE, fbPageAccessTokenEnc: "AAAA.BBBB.CCCC" });
+      expect((await request(app).delete(`/api/pagebot/shops/${shopId}`).set(auth())).status).toBe(204);
+      expect(await PagebotShop.findById(shopId)).toBeNull();
+    });
+  });
+
+  it("the Facebook login step and dashboard logins can't stand in for each other", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "State Shop" });
+    // A dashboard login token (signed with JWT_SECRET) sent as the login step's state is refused
+    const asState = await request(app).post("/api/pagebot/shops/facebook/callback").set(auth()).send({ code: "c", state: generateToken(owner) });
+    expect(asState.status).toBe(400);
+    // A state sent as a dashboard login is refused
+    const state = signLoginState({ shopId: String(shop._id), uid: owner._id, purpose: "pagebot-fb-login" });
+    expect((await request(app).get("/api/pagebot/shops").set({ Authorization: `Bearer ${state}` })).status).toBe(401);
+    await PagebotShop.deleteOne({ _id: shop._id });
   });
 });
