@@ -4,6 +4,7 @@ import { IPagebotShop, PagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
 import { PagebotOrder, IPagebotOrder } from "../../models/pagebotOrderModel";
 import { unchosenOption } from "./variantCheck";
+import { PagebotWebhookEvent } from "../../models/pagebotWebhookEventModel";
 import {
   IPagebotAttachment,
   IPagebotConversation,
@@ -630,14 +631,61 @@ function answerWhenQuiet(pageId: string, psid: string, key: string): Promise<voi
  * (a restart then would lose it). Echoes of Page messages stay in the answering queue, so the echo
  * of the bot's own reply is seen after the bot saved that reply.
  */
-export async function enqueueMessagingEvent(pageId: string, event: FbMessagingEvent): Promise<void> {
+export async function enqueueMessagingEvent(pageId: string, event: FbMessagingEvent, storedId?: string): Promise<void> {
   const echo = Boolean(event.message?.is_echo);
   const psid = echo ? event.recipient.id : event.sender.id;
   const key = `${pageId}:${psid}`;
   const shouldAnswer = await inChain(echo ? key : `save:${key}`, () =>
     event.message_edit ? saveMessageEdit(pageId, psid, event.message_edit) : saveMessagingEvent(pageId, psid, event)
   );
+  // Saved (undefined means saving failed: the record stays and is replayed later)
+  if (storedId && shouldAnswer !== undefined) {
+    await PagebotWebhookEvent.deleteOne({ _id: storedId }).catch((error) => console.error("[pagebot] could not clear a received event:", error?.message));
+  }
   if (shouldAnswer) await answerWhenQuiet(pageId, psid, key);
+}
+
+/** Events the webhook handles: messages (and echoes), button taps, ad/link referrals, edits. */
+export const handledEvent = (event: FbMessagingEvent) => Boolean(event.message || event.postback || event.referral || event.message_edit);
+
+/**
+ * Writes the events of one webhook call to the database before Facebook is told "received" (one
+ * insert, so the answer stays quick). Returns their record ids, in order. Throws if the database is
+ * down: then the webhook answers an error and Facebook sends the events again.
+ */
+export async function recordWebhookEvents(events: { pageId: string; event: FbMessagingEvent }[]): Promise<string[]> {
+  if (!events.length) return [];
+  const docs = await PagebotWebhookEvent.insertMany(events.map((e) => ({ pageId: e.pageId, event: e.event })));
+  return docs.map((d) => String(d._id));
+}
+
+/** A received event not saved after this long was probably lost by a restart (normal saving takes well under a second). */
+export const REPLAY_AFTER_MS = 2 * 60 * 1000;
+
+/**
+ * Saves (and answers) events that were received but never saved, e.g. the server restarted in
+ * between. Run at startup and every few minutes, on every server: each record is claimed first, and
+ * saving an event twice is harmless (a message already saved is recognised by its Facebook id).
+ * Returns how many events were replayed.
+ */
+export async function replayWebhookEvents(olderThanMs = REPLAY_AFTER_MS): Promise<number> {
+  const before = new Date(Date.now() - olderThanMs);
+  const waiting = await PagebotWebhookEvent.find({ createdAt: { $lte: before } }).sort({ createdAt: 1, _id: 1 }).select("_id").limit(500);
+  let replayed = 0;
+  for (const { _id } of waiting) {
+    const record = await PagebotWebhookEvent.findOneAndUpdate(
+      { _id, $or: [{ claimedUntil: null }, { claimedUntil: { $lte: new Date() } }] },
+      { claimedUntil: new Date(Date.now() + REPLAY_AFTER_MS) },
+      { new: true }
+    );
+    if (!record) continue;
+    // Not awaited one by one: each customer's events still run in order through their queue
+    enqueueMessagingEvent(record.pageId, record.event as unknown as FbMessagingEvent, String(record._id)).catch((error) =>
+      console.error("[pagebot] replaying a received event failed:", error?.message)
+    );
+    replayed++;
+  }
+  return replayed;
 }
 
 /** An edit to a message the bot already answered is answered only this soon after the message. */

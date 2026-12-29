@@ -68,6 +68,8 @@ import { mediaCopiesSettled } from "../services/pagebot/mediaStore";
 import { PagebotOrder } from "../models/pagebotOrderModel";
 import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
 import { customerNamedColor, customerNamedSize } from "../services/pagebot/variantCheck";
+import { PagebotWebhookEvent } from "../models/pagebotWebhookEventModel";
+import { replayWebhookEvents } from "../services/pagebot/botEngine";
 import { EDIT_ANSWER_WINDOW_MS, answerConversation, runAiTurn, HANDOFF_FALLBACK, REVIEW_TTL_MS, NO_ANSWER_REASON } from "../services/pagebot/botEngine";
 
 const mockedGraph = graph as jest.Mocked<typeof graph>;
@@ -2523,5 +2525,72 @@ describe("group A: orders stay right under races, restarts and odd AI answers", 
     await send("ga-10b", "hello?");
     expect(sentTo("ga-10b")).toEqual([HANDOFF_FALLBACK]);
     expect(await PagebotConversation.findOne({ shopId, psid: "ga-10b" })).toMatchObject({ needsHuman: true, handoffReason: NO_ANSWER_REASON });
+  });
+});
+
+
+describe("A2: a received message survives a restart before it is saved", () => {
+  const PAGE = "8989898989";
+  let shopId: mongoose.Types.ObjectId;
+  const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+  const post = (psid: string, mid: string, text: string) => {
+    const body = JSON.stringify({ object: "page", entry: [{ id: PAGE, messaging: [{ sender: { id: psid }, recipient: { id: PAGE }, message: { mid, text } }] }] });
+    return request(app).post("/api/pagebot/webhook").set("x-hub-signature-256", sign(body)).set("content-type", "application/json").send(body);
+  };
+  const waitFor = async (check: () => Promise<boolean>) => {
+    for (let i = 0; i < 100 && !(await check()); i++) await new Promise((r) => setTimeout(r, 20));
+  };
+
+  beforeAll(async () => {
+    shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Replay Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("tok") }))._id;
+  });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("writes the event down before answering Facebook, and clears it once the message is saved", async () => {
+    let finish!: () => void;
+    mockedAi.generateReply.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ reply: "জি আছে", handoff: false }); }));
+    const res = await post("rp-1", "rp_m1", "Kurti ache?");
+    expect(res.status).toBe(200);
+    // Saved, so the record is gone even though the answer is still on its way
+    await waitFor(async () => Boolean(await PagebotMessage.exists({ mid: "rp_m1" })) && !(await PagebotWebhookEvent.exists({ "event.message.mid": "rp_m1" })));
+    expect(await PagebotMessage.exists({ mid: "rp_m1" })).toBeTruthy();
+    expect(await PagebotWebhookEvent.exists({ "event.message.mid": "rp_m1" })).toBeNull();
+    await waitFor(async () => Boolean(finish));
+    finish();
+    await waitFor(async () => sentTo("rp-1").includes("জি আছে"));
+    expect(sentTo("rp-1")).toEqual(["জি আছে"]);
+  });
+
+  it("answers an error when it can't write the event down, so Facebook sends it again", async () => {
+    const insert = jest.spyOn(PagebotWebhookEvent, "insertMany").mockRejectedValueOnce(new Error("db down"));
+    const res = await post("rp-2", "rp_m2", "hello");
+    expect(res.status).toBe(500);
+    insert.mockRestore();
+    expect(await PagebotMessage.exists({ mid: "rp_m2" })).toBeNull();
+  });
+
+  it("saves and answers an event a restart left unsaved, only once, and leaves fresh ones alone", async () => {
+    // What a server that died right after answering Facebook leaves behind
+    const event = { sender: { id: "rp-3" }, recipient: { id: PAGE }, message: { mid: "rp_m3", text: "amar address: House 7, Road 4, Mohammadpur" } };
+    const old = await PagebotWebhookEvent.create({ pageId: PAGE, event });
+    await PagebotWebhookEvent.collection.updateOne({ _id: old._id }, { $set: { createdAt: new Date(Date.now() - 10 * 60 * 1000) } });
+    const fresh = await PagebotWebhookEvent.create({ pageId: PAGE, event: { ...event, message: { mid: "rp_m4", text: "still being saved" } } });
+
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "ঠিকানা পেয়েছি", handoff: false });
+    expect(await replayWebhookEvents()).toBe(1);
+    await waitFor(async () => sentTo("rp-3").includes("ঠিকানা পেয়েছি"));
+    expect(await PagebotMessage.findOne({ mid: "rp_m3" })).toMatchObject({ role: "customer", text: "amar address: House 7, Road 4, Mohammadpur" });
+    expect(sentTo("rp-3")).toEqual(["ঠিকানা পেয়েছি"]);
+    expect(await PagebotWebhookEvent.exists({ _id: old._id })).toBeNull();
+    expect(await PagebotWebhookEvent.exists({ _id: fresh._id })).toBeTruthy();
+
+    // A copy that was already saved (e.g. two servers) changes nothing
+    const again = await PagebotWebhookEvent.create({ pageId: PAGE, event });
+    await PagebotWebhookEvent.collection.updateOne({ _id: again._id }, { $set: { createdAt: new Date(Date.now() - 10 * 60 * 1000) } });
+    expect(await replayWebhookEvents()).toBe(1);
+    await waitFor(async () => !(await PagebotWebhookEvent.exists({ _id: again._id })));
+    expect(await PagebotMessage.countDocuments({ mid: "rp_m3" })).toBe(1);
+    expect(sentTo("rp-3")).toHaveLength(1);
+    await PagebotWebhookEvent.deleteOne({ _id: fresh._id });
   });
 });

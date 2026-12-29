@@ -28,7 +28,7 @@ import { Server } from "socket.io";
 import { registerChatHandlers } from "./socketHandlers/chatHandler";
 import passport from "./config/passport";
 import { isAuth } from "./utils";
-import { resumeUnansweredChats } from "./services/pagebot/botEngine";
+import { replayWebhookEvents, resumeUnansweredChats } from "./services/pagebot/botEngine";
 import { startMediaJobs } from "./services/pagebot/mediaStore";
 
 export const userSocketMap = new Map<string, string>();
@@ -40,8 +40,15 @@ if (process.env.NODE_ENV !== "test") {
     .connect(MONGODB_URI)
     .then(() => {
       console.log("connected to mongodb");
-      // PageBot: answer Messenger chats a restart left unanswered
-      resumeUnansweredChats()
+      // PageBot: save Messenger events a restart left unsaved (now, then every minute, in case
+      // another server died), then answer chats a restart left unanswered
+      const replay = (olderThanMs?: number) =>
+        replayWebhookEvents(olderThanMs)
+          .then((count) => count && console.log(`[pagebot] saved ${count} received event(s) a restart had left unsaved`))
+          .catch((error) => console.error("[pagebot] could not replay received events:", error?.message || error));
+      setInterval(() => replay(), 60 * 1000).unref();
+      replay()
+        .then(() => resumeUnansweredChats())
         .then((count) => count && console.log(`[pagebot] answered ${count} chat(s) left unanswered by a restart`))
         .catch((error) => console.error("[pagebot] could not resume unanswered chats:", error?.message || error));
     })

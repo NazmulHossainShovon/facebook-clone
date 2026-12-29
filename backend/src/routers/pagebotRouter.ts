@@ -23,6 +23,8 @@ import {
 } from "../services/pagebot/metaGraph";
 import {
   enqueueMessagingEvent,
+  handledEvent,
+  recordWebhookEvents,
   notifyOrderStatus,
   runAiTurn,
   sendOwnerReply,
@@ -61,7 +63,7 @@ pagebotRouter.get("/webhook", (req, res) => {
 });
 
 // index.ts gives this route the raw body (express.raw) so the signature can be checked
-pagebotRouter.post("/webhook", (req, res) => {
+pagebotRouter.post("/webhook", async (req, res) => {
   const appSecret = process.env.FB_APP_SECRET;
   const raw: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
   if (!appSecret) {
@@ -82,16 +84,30 @@ pagebotRouter.post("/webhook", (req, res) => {
     return;
   }
 
-  // Answer Facebook right away (it retries slow webhooks), then do the work
-  res.sendStatus(200);
-
-  if (payload?.object !== "page") return;
-  for (const entry of payload.entry || []) {
-    const pageId = String(entry.id);
-    for (const event of (entry.messaging || []) as FbMessagingEvent[]) {
-      if (event.message || event.postback || event.referral || event.message_edit) enqueueMessagingEvent(pageId, event);
+  const events: { pageId: string; event: FbMessagingEvent }[] = [];
+  if (payload?.object === "page") {
+    for (const entry of payload.entry || []) {
+      for (const event of (entry.messaging || []) as FbMessagingEvent[]) {
+        if (handledEvent(event)) events.push({ pageId: String(entry.id), event });
+      }
     }
   }
+
+  // Write the events down before saying "received": Facebook never sends them again after that, so
+  // a restart before they are saved would otherwise lose the customer's message. If the database
+  // can't take them, answer an error and Facebook retries.
+  let storedIds: string[];
+  try {
+    storedIds = await recordWebhookEvents(events);
+  } catch (error: any) {
+    console.error("[pagebot] could not record webhook events, Facebook will retry:", error?.message);
+    res.sendStatus(500);
+    return;
+  }
+
+  // Answer Facebook right away (it retries slow webhooks), then do the work
+  res.sendStatus(200);
+  events.forEach(({ pageId, event }, i) => enqueueMessagingEvent(pageId, event, storedIds[i]));
 });
 
 // ---------------------------------------------------------------------------------------------
