@@ -13,6 +13,7 @@ import { unsafeUrlReason } from "../services/pagebot/safeFetch";
 import {
   getPageInfo,
   isValidSignature,
+  checkPageToken,
   facebookUserId,
   listManagedPages,
   parseSignedRequest,
@@ -35,6 +36,7 @@ import { ChatTurn } from "../services/pagebot/aiResponder";
 import { videoToFrames, VIDEO_FRAMES_NOTE } from "../services/pagebot/videoFrames";
 import { cancelOrder, OWNER_CANCELLABLE, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop, DemoShopConnectedError } from "../services/pagebot/demoShop";
+import { deleteShopData } from "../services/pagebot/shopCleanup";
 import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
 import crypto from "crypto";
 import { attachmentForInbox, deleteShopMedia } from "../services/pagebot/mediaStore";
@@ -153,6 +155,15 @@ pagebotRouter.post(
   })
 );
 
+/** Stops the webhook of each Page (a data deletion request). Never throws; returns how many worked. */
+export async function unsubscribeAll(pages: { pageId: string; tokenEnc: string }[]): Promise<number> {
+  const results = await Promise.allSettled(pages.map(async (p) => unsubscribePageFromApp(p.pageId, decryptToken(p.tokenEnc))));
+  results.forEach((r, i) => {
+    if (r.status === "rejected") console.warn(`[pagebot] could not unsubscribe Page ${pages[i].pageId} after a data deletion request: ${r.reason?.message}`);
+  });
+  return results.filter((r) => r.status === "fulfilled").length;
+}
+
 // Someone asked Facebook to delete the data PageBot got from their login: disconnect their Pages and
 // delete the tokens. Facebook wants back a link where they can check it, and a confirmation code.
 pagebotRouter.post(
@@ -160,6 +171,11 @@ pagebotRouter.post(
   asyncHandler(async (req, res) => {
     const fbUserId = signedRequestUser(req, res);
     if (!fbUserId) return;
+    // Read the tokens before they're deleted, to stop each Page's webhook after answering Facebook (B9)
+    const connected = await PagebotShop.find({ fbConnectedBy: fbUserId, fbPageId: { $exists: true } }).select("fbPageId +fbPageAccessTokenEnc");
+    const toUnsubscribe = connected
+      .filter((shop) => shop.fbPageId && shop.fbPageAccessTokenEnc)
+      .map((shop) => ({ pageId: shop.fbPageId!, tokenEnc: shop.fbPageAccessTokenEnc! }));
     const result = await PagebotShop.updateMany(
       { fbConnectedBy: fbUserId },
       {
@@ -181,6 +197,10 @@ pagebotRouter.post(
     const proto = (req.get("x-forwarded-proto") || req.protocol).split(",")[0].trim();
     const base = (process.env.PAGEBOT_PUBLIC_URL || `${proto}://${req.get("host")}`).replace(/\/+$/, "");
     res.json({ url: `${base}/api/pagebot/facebook/data-deletion/${code}`, confirmation_code: code });
+    // After answering, so Facebook isn't kept waiting. Best effort: if the person also removed the app
+    // the tokens are already dead and Facebook dropped the subscription itself. Either way no shop has
+    // the Page any more, so its webhook events are ignored.
+    void unsubscribeAll(toUnsubscribe);
   })
 );
 
@@ -303,15 +323,7 @@ shops.delete(
     if (shop?.fbPageId && shop.fbPageAccessTokenEnc) {
       await unsubscribePageFromApp(shop.fbPageId, decryptToken(shop.fbPageAccessTokenEnc)).catch(() => undefined);
     }
-    const shopId = req.shop!._id;
-    await Promise.all([
-      PagebotProduct.deleteMany({ shopId }),
-      PagebotMessage.deleteMany({ shopId }),
-      PagebotConversation.deleteMany({ shopId }),
-      PagebotOrder.deleteMany({ shopId }),
-      PagebotShop.deleteOne({ _id: shopId }),
-      deleteShopMedia(shopId),
-    ]);
+    await deleteShopData(req.shop!._id, {});
     res.status(204).end();
   })
 );
@@ -384,6 +396,13 @@ shops.post(
       res
     );
     if (!body) return;
+    // A token from our own login flow is ours already; a pasted one is checked with Facebook first
+    try {
+      await checkPageToken(body.pageId, body.pageAccessToken);
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+      return;
+    }
     await connectPage(req.shop!, body.pageId, body.pageAccessToken, res);
   })
 );

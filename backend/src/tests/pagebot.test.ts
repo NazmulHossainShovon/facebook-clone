@@ -22,6 +22,7 @@ jest.mock("../services/pagebot/metaGraph", () => {
     userTokenFromCode: jest.fn(),
     listManagedPages: jest.fn(),
     facebookUserId: jest.fn(),
+    checkPageToken: jest.fn(),
   };
 });
 jest.mock("../services/pagebot/aiResponder", () => {
@@ -71,7 +72,7 @@ import { customerNamedColor, customerNamedSize } from "../services/pagebot/varia
 import { PagebotWebhookEvent } from "../models/pagebotWebhookEventModel";
 import { replayWebhookEvents } from "../services/pagebot/botEngine";
 import { isPublicAddress, MAX_REDIRECTS, safeGet, unsafeUrlReason } from "../services/pagebot/safeFetch";
-import { clearExpiredLoginPages, PLAYGROUND_LIMITS, resetPlaygroundLimit } from "../routers/pagebotRouter";
+import { clearExpiredLoginPages, PLAYGROUND_LIMITS, resetPlaygroundLimit, unsubscribeAll } from "../routers/pagebotRouter";
 import { DEMO_SHOP_NAME } from "../services/pagebot/demoShop";
 import { EDIT_ANSWER_WINDOW_MS, answerConversation, runAiTurn, HANDOFF_FALLBACK, REVIEW_TTL_MS, NO_ANSWER_REASON } from "../services/pagebot/botEngine";
 
@@ -2761,6 +2762,91 @@ describe("group B batch 1: security", () => {
       expect(results.find((r) => r.status === 409)!.body.message).toMatch(/already connected/);
       expect(await PagebotShop.countDocuments({ fbPageId: "6161616161" })).toBe(1);
       mockedGraph.getPageInfo.mockReset();
+    });
+  });
+});
+
+describe("group B batch 2: security", () => {
+  const auth = () => ({ Authorization: `Bearer ${generateToken(owner)}` });
+  afterEach(() => jest.restoreAllMocks());
+
+  describe("B7: a pasted Page token is checked with Facebook", () => {
+    const real = jest.requireActual("../services/pagebot/metaGraph") as typeof graph;
+    const APP = "1931914158180350";
+    const facebookSays = (data: object) => jest.spyOn(axios, "get").mockResolvedValue({ data: { data } } as any);
+    const good = { is_valid: true, app_id: APP, type: "PAGE", profile_id: "7070707070", scopes: ["pages_messaging", "pages_manage_metadata", "pages_show_list"] };
+    beforeEach(() => {
+      process.env.FB_APP_ID = APP;
+    });
+
+    it("accepts a valid Page token for our app and this Page, asking with our app's credentials", async () => {
+      const get = facebookSays(good);
+      await expect(real.checkPageToken("7070707070", "pasted-token")).resolves.toBeUndefined();
+      expect(get.mock.calls[0][0]).toMatch(/\/debug_token$/);
+      expect((get.mock.calls[0][1] as any).params).toEqual({ input_token: "pasted-token", access_token: `${APP}|${APP_SECRET}` });
+    });
+
+    it("refuses tokens that are invalid, for another app, not a Page token, for another Page, or short of permissions", async () => {
+      const cases: [object, RegExp][] = [
+        [{ ...good, is_valid: false }, /not valid/],
+        [{ ...good, app_id: "145634995501895" }, /another Meta app/],
+        [{ ...good, type: "USER" }, /not a Page token/],
+        [{ ...good, profile_id: "1111111111" }, /different Page/],
+        [{ ...good, scopes: ["pages_show_list"] }, /pages_messaging, pages_manage_metadata/],
+      ];
+      for (const [data, message] of cases) {
+        facebookSays(data);
+        await expect(real.checkPageToken("7070707070", "pasted-token")).rejects.toThrow(message);
+        jest.restoreAllMocks();
+      }
+    });
+
+    it("doesn't connect the Page when the check fails", async () => {
+      const shop = await PagebotShop.create({ ownerId: owner._id, name: "B7 Shop" });
+      mockedGraph.checkPageToken.mockRejectedValueOnce(new Error("This token was made for another Meta app."));
+      mockedGraph.subscribePageToApp.mockClear();
+      const res = await request(app)
+        .post(`/api/pagebot/shops/${shop._id}/facebook`)
+        .set(auth())
+        .send({ pageId: "7070707070", pageAccessToken: "a-pasted-page-token-123456" });
+      expect(res.status).toBe(400);
+      expect(res.body.message).toMatch(/another Meta app/);
+      expect(mockedGraph.subscribePageToApp).not.toHaveBeenCalled();
+      expect((await PagebotShop.findById(shop._id))!.fbPageId).toBeUndefined();
+    });
+  });
+
+  describe("B9: a data deletion request stops the Page's webhook", () => {
+    const signed = (userId: string) => {
+      const body = Buffer.from(JSON.stringify({ algorithm: "HMAC-SHA256", issued_at: 1798460000, user_id: userId })).toString("base64url");
+      return `${crypto.createHmac("sha256", APP_SECRET).update(body).digest("base64url")}.${body}`;
+    };
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 50 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+    };
+
+    it("unsubscribes each of the person's Pages with its token, after answering", async () => {
+      await PagebotShop.create({ ownerId: owner._id, name: "B9 One", fbPageId: "8080800001", fbPageAccessTokenEnc: encryptToken("token-one"), fbConnectedBy: "fb-user-b9" });
+      await PagebotShop.create({ ownerId: owner._id, name: "B9 Two", fbPageId: "8080800002", fbPageAccessTokenEnc: encryptToken("token-two"), fbConnectedBy: "fb-user-b9" });
+      await PagebotShop.create({ ownerId: owner._id, name: "B9 Other", fbPageId: "8080800003", fbPageAccessTokenEnc: encryptToken("token-3"), fbConnectedBy: "fb-user-else" });
+      mockedGraph.unsubscribePageFromApp.mockReset();
+      mockedGraph.unsubscribePageFromApp.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Facebook: token expired (code 190)"));
+      const res = await request(app).post("/api/pagebot/facebook/data-deletion").type("form").send({ signed_request: signed("fb-user-b9") });
+      expect(res.status).toBe(200);
+      await until(() => mockedGraph.unsubscribePageFromApp.mock.calls.length >= 2);
+      expect(mockedGraph.unsubscribePageFromApp.mock.calls.sort()).toEqual([
+        ["8080800001", "token-one"],
+        ["8080800002", "token-two"],
+      ]);
+      // The tokens are gone either way, and the other person's Page is untouched
+      expect(await PagebotShop.countDocuments({ fbConnectedBy: "fb-user-b9" })).toBe(0);
+      expect((await PagebotShop.findOne({ name: "B9 Other" }))!.fbPageId).toBe("8080800003");
+    });
+
+    it("never throws, even when a token can't be read", async () => {
+      mockedGraph.unsubscribePageFromApp.mockReset();
+      mockedGraph.unsubscribePageFromApp.mockResolvedValue(undefined);
+      await expect(unsubscribeAll([{ pageId: "1", tokenEnc: "not-encrypted" }, { pageId: "2", tokenEnc: encryptToken("t") }])).resolves.toBe(1);
     });
   });
 });

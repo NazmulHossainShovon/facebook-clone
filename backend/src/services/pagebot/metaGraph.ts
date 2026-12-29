@@ -233,6 +233,39 @@ function appCredentials() {
   return { client_id: clientId, client_secret: clientSecret };
 }
 
+/** Permissions the bot can't work without: send messages, and subscribe the Page to our webhook. */
+export const REQUIRED_PAGE_SCOPES = ["pages_messaging", "pages_manage_metadata"];
+
+/**
+ * Asks Facebook about a Page token pasted by hand (B7), with our app's own credentials
+ * (GET /debug_token). Throws a message the owner can act on unless the token is valid, made for
+ * our Meta app (not the Graph API Explorer's), a Page token, for this Page, with the permissions the
+ * bot needs. Without this, a token for another app could be saved: the Page would then be
+ * subscribed to that app and our bot would never hear from it.
+ */
+export async function checkPageToken(pageId: string, token: string): Promise<void> {
+  const { client_id: appId, client_secret: appSecret } = appCredentials();
+  let info: any;
+  try {
+    const res = await axios.get(`${GRAPH}/debug_token`, {
+      params: { input_token: token, access_token: `${appId}|${appSecret}` },
+      timeout: 15000,
+    });
+    info = res.data?.data;
+  } catch (error) {
+    throw graphError(error);
+  }
+  if (!info?.is_valid) throw new Error("Facebook says this token is not valid (expired or revoked). Make a new Page token.");
+  if (String(info.app_id) !== appId) {
+    throw new Error("This token was made for another Meta app. In the Graph API Explorer choose the PageBot app, then make the Page token again.");
+  }
+  if (info.type !== "PAGE") throw new Error("This is not a Page token. In the Graph API Explorer pick your Page under \"User or Page\".");
+  if (String(info.profile_id) !== pageId) throw new Error("This token belongs to a different Page than the Page ID you entered.");
+  const scopes: string[] = Array.isArray(info.scopes) ? info.scopes : [];
+  const missing = REQUIRED_PAGE_SCOPES.filter((scope) => !scopes.includes(scope));
+  if (missing.length) throw new Error(`This token is missing the permission(s): ${missing.join(", ")}. Add them and make the token again.`);
+}
+
 /**
  * The Facebook login dialog. `configId` is the Facebook Login for Business configuration (it lists
  * the permissions PageBot asks for); `state` comes back unchanged and proves the login started here.

@@ -1,8 +1,6 @@
 import { IPagebotShop, PagebotShop } from "../../models/pagebotShopModel";
+import { deleteShopData } from "./shopCleanup";
 import { PagebotProduct } from "../../models/pagebotProductModel";
-import { PagebotConversation, PagebotMessage } from "../../models/pagebotConversationModel";
-import { deleteShopMedia } from "./mediaStore";
-import { PagebotOrder } from "../../models/pagebotOrderModel";
 
 /**
  * A small fictional shop for testing the AI without Facebook. Used by the dashboard's
@@ -196,15 +194,8 @@ export async function createDemoShop(ownerId: string): Promise<IPagebotShop> {
   const old = await PagebotShop.find({ ownerId, name: DEMO_SHOP_NAME, isDemo: true });
   if (old.some((s) => s.fbPageId)) throw new DemoShopConnectedError();
   for (const previous of old) {
-    await Promise.all([
-      PagebotProduct.deleteMany({ shopId: previous._id }),
-      PagebotMessage.deleteMany({ shopId: previous._id }),
-      PagebotConversation.deleteMany({ shopId: previous._id }),
-      PagebotOrder.deleteMany({ shopId: previous._id }),
-      deleteShopMedia(previous._id),
-    ]);
-    // Last, and only if still not connected: a Page connected meanwhile keeps its shop record
-    await PagebotShop.deleteOne({ _id: previous._id, isDemo: true, fbPageId: null });
+    // The shop record last, and only if still not connected: a Page connected meanwhile keeps it
+    await deleteShopData(previous._id, { isDemo: true, fbPageId: null });
   }
 
   const shop = await PagebotShop.create({

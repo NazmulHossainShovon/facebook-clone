@@ -394,7 +394,15 @@ From a security review of PageBot (group B). Tests: "group B batch 1" in `pagebo
 * **Page tokens left by a Facebook login are deleted** (B6): the list of Pages a login offers (with their tokens, encrypted) was only ignored after 15 minutes, never deleted. `clearExpiredLoginPages` removes it at startup and every 5 minutes.
 * **Two shops connecting the same Page at once** (B8): both could pass the "already connected?" check, and the second save hit the database's unique index and gave a server error (500). Now it answers 409 "already connected to another shop". The old Page's webhook is stopped only after the new Page is saved, so a failed switch doesn't leave the shop with no working Page.
 
-Still open from that review: checking pasted tokens with Facebook (B7), media left behind when a shop delete races (B5), unsubscribing the Page on a data-deletion request (B9), and splitting the one JWT secret (B3, B10).
+### Security fixes, batch 2 (2026-12-29)
+
+Tests: "group B batch 2" in `pagebot.test.ts` and "B5" in `pagebotMedia.test.ts`.
+
+* **No customer files left behind when a shop is deleted** (B5). Deleting the messages and the stored files at the same moment could miss a file that was still copying: it landed after the folder was emptied and nothing pointed at it any more, so it stayed forever. `deleteShopData` (`shopCleanup.ts`, used by shop delete and the demo reset) now deletes the records first and the files after, and a copy that finishes after its message is gone deletes its own file (`storeMessageMedia`).
+* **Pasted Page tokens are checked with Facebook** (B7). Before saving, `checkPageToken` asks Facebook's `GET /debug_token` (with our app's ID and secret) and refuses, with a message saying what to fix, a token that is not valid, was made for another Meta app (e.g. the Graph API Explorer's own app, which would subscribe the Page to that app so our bot never heard from it), is not a Page token, belongs to another Page, or lacks `pages_messaging` / `pages_manage_metadata`. Tokens from "Connect with Facebook" come from our own app and aren't checked again. Checked against the real test Page's token (2026-12-29): it passes, and the same token with a wrong Page ID is refused.
+* **A data deletion request also stops the Page's webhook** (B9). The callback reads the person's Page tokens before deleting them, answers Facebook, then unsubscribes each Page (`unsubscribeAll`, best effort: if the person also removed the app the tokens are already dead and Facebook has dropped the subscription itself). Either way no shop has the Page any more, so its events are ignored.
+
+Still open from that review: splitting the one JWT secret (B3, B10), planned as its own step because it changes how stored Page tokens are encrypted.
 
 ### Why the AI does not retype the order on "confirm"
 

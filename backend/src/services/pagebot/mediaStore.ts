@@ -92,6 +92,20 @@ async function copyToStorage(url: string, prefix: string, maxBytes: number): Pro
  * Copies a saved message's files to storage. Each attachment is saved on its own, so a file that
  * fails doesn't undo the others; it counts a try and the hourly job retries it.
  */
+/**
+ * The message was deleted while its file was copying (its shop was deleted): delete the copies just
+ * made, or they'd stay in storage with nothing pointing at them (B5). True when that happened.
+ */
+async function droppedIfGone(matched: number, set: Record<string, unknown>): Promise<boolean> {
+  if (matched) return false;
+  for (const key of Object.values(set)) {
+    await deleteFromS3(String(key), privateBucket).catch((error) =>
+      console.warn(`[pagebot] could not delete a copy of a deleted message's file: ${error?.message}`)
+    );
+  }
+  return true;
+}
+
 export async function storeMessageMedia(messageId: mongoose.Types.ObjectId): Promise<void> {
   const message = await PagebotMessage.findById(messageId);
   if (!message) return;
@@ -110,11 +124,13 @@ export async function storeMessageMedia(messageId: mongoose.Types.ObjectId): Pro
       if (copiesImage(a)) {
         set[`attachments.${i}.storedImageKey`] = await copyToStorage(a.imageUrl!, folder(message), MAX_STORED_FILE_BYTES);
       }
-      await PagebotMessage.updateOne({ _id: message._id }, { $set: set });
+      const saved = await PagebotMessage.updateOne({ _id: message._id }, { $set: set });
+      if (await droppedIfGone(saved.matchedCount, set)) return;
     } catch (error: any) {
       console.warn(`[pagebot] could not keep a copy of a customer ${a.type}: ${error?.message}`);
       // A copy made before the failure (the file, but not the post photo) is still kept
-      await PagebotMessage.updateOne({ _id: message._id }, { $set: set, $inc: { [`attachments.${i}.storeTries`]: 1 } });
+      const saved = await PagebotMessage.updateOne({ _id: message._id }, { $set: set, $inc: { [`attachments.${i}.storeTries`]: 1 } });
+      if (await droppedIfGone(saved.matchedCount, set)) return;
     }
   }
 }

@@ -29,6 +29,8 @@ import {
   removeExpiredMedia,
   storeMessageMedia,
 } from "../services/pagebot/mediaStore";
+import { deleteShopData } from "../services/pagebot/shopCleanup";
+import { PagebotShop } from "../models/pagebotShopModel";
 
 const mocked = s3 as jest.Mocked<typeof s3>;
 const BASE_URI = process.env.TEST_MONGODB_URI || "mongodb://localhost:27017/pagebot-media-test";
@@ -232,5 +234,42 @@ describe("deleting old copies", () => {
   it("deletes a whole shop's folder", async () => {
     await deleteShopMedia(shopId);
     expect(mocked.deleteObjectsWithPrefix).toHaveBeenCalledWith(`pagebot/${shopId}/`, "private-test-bucket");
+  });
+});
+
+describe("B5: deleting a shop while its files are copying leaves nothing behind", () => {
+  it("deletes a copy that finished after its message was deleted", async () => {
+    const m = await message([{ type: "image", url: "https://fbcdn.example/late.jpg" }]);
+    // The shop is deleted while the file downloads
+    jest.spyOn(axios, "get").mockImplementation(async () => {
+      await PagebotMessage.deleteOne({ _id: m._id });
+      return streamed(100);
+    });
+    await storeMessageMedia(m._id);
+    expect(uploads.size).toBe(1);
+    const [key] = [...uploads.keys()];
+    expect(mocked.deleteFromS3).toHaveBeenCalledWith(key, "private-test-bucket");
+  });
+
+  it("keeps a copy whose message is still there", async () => {
+    jest.spyOn(axios, "get").mockResolvedValue(streamed(100));
+    const m = await message([{ type: "image", url: "https://fbcdn.example/fine.jpg" }]);
+    await storeMessageMedia(m._id);
+    expect(mocked.deleteFromS3).not.toHaveBeenCalled();
+    expect((await PagebotMessage.findById(m._id))!.attachments[0].storedKey).toBeDefined();
+  });
+
+  it("deletes a shop's messages before its files", async () => {
+    const shop = await PagebotShop.create({ ownerId: "owner-b5", name: "B5 Shop" });
+    await PagebotMessage.create({ shopId: shop._id, conversationId, role: "customer", text: "hi", attachments: [] });
+    let messagesLeftWhenFilesWent = -1;
+    mocked.deleteObjectsWithPrefix.mockImplementation(async () => {
+      messagesLeftWhenFilesWent = await PagebotMessage.countDocuments({ shopId: shop._id });
+      return 0;
+    });
+    await deleteShopData(shop._id, {});
+    expect(messagesLeftWhenFilesWent).toBe(0);
+    expect(mocked.deleteObjectsWithPrefix).toHaveBeenCalledWith(`pagebot/${shop._id}/`, "private-test-bucket");
+    expect(await PagebotShop.findById(shop._id)).toBeNull();
   });
 });
