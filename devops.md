@@ -261,7 +261,7 @@ Terraform **creates** the servers and cloud-init sets them up **once**, on first
 |---|---|
 | `ansible.cfg` | Settings: where the server list is, the SSH rules, the vault password file |
 | `bootstrap.yml` | The playbook: puts the app's `.env` on every VM and registers and starts its deploy runner |
-| `files/vm.env.vault` | The app's settings, **encrypted** (AES256). Safe in git. |
+| `files/vm.env.vault` | The app's settings, **encrypted** (AES256). Safe in git. Has `PAGEBOT_ENCRYPTION_KEY` since 2026-12-29: the backend runs with `NODE_ENV=production` and won't start without it (see the PageBot README, "separate secrets"). The VMs pick it up on the next playbook run; at startup the backend re-encrypts any Page tokens saved with the old `JWT_SECRET`. |
 | `.vault-pass` | The password that unlocks the vault. **Git-ignored, `chmod 600`. Keep a backup somewhere safe: without it the vault can't be opened.** |
 | `../terraform/vm/rendered/ansible/hosts.yml` | The server list ("inventory"), written by Terraform because the IPs change on rebuild |
 
