@@ -9,6 +9,7 @@ import { PagebotProduct } from "../models/pagebotProductModel";
 import { PagebotConversation, PagebotMessage } from "../models/pagebotConversationModel";
 import { FINAL_ORDER_STATUSES, PAGEBOT_ORDER_STATUSES, PagebotOrder } from "../models/pagebotOrderModel";
 import { encryptToken, decryptToken } from "../services/pagebot/tokenCrypto";
+import { unsafeUrlReason } from "../services/pagebot/safeFetch";
 import {
   getPageInfo,
   isValidSignature,
@@ -33,7 +34,7 @@ import {
 import { ChatTurn } from "../services/pagebot/aiResponder";
 import { videoToFrames, VIDEO_FRAMES_NOTE } from "../services/pagebot/videoFrames";
 import { cancelOrder, OWNER_CANCELLABLE, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
-import { createDemoShop } from "../services/pagebot/demoShop";
+import { createDemoShop, DemoShopConnectedError } from "../services/pagebot/demoShop";
 import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
 import crypto from "crypto";
 import { attachmentForInbox, deleteShopMedia } from "../services/pagebot/mediaStore";
@@ -269,7 +270,12 @@ shops.post(
 shops.post(
   "/demo",
   asyncHandler(async (req, res) => {
-    res.status(201).json(await createDemoShop(req.user!._id));
+    try {
+      res.status(201).json(await createDemoShop(req.user!._id));
+    } catch (error) {
+      if (!(error instanceof DemoShopConnectedError)) throw error;
+      res.status(409).json({ message: error.message });
+    }
   })
 );
 
@@ -331,31 +337,39 @@ async function connectPage(shop: IPagebotShop, pageId: string, token: string, re
     res.status(400).json({ message: error.message });
     return;
   }
-  // Switching to another Page: stop the old one's webhook
   const previous = await PagebotShop.findById(shop._id).select("+fbPageAccessTokenEnc");
+  try {
+    await PagebotShop.updateOne(
+      { _id: shop._id },
+      {
+        $set: {
+          fbPageId: page.id,
+          fbPageName: page.name,
+          fbPageAccessTokenEnc: encryptToken(token),
+          fbConnectedAt: new Date(),
+          ...(connectedBy && { fbConnectedBy: connectedBy }),
+        },
+        $unset: {
+          fbTokenError: "",
+          fbTokenErrorAt: "",
+          fbLoginPages: "",
+          fbLoginPagesAt: "",
+          fbLoginUserId: "",
+          ...(!connectedBy && { fbConnectedBy: "" }),
+        },
+      }
+    );
+  } catch (error: any) {
+    // Two shops connecting the same Page at the same moment: both passed the check above, and the
+    // unique index lets only one win (B8). The Page's webhook subscription is the winner's too, so leave it.
+    if (error?.code !== 11000) throw error;
+    res.status(409).json({ message: "This Facebook Page is already connected to another shop" });
+    return;
+  }
+  // Switched to another Page: stop the old one's webhook (only now that the new one is saved)
   if (previous?.fbPageId && previous.fbPageId !== pageId && previous.fbPageAccessTokenEnc) {
     await unsubscribePageFromApp(previous.fbPageId, decryptToken(previous.fbPageAccessTokenEnc)).catch(() => undefined);
   }
-  await PagebotShop.updateOne(
-    { _id: shop._id },
-    {
-      $set: {
-        fbPageId: page.id,
-        fbPageName: page.name,
-        fbPageAccessTokenEnc: encryptToken(token),
-        fbConnectedAt: new Date(),
-        ...(connectedBy && { fbConnectedBy: connectedBy }),
-      },
-      $unset: {
-        fbTokenError: "",
-        fbTokenErrorAt: "",
-        fbLoginPages: "",
-        fbLoginPagesAt: "",
-        fbLoginUserId: "",
-        ...(!connectedBy && { fbConnectedBy: "" }),
-      },
-    }
-  );
   res.json(await PagebotShop.findById(shop._id));
 }
 
@@ -383,6 +397,19 @@ shops.post(
 // Page tokens stay on the server (encrypted); the browser only sees Page ids and names.
 
 const LOGIN_PAGES_MS = 15 * 60 * 1000;
+
+/**
+ * Deletes the Page tokens a "Connect with Facebook" login left waiting once its 15 minutes are up
+ * (B6). They are encrypted and no longer used, but there is no reason to keep tokens around.
+ * Runs at startup and every few minutes (see index.ts). Returns how many shops were cleaned.
+ */
+export async function clearExpiredLoginPages(now = Date.now()): Promise<number> {
+  const result = await PagebotShop.updateMany(
+    { fbLoginPagesAt: { $lt: new Date(now - LOGIN_PAGES_MS) } },
+    { $unset: { fbLoginPages: "", fbLoginPagesAt: "", fbLoginUserId: "" } }
+  );
+  return result.modifiedCount;
+}
 /** Facebook's role tasks: a Page the owner can't send messages from is useless to the bot. */
 const canMessageFrom = (tasks: string[]) => !tasks.length || tasks.includes("MESSAGING");
 const facebookRedirectUri = () => `${(process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "")}/pagebot/facebook-callback`;
@@ -518,7 +545,20 @@ const productFields = z.object({
   sizes: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
   colors: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
   stock: z.number().int().min(0).default(0),
-  imageUrls: z.array(z.string().url()).max(10).default([]),
+  // Checked again when fetched (see safeFetch.ts); this gives the owner a clear message up front
+  imageUrls: z
+    .array(
+      z
+        .string()
+        .trim()
+        .url()
+        .superRefine((link, ctx) => {
+          const reason = unsafeUrlReason(link);
+          if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+        })
+    )
+    .max(10)
+    .default([]),
   active: z.boolean().default(true),
 });
 
@@ -791,9 +831,47 @@ const playgroundBody = z.object({
   offTopicStrikes: z.number().int().min(0).max(10).optional(),
 });
 
+/**
+ * Each playground message costs a Gemini call, so one account may send only so many (B2). Counted
+ * in memory per PageBot account: enough for a single server; it resets when the server restarts.
+ */
+export const PLAYGROUND_LIMITS = [
+  { windowMs: 60 * 1000, max: 20, label: "a minute" },
+  { windowMs: 60 * 60 * 1000, max: 300, label: "an hour" },
+];
+const playgroundSends = new Map<string, number[]>();
+
+/** Test hook: forget every account's count. */
+export const resetPlaygroundLimit = () => playgroundSends.clear();
+
+function playgroundLimit(req: ShopRequest, res: Response, next: NextFunction): void {
+  const key = String(req.user!._id);
+  const now = Date.now();
+  const longest = Math.max(...PLAYGROUND_LIMITS.map((l) => l.windowMs));
+  const sent = (playgroundSends.get(key) || []).filter((t) => now - t < longest);
+  for (const limit of PLAYGROUND_LIMITS) {
+    const inWindow = sent.filter((t) => now - t < limit.windowMs);
+    if (inWindow.length >= limit.max) {
+      const retryAfter = Math.ceil((inWindow[0] + limit.windowMs - now) / 1000);
+      playgroundSends.set(key, sent);
+      res.setHeader("Retry-After", String(retryAfter));
+      res.status(429).json({ message: `Too many test messages: at most ${limit.max} in ${limit.label}. Try again in ${retryAfter} seconds.` });
+      return;
+    }
+  }
+  sent.push(now);
+  playgroundSends.set(key, sent);
+  // Drop accounts with nothing left in the window now and then, so the map can't keep growing
+  if (playgroundSends.size > 1000) {
+    for (const [k, times] of playgroundSends) if (!times.some((t) => now - t < longest)) playgroundSends.delete(k);
+  }
+  next();
+}
+
 shops.post(
   "/:shopId/playground",
   loadShop,
+  playgroundLimit,
   asyncHandler(async (req: ShopRequest, res) => {
     const body = parse(playgroundBody, req.body, res);
     if (!body) return;

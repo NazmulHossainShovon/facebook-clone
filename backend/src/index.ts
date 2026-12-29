@@ -20,7 +20,7 @@ import { chartRouter } from "./routers/chartRouter";
 import { dpsRouter } from "./routers/dpsRouter";
 import { segmentRouter } from "./routers/segmentRouter";
 import flagpilotRouter from "./routers/flagpilot";
-import { pagebotRouter } from "./routers/pagebotRouter";
+import { clearExpiredLoginPages, pagebotRouter } from "./routers/pagebotRouter";
 import { startFlagpilotTrackWorker } from "./queues/flagpilotTrackQueue";
 import { installProcessErrorReporting } from "./observability/errors";
 import { createServer } from "http";
@@ -47,6 +47,11 @@ if (process.env.NODE_ENV !== "test") {
           .then((count) => count && console.log(`[pagebot] saved ${count} received event(s) a restart had left unsaved`))
           .catch((error) => console.error("[pagebot] could not replay received events:", error?.message || error));
       setInterval(() => replay(), 60 * 1000).unref();
+      // PageBot: delete Page tokens a Facebook login left waiting past their 15 minutes
+      const clearLogins = () =>
+        clearExpiredLoginPages().catch((error) => console.error("[pagebot] could not clear old login tokens:", error?.message || error));
+      clearLogins();
+      setInterval(clearLogins, 5 * 60 * 1000).unref();
       replay()
         .then(() => resumeUnansweredChats())
         .then((count) => count && console.log(`[pagebot] answered ${count} chat(s) left unanswered by a restart`))

@@ -41,6 +41,8 @@ export interface IPagebotShop extends Document {
    * Unknown for Pages connected with a pasted token.
    */
   fbConnectedBy?: string;
+  /** Made by the "Create demo shop" button: only such shops may be replaced by it. */
+  isDemo?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -68,9 +70,10 @@ const pagebotShopSchema = new Schema<IPagebotShop>(
     fbTokenError: { type: String },
     fbTokenErrorAt: { type: Date },
     fbLoginPages: { type: [Schema.Types.Mixed], select: false, default: undefined },
-    fbLoginPagesAt: { type: Date, select: false },
+    fbLoginPagesAt: { type: Date, select: false, index: { sparse: true } },
     fbLoginUserId: { type: String, select: false, index: { sparse: true } },
     fbConnectedBy: { type: String, index: { sparse: true } },
+    isDemo: { type: Boolean },
   },
   { timestamps: true }
 );

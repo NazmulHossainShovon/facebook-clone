@@ -1,4 +1,5 @@
 import axios from "axios";
+import { safeGet } from "./safeFetch";
 import { IPagebotShop } from "../../models/pagebotShopModel";
 import { IPagebotProduct } from "../../models/pagebotProductModel";
 import { buildCatalogSheets } from "./catalogSheets";
@@ -260,7 +261,7 @@ export async function fetchMedia(
   kind?: string
 ): Promise<{ mimeType: string; base64: string } | null> {
   try {
-    const res = await axios.get<ArrayBuffer>(url, {
+    const res = await safeGet<ArrayBuffer>(url, {
       responseType: "arraybuffer",
       timeout: 20000,
       maxContentLength: maxBytes,

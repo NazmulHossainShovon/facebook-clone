@@ -384,6 +384,18 @@ These only cover shop owners who logged in. Messenger customers never log in to 
 
 Pages connected before 2026-12-28 have no `fbConnectedBy`; connect them once more with Connect with Facebook so the callbacks can find them.
 
+### Security fixes, batch 1 (2026-12-29)
+
+From a security review of PageBot (group B). Tests: "group B batch 1" in `pagebot.test.ts`.
+
+* **Links we download can't reach our own network** (B1, SSRF). Product photo links are typed by shop owners, and before this the backend fetched any link, so `http://169.254.169.254/…` (cloud metadata) or `http://localhost:6379` would have been fetched from inside our server. Every download of an outside file (product photos, customer media, video frames, copies to storage) now goes through `safeGet` in `safeFetch.ts`: only http/https; a private, local or reserved address in the link is refused; a host name is checked again when the connection is made, against the address it really points to (so a name pointing at 127.0.0.1, or a DNS answer that changes, can't slip through); at most 3 redirects, each checked; no proxy. Our own sites are trusted: the dashboard (`FRONTEND_URL`, which serves the demo shop's edited photo) and our own storage (signed links to stored customer files). Saving a product with such a photo link is refused with the reason (400).
+* **The playground has a rate limit** (B2): each test message is a Gemini call, so one account may send 20 a minute and 300 an hour (`PLAYGROUND_LIMITS`). Past that: 429 with "Try again in N seconds" and a `Retry-After` header; the playground shows the message. Counted in memory, per PageBot account: right for one server, and it resets on restart.
+* **The demo button only replaces its own demo shop** (B4): see "Demo Shop" below. It used to delete every shop of yours named "Nilachol Fashion (Demo)", even one connected to a real Page.
+* **Page tokens left by a Facebook login are deleted** (B6): the list of Pages a login offers (with their tokens, encrypted) was only ignored after 15 minutes, never deleted. `clearExpiredLoginPages` removes it at startup and every 5 minutes.
+* **Two shops connecting the same Page at once** (B8): both could pass the "already connected?" check, and the second save hit the database's unique index and gave a server error (500). Now it answers 409 "already connected to another shop". The old Page's webhook is stopped only after the new Page is saved, so a failed switch doesn't leave the shop with no working Page.
+
+Still open from that review: checking pasted tokens with Facebook (B7), media left behind when a shop delete races (B5), unsubscribing the Page on a data-deletion request (B9), and splitting the one JWT secret (B3, B10).
+
 ### Why the AI does not retype the order on "confirm"
 
 First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
@@ -521,7 +533,7 @@ cd backend
 npm run seed:pagebot -- you@example.com   # the email you log in to the dashboard with
 ```
 
-The script prints the playground link. A shop only opens for the account that owns it; any other login gets "Shop not found". Running it again deletes that user's previous demo shop (with its test orders and chats) and recreates it, which is also how you reset stock after test orders.
+The script prints the playground link. A shop only opens for the account that owns it; any other login gets "Shop not found". Running it again deletes that user's previous demo shop (with its test orders and chats) and recreates it, which is also how you reset stock after test orders. Only a shop the button made (`isDemo`), still named "Nilachol Fashion (Demo)" and not connected to a Facebook Page, is replaced: a real shop with the same name, or a demo shop you renamed, is never touched, and a connected demo shop gets "Disconnect the Page first" (409). Demo shops made before 2026-12-29 have no `isDemo`, so a reset leaves them and makes a new one: delete the old one yourself if you don't need it.
 
 Good things to try: prices and sizes, the out-of-stock georgette kurti, a product that doesn't exist, bargaining, the exchange policy, a question the info doesn't answer (e.g. "showroom kothay?"), a full order inside and outside Dhaka, and a wrong phone number.
 

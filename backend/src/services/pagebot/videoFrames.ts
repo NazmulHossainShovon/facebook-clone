@@ -1,4 +1,4 @@
-import axios from "axios";
+import { safeGet } from "./safeFetch";
 import { spawn } from "child_process";
 import crypto from "crypto";
 import { createWriteStream, promises as fs } from "fs";
@@ -183,7 +183,7 @@ export function hasFfmpeg(): Promise<boolean> {
 
 /** Streams the file to disk, stopping once it passes maxBytes. */
 async function download(url: string, file: string, maxBytes: number): Promise<void> {
-  const res = await axios.get(url, {
+  const res = await safeGet(url, {
     responseType: "stream",
     timeout: DOWNLOAD_TIMEOUT_MS,
     headers: { "User-Agent": "PageBot/1.0 (shop assistant; fetches customer media and product photos)" },

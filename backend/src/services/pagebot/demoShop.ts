@@ -178,9 +178,23 @@ export const products = [
   },
 ];
 
-/** Deletes the owner's previous demo shop (with its products, chats and orders) and creates a fresh one. */
+/** The owner's demo shop is connected to a real Facebook Page, so the button won't wipe it. */
+export class DemoShopConnectedError extends Error {
+  constructor() {
+    super("Your demo shop is connected to a Facebook Page. Disconnect the Page in its settings first, then reset it.");
+  }
+}
+
+/**
+ * Deletes the owner's previous demo shop (with its products, chats and orders) and creates a fresh one.
+ *
+ * Only a shop this function made (isDemo), still under the demo name and not connected to a Page is
+ * replaced: a real shop that happens to share the name, or a demo shop the owner renamed and kept, is
+ * never touched. Older demo shops made before the isDemo flag are left alone too.
+ */
 export async function createDemoShop(ownerId: string): Promise<IPagebotShop> {
-  const old = await PagebotShop.find({ ownerId, name: DEMO_SHOP_NAME });
+  const old = await PagebotShop.find({ ownerId, name: DEMO_SHOP_NAME, isDemo: true });
+  if (old.some((s) => s.fbPageId)) throw new DemoShopConnectedError();
   for (const previous of old) {
     await Promise.all([
       PagebotProduct.deleteMany({ shopId: previous._id }),
@@ -188,13 +202,15 @@ export async function createDemoShop(ownerId: string): Promise<IPagebotShop> {
       PagebotConversation.deleteMany({ shopId: previous._id }),
       PagebotOrder.deleteMany({ shopId: previous._id }),
       deleteShopMedia(previous._id),
-      PagebotShop.deleteOne({ _id: previous._id }),
     ]);
+    // Last, and only if still not connected: a Page connected meanwhile keeps its shop record
+    await PagebotShop.deleteOne({ _id: previous._id, isDemo: true, fbPageId: null });
   }
 
   const shop = await PagebotShop.create({
     ownerId,
     name: DEMO_SHOP_NAME,
+    isDemo: true,
     businessInfo,
     tone: "Warm and polite, like a helpful shop assistant. Call women customers 'apu'. Keep replies short.",
     deliveryChargeInsideDhaka: 70,

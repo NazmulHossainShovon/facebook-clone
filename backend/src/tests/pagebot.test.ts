@@ -70,6 +70,9 @@ import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
 import { customerNamedColor, customerNamedSize } from "../services/pagebot/variantCheck";
 import { PagebotWebhookEvent } from "../models/pagebotWebhookEventModel";
 import { replayWebhookEvents } from "../services/pagebot/botEngine";
+import { isPublicAddress, MAX_REDIRECTS, safeGet, unsafeUrlReason } from "../services/pagebot/safeFetch";
+import { clearExpiredLoginPages, PLAYGROUND_LIMITS, resetPlaygroundLimit } from "../routers/pagebotRouter";
+import { DEMO_SHOP_NAME } from "../services/pagebot/demoShop";
 import { EDIT_ANSWER_WINDOW_MS, answerConversation, runAiTurn, HANDOFF_FALLBACK, REVIEW_TTL_MS, NO_ANSWER_REASON } from "../services/pagebot/botEngine";
 
 const mockedGraph = graph as jest.Mocked<typeof graph>;
@@ -1666,7 +1669,7 @@ describe("customers who come from an ad or an m.me link", () => {
   beforeAll(async () => {
     const shop = await PagebotShop.create({ ownerId: owner._id, name: "Referral Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("page-token") });
     productId = String(
-      (await PagebotProduct.create({ shopId: shop._id, name: "Mesh Sleeve Black Dress", price: 1550, sizes: ["M", "L"], stock: 4, imageUrls: ["http://127.0.0.1:8333/fb/mesh.jpg"] }))._id
+      (await PagebotProduct.create({ shopId: shop._id, name: "Mesh Sleeve Black Dress", price: 1550, sizes: ["M", "L"], stock: 4, imageUrls: ["http://localhost:8333/fb/mesh.jpg"] }))._id
     );
   });
   beforeEach(() => {
@@ -2592,5 +2595,172 @@ describe("A2: a received message survives a restart before it is saved", () => {
     expect(await PagebotMessage.countDocuments({ mid: "rp_m3" })).toBe(1);
     expect(sentTo("rp-3")).toHaveLength(1);
     await PagebotWebhookEvent.deleteOne({ _id: fresh._id });
+  });
+});
+
+describe("group B batch 1: security", () => {
+  const auth = (user = owner) => ({ Authorization: `Bearer ${generateToken(user)}` });
+  afterEach(() => jest.restoreAllMocks());
+
+  describe("B1: links we fetch can't reach our own network", () => {
+    it("tells public addresses from private ones", () => {
+      for (const ip of ["8.8.8.8", "157.240.1.35", "2a03:2880:f12f:83:face:b00c:0:25de"]) expect(isPublicAddress(ip)).toBe(true);
+      for (const ip of ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "::", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:7f00:1", "not-an-ip"]) {
+        expect(isPublicAddress(ip)).toBe(false);
+      }
+    });
+
+    it("refuses private, local and non-web links but allows our own sites", () => {
+      process.env.FRONTEND_URL = "http://localhost:3000";
+      for (const bad of ["http://127.0.0.1/a.jpg", "http://169.254.169.254/latest/meta-data", "http://[::1]:6379/", "http://localhost:4000/api", "http://localhost.:4000/", "http://shop.localhost/", "http://0x7f000001/", "file:///etc/passwd", "ftp://cdn.example.com/a.jpg", "nonsense"]) {
+        expect(unsafeUrlReason(bad)).not.toBeNull();
+      }
+      for (const good of ["https://images.pexels.com/photos/1.jpeg", "https://scontent.xx.fbcdn.net/a.jpg", "http://localhost:3000/pagebot-demo/dress.jpg", "http://localhost:8333/fb/mesh.jpg"]) {
+        expect(unsafeUrlReason(good)).toBeNull();
+      }
+    });
+
+    it("never sends a request to a private address", async () => {
+      const get = jest.spyOn(axios, "get");
+      await expect(safeGet("http://169.254.169.254/latest/meta-data")).rejects.toThrow(/private network/);
+      await expect(safeGet("http://localhost:6379/")).rejects.toThrow(/this computer/);
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    it("checks the address a host name points to, and every redirect", async () => {
+      const get = jest.spyOn(axios, "get").mockResolvedValue({ data: "", headers: {} } as any);
+      await safeGet("https://cdn.example.com/a.jpg");
+      const config = get.mock.calls[0][1] as any;
+      expect(config.maxRedirects).toBe(MAX_REDIRECTS);
+      expect(config.proxy).toBe(false);
+      // The connection's own name lookup refuses a name that points at this computer
+      const lookup = config.httpsAgent.options.lookup;
+      const refused = await new Promise<any>((resolve) => lookup("localhost", {}, (error: any) => resolve(error)));
+      expect(refused?.code).toBe("EPRIVATEADDRESS");
+      expect(config.httpAgent.options.lookup).toBe(lookup);
+      // A redirect to a private address is refused; to a public one it goes on
+      expect(() => config.beforeRedirect({ protocol: "http:", hostname: "10.0.0.5" })).toThrow(/redirect/);
+      expect(() => config.beforeRedirect({ protocol: "http:", hostname: "::1" })).toThrow(/redirect/);
+      expect(() => config.beforeRedirect({ protocol: "https:", hostname: "images.pexels.com" })).not.toThrow();
+    });
+
+    it("trusts our own sites without the extra checks (demo photos, stored files)", async () => {
+      process.env.FRONTEND_URL = "http://localhost:3000";
+      const get = jest.spyOn(axios, "get").mockResolvedValue({ data: "", headers: {} } as any);
+      await safeGet("http://localhost:3000/pagebot-demo/dress.jpg", { timeout: 5 });
+      expect(get.mock.calls[0][1]).toEqual({ timeout: 5 });
+    });
+
+    it("won't save a product photo link to a private address", async () => {
+      const shop = await PagebotShop.create({ ownerId: owner._id, name: "B1 Shop" });
+      const bad = await request(app)
+        .post(`/api/pagebot/shops/${shop._id}/products`)
+        .set(auth())
+        .send({ name: "Kurti", price: 900, imageUrls: ["http://169.254.169.254/latest/meta-data"] });
+      expect(bad.status).toBe(400);
+      expect(JSON.stringify(bad.body)).toMatch(/private network/);
+      const good = await request(app)
+        .post(`/api/pagebot/shops/${shop._id}/products`)
+        .set(auth())
+        .send({ name: "Kurti", price: 900, imageUrls: ["https://images.pexels.com/photos/1.jpeg"] });
+      expect(good.status).toBe(201);
+    });
+  });
+
+  describe("B2: the playground has a rate limit", () => {
+    const saved = PLAYGROUND_LIMITS.map((l) => l.max);
+    afterEach(() => {
+      PLAYGROUND_LIMITS.forEach((l, i) => (l.max = saved[i]));
+      resetPlaygroundLimit();
+      mockedAi.generateReply.mockReset();
+    });
+
+    it("refuses an account's messages past the limit, with when to try again", async () => {
+      resetPlaygroundLimit();
+      PLAYGROUND_LIMITS[0].max = 2;
+      mockedAi.generateReply.mockResolvedValue({ reply: "জি", handoff: false });
+      const mine = await PagebotShop.create({ ownerId: owner._id, name: "B2 Shop" });
+      const theirs = await PagebotShop.create({ ownerId: stranger._id, name: "B2 Other" });
+      const say = (shop: any, user = owner) =>
+        request(app).post(`/api/pagebot/shops/${shop._id}/playground`).set(auth(user)).send({ history: [{ role: "customer", text: "hi" }] });
+      expect((await say(mine)).status).toBe(200);
+      expect((await say(mine)).status).toBe(200);
+      const third = await say(mine);
+      expect(third.status).toBe(429);
+      expect(third.body.message).toMatch(/at most 2 in a minute/);
+      expect(Number(third.headers["retry-after"])).toBeGreaterThan(0);
+      expect(mockedAi.generateReply).toHaveBeenCalledTimes(2);
+      // Another account has its own count
+      expect((await say(theirs, stranger)).status).toBe(200);
+    });
+  });
+
+  describe("B4: the demo button only replaces its own demo shop", () => {
+    const demoOwner = { _id: new mongoose.Types.ObjectId().toString(), name: "Demo", email: "d@example.com" } as any;
+
+    it("never deletes a real shop that shares the demo name, or a renamed demo shop", async () => {
+      const real = await PagebotShop.create({ ownerId: demoOwner._id, name: DEMO_SHOP_NAME });
+      await PagebotProduct.create({ shopId: real._id, name: "Real Kurti", price: 900, stock: 3 });
+      const first = await request(app).post("/api/pagebot/shops/demo").set(auth(demoOwner));
+      expect(first.status).toBe(201);
+      expect(first.body.isDemo).toBe(true);
+      // Reset: the old demo shop goes, the real one stays with its product
+      const second = await request(app).post("/api/pagebot/shops/demo").set(auth(demoOwner));
+      expect(second.status).toBe(201);
+      expect(await PagebotShop.findById(first.body._id)).toBeNull();
+      expect(await PagebotShop.findById(real._id)).not.toBeNull();
+      expect(await PagebotProduct.countDocuments({ shopId: real._id })).toBe(1);
+      // Renamed and kept: the next reset leaves it alone
+      await PagebotShop.updateOne({ _id: second.body._id }, { name: "My Kept Shop" });
+      expect((await request(app).post("/api/pagebot/shops/demo").set(auth(demoOwner))).status).toBe(201);
+      expect(await PagebotShop.findById(second.body._id)).not.toBeNull();
+    });
+
+    it("refuses to wipe a demo shop connected to a Facebook Page", async () => {
+      const connectedOwner = { _id: new mongoose.Types.ObjectId().toString(), name: "C", email: "c@example.com" } as any;
+      const made = await request(app).post("/api/pagebot/shops/demo").set(auth(connectedOwner));
+      await PagebotShop.updateOne({ _id: made.body._id }, { fbPageId: "4040404040" });
+      const reset = await request(app).post("/api/pagebot/shops/demo").set(auth(connectedOwner));
+      expect(reset.status).toBe(409);
+      expect(reset.body.message).toMatch(/Disconnect the Page/);
+      expect(await PagebotShop.findById(made.body._id)).not.toBeNull();
+      expect(await PagebotShop.countDocuments({ ownerId: connectedOwner._id })).toBe(1);
+    });
+  });
+
+  describe("B6: Page tokens left by a Facebook login are deleted", () => {
+    it("clears waiting Pages older than 15 minutes and keeps fresh ones", async () => {
+      const waiting = [{ id: "1", name: "P", tokenEnc: encryptToken("t"), canMessage: true }];
+      const old = await PagebotShop.create({ ownerId: owner._id, name: "Old Login", fbLoginPages: waiting, fbLoginPagesAt: new Date(Date.now() - 16 * 60 * 1000), fbLoginUserId: "fb-1" });
+      const fresh = await PagebotShop.create({ ownerId: owner._id, name: "Fresh Login", fbLoginPages: waiting, fbLoginPagesAt: new Date(), fbLoginUserId: "fb-2" });
+      expect(await clearExpiredLoginPages()).toBeGreaterThanOrEqual(1);
+      const oldNow = await PagebotShop.findById(old._id).select("+fbLoginPages +fbLoginPagesAt +fbLoginUserId");
+      expect(oldNow!.fbLoginPages).toBeUndefined();
+      expect(oldNow!.fbLoginPagesAt).toBeUndefined();
+      expect(oldNow!.fbLoginUserId).toBeUndefined();
+      const freshNow = await PagebotShop.findById(fresh._id).select("+fbLoginPages +fbLoginUserId");
+      expect(freshNow!.fbLoginPages).toHaveLength(1);
+      expect(freshNow!.fbLoginUserId).toBe("fb-2");
+    });
+  });
+
+  describe("B8: two shops connecting the same Page at once", () => {
+    it("lets one win and tells the other clearly, without a server error", async () => {
+      const a = await PagebotShop.create({ ownerId: owner._id, name: "Race A" });
+      const b = await PagebotShop.create({ ownerId: owner._id, name: "Race B" });
+      // Both pass the "already taken?" check before either saves
+      mockedGraph.getPageInfo.mockImplementation(async (id: string) => {
+        await new Promise((r) => setTimeout(r, 50));
+        return { id, name: "Race Page" };
+      });
+      mockedGraph.subscribePageToApp.mockResolvedValue(undefined);
+      const connect = (shop: any) =>
+        request(app).post(`/api/pagebot/shops/${shop._id}/facebook`).set(auth()).send({ pageId: "6161616161", pageAccessToken: "x".repeat(30) });
+      const results = await Promise.all([connect(a), connect(b)]);
+      expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+      expect(results.find((r) => r.status === 409)!.body.message).toMatch(/already connected/);
+      expect(await PagebotShop.countDocuments({ fbPageId: "6161616161" })).toBe(1);
+      mockedGraph.getPageInfo.mockReset();
+    });
   });
 });

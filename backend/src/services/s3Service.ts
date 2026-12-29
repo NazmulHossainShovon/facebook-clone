@@ -55,6 +55,9 @@ if (!region || !bucketName || !accessKeyId || !secretAccessKey) {
 
 export const storageBucket: string = bucketName;
 
+/** Where our own storage lives (the S3 endpoint and the public URL), for code that must tell our files from others'. */
+export const storageBaseUrls: string[] = [endpoint, publicBaseUrl].filter((u): u is string => Boolean(u));
+
 /**
  * A second bucket nobody can read without a signed link, for private files such as PageBot
  * customers' photos (the main bucket is public: product photos and avatars load straight from it).

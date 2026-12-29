@@ -13,7 +13,7 @@
  * Storage is whatever S3-compatible store s3Service points at (local SeaweedFS in dev; Backblaze B2,
  * R2 or S3 on a server), so nothing here changes between them.
  */
-import axios from "axios";
+import { safeGet } from "./safeFetch";
 import { Transform } from "stream";
 import mongoose from "mongoose";
 import { IPagebotAttachment, IPagebotMessage, PagebotMessage } from "../../models/pagebotConversationModel";
@@ -65,7 +65,7 @@ export const shopMediaPrefix = (shopId: mongoose.Types.ObjectId | string) => `pa
 
 /** Streams a file from Facebook into storage, stopping once it passes maxBytes. Returns its key. */
 async function copyToStorage(url: string, prefix: string, maxBytes: number): Promise<string> {
-  const res = await axios.get(url, {
+  const res = await safeGet(url, {
     responseType: "stream",
     timeout: DOWNLOAD_TIMEOUT_MS,
     headers: { "User-Agent": "PageBot/1.0 (shop assistant; keeps a copy of customer media)" },
