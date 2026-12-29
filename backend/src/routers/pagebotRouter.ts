@@ -30,7 +30,7 @@ import {
 } from "../services/pagebot/botEngine";
 import { ChatTurn } from "../services/pagebot/aiResponder";
 import { videoToFrames, VIDEO_FRAMES_NOTE } from "../services/pagebot/videoFrames";
-import { cancelOrder, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
+import { cancelOrder, OWNER_CANCELLABLE, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop } from "../services/pagebot/demoShop";
 import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
 import crypto from "crypto";
@@ -230,6 +230,7 @@ const shopFields = z.object({
   deliveryChargeOutsideDhaka: z.number().min(0).max(100000),
   deliveryTimeInfo: z.string().max(500),
   botEnabled: z.boolean(),
+  maxQuantityPerItem: z.number().int().min(1).max(1000),
 });
 
 shops.get(
@@ -527,18 +528,30 @@ shops.patch(
   "/:shopId/products/:productId",
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
-    const body = parse(productFields.partial(), req.body, res);
-    if (!body) return;
+    // expectedStock: the stock the owner saw when the edit form opened. The bot may have sold some
+    // since; saving the old number would put those pieces back and oversell.
+    const parsed = parse(productFields.partial().extend({ expectedStock: z.number().int().min(0).optional() }), req.body, res);
+    if (!parsed) return;
+    const { expectedStock, ...body } = parsed;
     if (!mongoose.isValidObjectId(req.params.productId)) {
       res.status(404).json({ message: "Product not found" });
       return;
     }
-    const product = await PagebotProduct.findOneAndUpdate(
-      { _id: req.params.productId, shopId: req.shop!._id },
-      body,
-      { new: true, runValidators: true }
-    );
+    const filter = {
+      _id: req.params.productId,
+      shopId: req.shop!._id,
+      ...(body.stock !== undefined && expectedStock !== undefined ? { stock: expectedStock } : {}),
+    };
+    const product = await PagebotProduct.findOneAndUpdate(filter, body, { new: true, runValidators: true });
     if (!product) {
+      const current = await PagebotProduct.findOne({ _id: req.params.productId, shopId: req.shop!._id }).select("stock");
+      if (current) {
+        res.status(409).json({
+          message: `The stock changed to ${current.stock} since you opened this product (orders came in). Nothing was saved: check the stock and save again.`,
+          stock: current.stock,
+        });
+        return;
+      }
       res.status(404).json({ message: "Product not found" });
       return;
     }
@@ -605,9 +618,19 @@ shops.patch(
       { _id: req.params.conversationId, shopId: req.shop!._id },
       // Resuming the bot also clears the "needs a human" flag and the off-topic strikes
       // A pause from the Inbox button stays until the owner resumes (no automatic resume)
+      // Either way the bot's 📋 review is dropped: the owner may have agreed on something else with the customer
       body.botPaused
-        ? { botPaused: true, autoResumeAt: null }
-        : { botPaused: false, needsHuman: false, handoffReason: "", aiFailed: false, offTopicStrikes: 0, botStoppedOffTopic: false, autoResumeAt: null },
+        ? { botPaused: true, autoResumeAt: null, pendingOrder: null }
+        : {
+            botPaused: false,
+            needsHuman: false,
+            handoffReason: "",
+            aiFailed: false,
+            offTopicStrikes: 0,
+            botStoppedOffTopic: false,
+            autoResumeAt: null,
+            pendingOrder: null,
+          },
       { new: true }
     );
     if (!conversation) {
@@ -668,6 +691,10 @@ shops.patch(
     }
     if (FINAL_ORDER_STATUSES.includes(order.status)) {
       res.status(400).json({ message: `A ${order.status} order cannot be reopened` });
+      return;
+    }
+    if (body.status === "cancelled" && !OWNER_CANCELLABLE.includes(order.status)) {
+      res.status(400).json({ message: `A ${order.status} order has left the shop. Mark it returned when it comes back.` });
       return;
     }
     if (body.status === "returned" && !["shipped", "delivered"].includes(order.status)) {
@@ -735,6 +762,8 @@ const playgroundBody = z.object({
         .max(20),
       replacesOrder: z.string().max(20).optional(),
       reviewedTotal: z.number().min(0).max(10_000_000).optional(),
+      reviewId: z.string().max(60).optional(),
+      reviewedAt: z.string().max(40).optional(),
     })
     .nullable()
     .optional(),

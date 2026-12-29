@@ -40,6 +40,10 @@ export type AiOrder = {
   replacesOrder?: string;
   /** Set by code, not the AI: the total the customer saw in the 📋 review. */
   reviewedTotal?: number;
+  /** Set by code: this review's id. Placing the order claims it, so two servers can't both place it. */
+  reviewId?: string;
+  /** Set by code: when the review was shown (ISO time). Old reviews expire. */
+  reviewedAt?: string;
 };
 
 export type AiResult = {
@@ -148,6 +152,7 @@ const RESPONSE_SCHEMA = {
  * sometimes mistyped those (they differ only in the last characters). Mapped back in toRealIds().
  */
 const shortId = (index: number) => `P${index + 1}`;
+const LOW_STOCK = 5;
 
 function productLine(p: IPagebotProduct, index: number): string {
   const bits = [
@@ -156,7 +161,8 @@ function productLine(p: IPagebotProduct, index: number): string {
     `price=৳${p.price}`,
     p.sizes.length ? `sizes=${p.sizes.join("/")}` : "",
     p.colors.length ? `colors=${p.colors.join("/")}` : "",
-    p.stock > 0 ? `in stock (${p.stock})` : "OUT OF STOCK",
+    // Exact counts only when few are left: a large number invites someone to order all of it
+    p.stock > LOW_STOCK ? "in stock" : p.stock > 0 ? `in stock (only ${p.stock} left)` : "OUT OF STOCK",
     p.description ? `about: ${p.description.replace(/\s+/g, " ").slice(0, 300)}` : "",
   ];
   return "- " + bits.filter(Boolean).join(" | ");

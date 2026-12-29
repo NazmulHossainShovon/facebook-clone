@@ -17,8 +17,10 @@ const statusStyle: Record<OrderStatus, string> = {
 /** Statuses the owner can move an order to from where it is now. */
 function nextStatuses(o: Order): OrderStatus[] {
   if (o.status === "cancelled" || o.status === "returned") return [];
+  const leftTheShop = o.status === "shipped" || o.status === "delivered";
+  // Once shipped, an order is not cancelled (its stock would come back while the item is away): it is returned
   return ORDER_STATUSES.filter(
-    (s) => s !== o.status && (s !== "returned" || o.status === "shipped" || o.status === "delivered")
+    (s) => s !== o.status && (s !== "returned" || leftTheShop) && (s !== "cancelled" || !leftTheShop)
   );
 }
 

@@ -18,6 +18,12 @@ export interface IPagebotConversation extends Document {
   lastMessagePreview: string;
   /** The order the customer was last shown for review (📋). Placed as-is when they confirm. */
   pendingOrder?: AiOrder | null;
+  /** A server is answering this chat until this time (one at a time, even with several servers). */
+  answeringUntil?: Date | null;
+  /** Another server got a message while this chat was being answered: answer again when done. */
+  answerAgain?: boolean;
+  /** The newest customer message the bot's last answer covered (messages saved after it still need one). */
+  answeredUpTo?: Date | null;
   /** The placed order the bot last asked "cancel this?" about (only for the very next message). */
   pendingCancel?: mongoose.Types.ObjectId | null;
   /** Off-topic messages in a row (reset by any shopping message). At 3 the bot stops for this customer. */
@@ -50,6 +56,9 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     lastMessageAt: { type: Date, default: Date.now },
     lastMessagePreview: { type: String, default: "" },
     pendingOrder: { type: Schema.Types.Mixed, default: null },
+    answeringUntil: { type: Date, default: null },
+    answerAgain: { type: Boolean, default: false },
+    answeredUpTo: { type: Date, default: null },
     pendingCancel: { type: Schema.Types.ObjectId, default: null },
     offTopicStrikes: { type: Number, default: 0 },
     botStoppedOffTopic: { type: Boolean, default: false },

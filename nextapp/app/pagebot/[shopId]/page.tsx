@@ -59,6 +59,7 @@ export default function ShopSettings() {
         deliveryChargeOutsideDhaka: Number(form.deliveryChargeOutsideDhaka) || 0,
         deliveryTimeInfo: form.deliveryTimeInfo,
         botEnabled: form.botEnabled,
+        maxQuantityPerItem: Math.min(1000, Math.max(1, Math.floor(Number(form.maxQuantityPerItem) || 10))),
       });
       setShop(res.data);
       setForm(res.data);
@@ -278,6 +279,21 @@ export default function ShopSettings() {
             onChange={(e) => update("deliveryTimeInfo", e.target.value)}
             placeholder="Inside Dhaka 1–2 days, outside Dhaka 3–5 days"
           />
+        </div>
+
+        <div>
+          <label className={labelClass}>Most pieces of one item per order</label>
+          <input
+            className={`${inputClass} max-w-[10rem]`}
+            type="number"
+            min={1}
+            max={1000}
+            value={form.maxQuantityPerItem ?? 10}
+            onChange={(e) => update("maxQuantityPerItem", e.target.value === "" ? undefined : Number(e.target.value))}
+          />
+          <p className="mt-1 text-xs text-gray-500">
+            Bigger orders are passed to you instead of being placed by the bot, so one customer can&apos;t hold all your stock.
+          </p>
         </div>
 
         <div>

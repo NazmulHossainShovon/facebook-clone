@@ -41,6 +41,8 @@ export default function Products() {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
+  // The stock when the edit form opened: the bot may sell some while the form is open
+  const [loadedStock, setLoadedStock] = useState<number | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [imageUrlInput, setImageUrlInput] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -79,6 +81,7 @@ export default function Products() {
 
   const startEdit = (p: Product) => {
     setEditingId(p._id);
+    setLoadedStock(p.stock);
     setDraft({
       name: p.name,
       description: p.description,
@@ -94,6 +97,7 @@ export default function Products() {
 
   const reset = () => {
     setEditingId(null);
+    setLoadedStock(null);
     setDraft(emptyDraft);
     setImageUrlInput("");
   };
@@ -129,17 +133,28 @@ export default function Products() {
       price: Number(draft.price),
       sizes: toList(draft.sizes),
       colors: toList(draft.colors),
-      stock: Math.max(0, Math.floor(Number(draft.stock) || 0)),
       imageUrls: draft.imageUrls,
       active: draft.active,
     };
+    const stock = Math.max(0, Math.floor(Number(draft.stock) || 0));
     try {
-      if (editingId) await apiClient.patch(`/api/pagebot/shops/${shopId}/products/${editingId}`, body);
-      else await apiClient.post(`/api/pagebot/shops/${shopId}/products`, body);
+      if (editingId) {
+        // Send the stock only if the owner changed it, with the number they started from: saving a price
+        // change must not put back pieces the bot sold while the form was open
+        const stockChange = loadedStock === null || stock !== loadedStock ? { stock, expectedStock: loadedStock ?? undefined } : {};
+        await apiClient.patch(`/api/pagebot/shops/${shopId}/products/${editingId}`, { ...body, ...stockChange });
+      } else await apiClient.post(`/api/pagebot/shops/${shopId}/products`, { ...body, stock });
       reset();
       await load();
     } catch (err) {
       setError(errorMessage(err));
+      // The stock changed meanwhile: show the real number so the owner can decide and save again
+      const current = (err as { response?: { status?: number; data?: { stock?: number } } }).response;
+      if (current?.status === 409 && typeof current.data?.stock === "number") {
+        setLoadedStock(current.data.stock);
+        setDraft((d) => ({ ...d, stock: String(current.data!.stock) }));
+        load();
+      }
     } finally {
       setSaving(false);
     }

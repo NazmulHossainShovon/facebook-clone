@@ -6,6 +6,8 @@ export type Shop = {
   deliveryChargeInsideDhaka: number;
   deliveryChargeOutsideDhaka: number;
   deliveryTimeInfo: string;
+  /** The most pieces of one item the bot takes in one order (unset = 10); bigger orders go to the owner. */
+  maxQuantityPerItem?: number;
   botEnabled: boolean;
   fbPageId?: string;
   fbPageName?: string;
