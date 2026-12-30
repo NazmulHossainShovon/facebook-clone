@@ -7,6 +7,7 @@ import { Store } from "../../../lib/store";
 import { uploadToS3 } from "utils/uploadToS3";
 import {
   Product,
+  VariantStock,
   errorMessage,
   inputClass,
   labelClass,
@@ -21,17 +22,49 @@ type Draft = {
   sizes: string;
   colors: string;
   stock: string;
+  /** Stock is kept per size/color instead of one number. */
+  perVariant: boolean;
+  /** Stock per size/color, keyed "size|color" (as typed, so the inputs can be empty). */
+  variantStock: Record<string, string>;
   imageUrls: string[];
   active: boolean;
 };
 
-const emptyDraft: Draft = { name: "", description: "", price: "", sizes: "", colors: "", stock: "0", imageUrls: [], active: true };
+const emptyDraft: Draft = {
+  name: "",
+  description: "",
+  price: "",
+  sizes: "",
+  colors: "",
+  stock: "0",
+  perVariant: false,
+  variantStock: {},
+  imageUrls: [],
+  active: true,
+};
 
 const toList = (value: string) =>
   value
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+
+const variantKey = (size: string, color: string) => `${size}|${color}`;
+const pieces = (value: string | undefined) => Math.max(0, Math.floor(Number(value) || 0));
+
+/** Every size/color pair of the draft ("" stands for "none" when the product has no sizes or no colors). */
+function combos(draft: Pick<Draft, "sizes" | "colors">): { size: string; color: string }[] {
+  const sizes = toList(draft.sizes);
+  const colors = toList(draft.colors);
+  return (sizes.length ? sizes : [""]).flatMap((size) => (colors.length ? colors : [""]).map((color) => ({ size, color })));
+}
+
+/** The draft's stock per size/color, as the server stores it. */
+const variantList = (draft: Draft): VariantStock[] =>
+  combos(draft).map(({ size, color }) => ({ size, color, stock: pieces(draft.variantStock[variantKey(size, color)]) }));
+
+const asInputs = (list: VariantStock[] = []) =>
+  Object.fromEntries(list.map((v) => [variantKey(v.size, v.color), String(v.stock)]));
 
 export default function Products() {
   const { shopId } = useParams<{ shopId: string }>();
@@ -43,6 +76,8 @@ export default function Products() {
   const [editingId, setEditingId] = useState<string | null>(null);
   // The stock when the edit form opened: the bot may sell some while the form is open
   const [loadedStock, setLoadedStock] = useState<number | null>(null);
+  // ...and its stock per size/color then (JSON), to send it only when the owner changed it
+  const [loadedVariants, setLoadedVariants] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [imageUrlInput, setImageUrlInput] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -82,6 +117,7 @@ export default function Products() {
   const startEdit = (p: Product) => {
     setEditingId(p._id);
     setLoadedStock(p.stock);
+    setLoadedVariants(JSON.stringify(p.variantStock ?? []));
     setDraft({
       name: p.name,
       description: p.description,
@@ -89,6 +125,8 @@ export default function Products() {
       sizes: p.sizes.join(", "),
       colors: p.colors.join(", "),
       stock: String(p.stock),
+      perVariant: Boolean(p.variantStock?.length),
+      variantStock: asInputs(p.variantStock),
       imageUrls: p.imageUrls,
       active: p.active,
     });
@@ -98,6 +136,7 @@ export default function Products() {
   const reset = () => {
     setEditingId(null);
     setLoadedStock(null);
+    setLoadedVariants(null);
     setDraft(emptyDraft);
     setImageUrlInput("");
   };
@@ -136,23 +175,35 @@ export default function Products() {
       imageUrls: draft.imageUrls,
       active: draft.active,
     };
-    const stock = Math.max(0, Math.floor(Number(draft.stock) || 0));
+    const variants = draft.perVariant ? variantList(draft) : [];
+    const stock = draft.perVariant ? variants.reduce((sum, v) => sum + v.stock, 0) : pieces(draft.stock);
     try {
       if (editingId) {
         // Send the stock only if the owner changed it, with the number they started from: saving a price
         // change must not put back pieces the bot sold while the form was open
-        const stockChange = loadedStock === null || stock !== loadedStock ? { stock, expectedStock: loadedStock ?? undefined } : {};
+        const variantsChanged = JSON.stringify(variants) !== loadedVariants;
+        const stockChanged = loadedStock === null || stock !== loadedStock || variantsChanged;
+        const stockChange = stockChanged
+          ? { stock, variantStock: variants, expectedStock: loadedStock ?? undefined }
+          : {};
         await apiClient.patch(`/api/pagebot/shops/${shopId}/products/${editingId}`, { ...body, ...stockChange });
-      } else await apiClient.post(`/api/pagebot/shops/${shopId}/products`, { ...body, stock });
+      } else await apiClient.post(`/api/pagebot/shops/${shopId}/products`, { ...body, stock, variantStock: variants });
       reset();
       await load();
     } catch (err) {
       setError(errorMessage(err));
       // The stock changed meanwhile: show the real number so the owner can decide and save again
-      const current = (err as { response?: { status?: number; data?: { stock?: number } } }).response;
+      const current = (err as { response?: { status?: number; data?: { stock?: number; variantStock?: VariantStock[] } } }).response;
       if (current?.status === 409 && typeof current.data?.stock === "number") {
-        setLoadedStock(current.data.stock);
-        setDraft((d) => ({ ...d, stock: String(current.data!.stock) }));
+        const fresh = current.data;
+        const freshStock = current.data.stock;
+        setLoadedStock(freshStock);
+        setLoadedVariants(JSON.stringify(fresh.variantStock ?? []));
+        setDraft((d) => ({
+          ...d,
+          stock: String(freshStock),
+          ...(fresh.variantStock?.length ? { variantStock: { ...d.variantStock, ...asInputs(fresh.variantStock) } } : {}),
+        }));
         load();
       }
     } finally {
@@ -214,9 +265,48 @@ export default function Products() {
           </div>
           <div>
             <label className={labelClass}>Stock</label>
-            <input className={inputClass} type="number" min={0} value={draft.stock} onChange={(e) => setDraft({ ...draft, stock: e.target.value })} />
+            {draft.perVariant ? (
+              <div className="rounded border bg-gray-50 px-3 py-2 text-sm">{variantList(draft).reduce((sum, v) => sum + v.stock, 0)} in total</div>
+            ) : (
+              <input className={inputClass} type="number" min={0} value={draft.stock} onChange={(e) => setDraft({ ...draft, stock: e.target.value })} />
+            )}
           </div>
         </div>
+
+        {toList(draft.sizes).length || toList(draft.colors).length ? (
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={draft.perVariant}
+                onChange={(e) => setDraft({ ...draft, perVariant: e.target.checked })}
+              />
+              Stock per size/color (the bot won&apos;t sell a size or color that is sold out)
+            </label>
+            {draft.perVariant ? (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+                {combos(draft).map(({ size, color }) => {
+                  const key = variantKey(size, color);
+                  const label = [size, color].filter(Boolean).join(" / ");
+                  return (
+                    <label key={key} className="flex items-center gap-2 rounded border p-2 text-sm">
+                      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{label}</span>
+                      <input
+                        className="w-20 rounded border px-2 py-1"
+                        type="number"
+                        min={0}
+                        aria-label={`Stock for ${label}`}
+                        value={draft.variantStock[key] ?? ""}
+                        placeholder="0"
+                        onChange={(e) => setDraft({ ...draft, variantStock: { ...draft.variantStock, [key]: e.target.value } })}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div>
           <label className={labelClass}>Photos</label>
@@ -289,6 +379,15 @@ export default function Products() {
                 {!p.active ? " · inactive" : ""}
               </div>
               <div className="truncate text-xs text-gray-500">{[p.sizes.join("/"), p.colors.join("/")].filter(Boolean).join(" · ")}</div>
+              {p.variantStock?.length ? (
+                <div className="text-xs text-gray-600 [overflow-wrap:anywhere]">
+                  {p.variantStock.map((v) => (
+                    <span key={variantKey(v.size, v.color)} className={`mr-2 ${v.stock > 0 ? "" : "text-red-700"}`}>
+                      {[v.size, v.color].filter(Boolean).join("/")}: {v.stock}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
               <div className="mt-2 flex gap-3 text-sm">
                 <button className="text-blue-700 hover:underline" onClick={() => startEdit(p)}>
                   Edit

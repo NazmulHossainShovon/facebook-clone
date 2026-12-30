@@ -606,6 +606,17 @@ const productFields = z.object({
   sizes: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
   colors: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
   stock: z.number().int().min(0).default(0),
+  // Optional stock per size/color; when given (not empty), `stock` becomes its sum
+  variantStock: z
+    .array(
+      z.object({
+        size: z.string().trim().max(40).default(""),
+        color: z.string().trim().max(40).default(""),
+        stock: z.number().int().min(0).max(1_000_000),
+      })
+    )
+    .max(300)
+    .optional(),
   // Checked again when fetched (see safeFetch.ts); this gives the owner a clear message up front
   imageUrls: z
     .array(
@@ -623,6 +634,27 @@ const productFields = z.object({
   active: z.boolean().default(true),
 });
 
+type VariantStockInput = { size?: string; color?: string; stock: number }[];
+type VariantStock = { size: string; color: string; stock: number }[];
+
+/**
+ * Keeps only real size/color pairs of the product (a size/color the owner removed drops out), once
+ * each, written exactly as in the product's lists so orders match them.
+ */
+function cleanVariantStock(list: VariantStockInput, sizes: string[], colors: string[]): VariantStock {
+  const canonical = (value: string, allowed: string[]) =>
+    allowed.length ? allowed.find((a) => a.toLowerCase() === value.toLowerCase()) : value ? undefined : "";
+  const seen = new Map<string, { size: string; color: string; stock: number }>();
+  for (const entry of list) {
+    const size = canonical(entry.size || "", sizes);
+    const color = canonical(entry.color || "", colors);
+    if (size === undefined || color === undefined) continue;
+    seen.set(`${size}|${color}`, { size, color, stock: entry.stock });
+  }
+  return [...seen.values()];
+}
+const stockTotal = (list: VariantStockInput) => list.reduce((sum, v) => sum + v.stock, 0);
+
 shops.get(
   "/:shopId/products",
   loadShop,
@@ -637,6 +669,10 @@ shops.post(
   asyncHandler(async (req: ShopRequest, res) => {
     const body = parse(productFields, req.body, res);
     if (!body) return;
+    if (body.variantStock) {
+      body.variantStock = cleanVariantStock(body.variantStock, body.sizes ?? [], body.colors ?? []);
+      if (body.variantStock.length) body.stock = stockTotal(body.variantStock);
+    }
     res.status(201).json(await PagebotProduct.create({ ...body, shopId: req.shop!._id }));
   })
 );
@@ -654,18 +690,29 @@ shops.patch(
       res.status(404).json({ message: "Product not found" });
       return;
     }
+    if (body.variantStock) {
+      const existing = await PagebotProduct.findOne({ _id: req.params.productId, shopId: req.shop!._id }).select("sizes colors");
+      if (!existing) {
+        res.status(404).json({ message: "Product not found" });
+        return;
+      }
+      body.variantStock = cleanVariantStock(body.variantStock, body.sizes ?? existing.sizes, body.colors ?? existing.colors);
+      if (body.variantStock.length) body.stock = stockTotal(body.variantStock);
+    }
+    const stockChanges = body.stock !== undefined || body.variantStock !== undefined;
     const filter = {
       _id: req.params.productId,
       shopId: req.shop!._id,
-      ...(body.stock !== undefined && expectedStock !== undefined ? { stock: expectedStock } : {}),
+      ...(stockChanges && expectedStock !== undefined ? { stock: expectedStock } : {}),
     };
     const product = await PagebotProduct.findOneAndUpdate(filter, body, { new: true, runValidators: true });
     if (!product) {
-      const current = await PagebotProduct.findOne({ _id: req.params.productId, shopId: req.shop!._id }).select("stock");
+      const current = await PagebotProduct.findOne({ _id: req.params.productId, shopId: req.shop!._id }).select("stock variantStock");
       if (current) {
         res.status(409).json({
           message: `The stock changed to ${current.stock} since you opened this product (orders came in). Nothing was saved: check the stock and save again.`,
           stock: current.stock,
+          variantStock: current.variantStock,
         });
         return;
       }
@@ -746,7 +793,7 @@ shops.patch(
       // A pause from the Inbox button stays until the owner resumes (no automatic resume)
       // Either way the bot's 📋 review is dropped: the owner may have agreed on something else with the customer
       body.botPaused
-        ? { botPaused: true, autoResumeAt: null, pendingOrder: null }
+        ? { botPaused: true, autoResumeAt: null, pendingOrder: null, takenOverAt: new Date() }
         : {
             botPaused: false,
             needsHuman: false,

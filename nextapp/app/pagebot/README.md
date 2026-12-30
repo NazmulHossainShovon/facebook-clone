@@ -35,7 +35,7 @@ This file is the running record of the product: what it does, how it works, how 
 |---|---|
 | `/pagebot` | List shops, create a shop |
 | `/pagebot/[shopId]` | Business details, delivery charges, bot tone, bot on/off, Facebook Page connection, delete shop |
-| `/pagebot/[shopId]/products` | Add/edit/delete products, sizes, colors, stock, photos (upload or URL) |
+| `/pagebot/[shopId]/products` | Add/edit/delete products, sizes, colors, stock (one number, or per size/color), photos (upload or URL) |
 | `/pagebot/[shopId]/inbox` | Messenger conversations, manual reply, pause/resume bot per customer (polls every 5 s) |
 | `/pagebot/[shopId]/orders` | Orders and status changes (polls every 15 s) |
 | `/pagebot/[shopId]/playground` | Talk to the bot as a customer, without Facebook |
@@ -331,7 +331,7 @@ A review of the bot found ten ways an order could go wrong; all were reproduced 
 
 ### Colors and sizes must come from the customer
 
-The AI is told never to choose a color or size, but it sometimes did: in a test (2026-12-29) it put "Navy Blue" on an order where the customer never named a color. `variantCheck.ts` now checks every order draft before the 📋 review: for a product with more than one color (or size), the chosen one must appear in the customer's own messages. Colors are recognised in English, Banglish and Bangla (`navy`, `nil`/`নীল`, `lal`/`লাল`, `merun`, …), sizes as whole words (`M`, `xl`, `৩৮`; the `l` in "xl" doesn't count as L). If it is missing, the customer gets "Block Print Kurti এর কোন কালারটা নেবেন? (Red, Navy Blue, Maroon)" instead of a review. The AI is trusted when the customer may have chosen without typing (a photo or video, a voice message, a shared post, an ad or product link, a reply to an earlier message), when the product has only one option, and, when changing a placed order, for a color or size that stays the same.
+The AI is told never to choose a color or size, but it sometimes did: in a test (2026-12-29) it put "Navy Blue" on an order where the customer never named a color. `variantCheck.ts` now checks every order draft before the 📋 review: for a product with more than one color (or size), the chosen one must appear in the customer's own messages. Colors are recognised in English, Banglish and Bangla (`navy`, `nil`/`নীল`, `lal`/`লাল`, `merun`, …), sizes as whole words (`M`, `xl`, `৩৮`; the `l` in "xl" doesn't count as L). Since group D (2026-12-30) Bangla words are whole words too, with common endings allowed (`লালটা`, `এলটা`, `কালোর`, `xlta`), so "এল" (L) is not found in "এলাকা" and "লাল" (red) not in "লালবাগ"; an apostrophe joins words, so "I'm" / "it's" are not sizes M / S; and "chai" (Banglish for "want") is no longer a grey word. If it is missing, the customer gets "Block Print Kurti এর কোন কালারটা নেবেন? (Red, Navy Blue, Maroon)" instead of a review. The AI is trusted when the customer may have chosen without typing (a photo or video, a voice message, a shared post, an ad or product link, a reply to an earlier message, in the last 8 chat turns: an older one no longer switches the check off for the whole chat), when the product has only one option, and, when changing a placed order, for a color or size that stays the same.
 
 ### Edited messages (and why unsends can't be handled)
 
@@ -429,6 +429,31 @@ Nine problems from the review, all in the dashboard (`nextapp/app/pagebot/`). On
 8. **Reloading after Facebook login.** The code Facebook sends works once, so reloading the Page picker showed an error. The address now keeps `?shop=<id>`, and a reload gets the same Pages again from `GET /shops/:shopId/facebook/pages` while they are kept (15 minutes). After that it says the login expired and to click "Connect with Facebook" again.
 9. **Orders refresh vs. status change.** A refresh that started before a status change could come back after it and show the old status. The page now counts status changes and drops a refresh that started before one. The buttons are disabled while a change is being saved, and an order keeps its phone-history badge after a change.
 
+### Bot and order fixes, group D (2026-12-30)
+
+Problems found by a fresh review of the conversation and order code. Tests: "group D" in `pagebot.test.ts`.
+
+1. **Color/size check** (`variantCheck.ts`): see "Colors and sizes must come from the customer" above. Before, "ekta kurti chai" counted as choosing grey, an address with "এলাকা" as choosing L, and one old photo anywhere in the chat switched the check off.
+2. **"Cancel" while reviewing a change** of a placed order said "the order wasn't placed" (`REVIEW_DROPPED`), but the order stayed active. Now the change is dropped (`CHANGE_DROPPED`) and the normal ❌ cancel question for that order follows; a "no" keeps it as it was.
+3. **False "order placed / confirmed / changed" text.** These sentences were only removed on the turn an order was placed. Now every ordinary turn goes through `withoutFalseClaims`: while a 📋 review waits, such a sentence is removed and `NOT_PLACED_YET` ("not placed yet, reply কনফার্ম") is added; nothing is placed on the AI's word. Without a review, "confirmed" stays only if the shop really confirmed one of the customer's orders (else `NOT_CONFIRMED_YET`), and "placed" only if the chat has an active order from the last day (else `NOTHING_TO_CONFIRM`).
+4. **The owner and the bot at the same time.**
+   * An owner reply or a Pause during a bot turn now wins. Both set `takenOverAt` on the conversation, and after the AI answers, the bot checks it (`ownerSteppedIn`). If the owner stepped in, the bot's reply is dropped and its review is not kept. If that turn already placed, changed or cancelled an order, its message is still sent (the customer must know), but the owner's pause stays.
+   * An owner reply whose Facebook echo was saved first (as the bot's, since it carries our app id) no longer fails with a duplicate-key error. `saveOwnerMessage` saves by message id and makes it the owner's.
+5. **A message sent while the bot is thinking** is saved before the bot's reply, so the AI's history ended on that reply and the message looked answered. `lateMessagesLast` moves customer messages newer than `answeredUpTo` after the last reply.
+6. **Changing an order whose product was turned off, deleted or lost a size.**
+   * Turned-off products held by the customer's pending orders are given to the AI as "NO LONGER SOLD" (with short ids after the catalog's), so it can still name them.
+   * A deleted product keeps its database id in the order line, and `checkOrder` keeps that line as it was (same price, no more pieces).
+   * A size or color the shop removed still stands for a line the order already had.
+7. **Stock per size/color (optional).** On the Products page, "Stock per size/color" shows a box for every size × color.
+   * The product then keeps `variantStock` (`stock` stays their sum), and a size/color not listed counts as sold out.
+   * Orders take and give back stock per size/color in one database step (`takeStock` / `giveStock` in `orderService.ts`), changes move it per size/color, and the AI sees each option ("M/Red in stock, XL/Red OUT OF STOCK").
+   * Products without it work as before.
+8. **Smaller ones.**
+   * A confirmed new 📋 review is always a new order. The old 10-minute "same order" merge now only applies to orders with no review id.
+   * The per-item limit counts all lines of one product together.
+   * A location, contact card or other item the bot can't open is saved as "[customer sent a location that the bot cannot open]", so the bot answers instead of staying silent.
+   * An edit that arrives while the bot is answering gets the edit note, so it is answered too.
+
 ### Why the AI does not retype the order on "confirm"
 
 First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
@@ -477,8 +502,8 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | GET | `/api/pagebot/facebook/data-deletion/:code` | Public status page for a deletion request |
 | POST | `/api/pagebot/shops/:shopId/facebook` | Advanced: connect with a pasted `{ pageId, pageAccessToken }`; checks the token and subscribes the Page to the app |
 | DELETE | `/api/pagebot/shops/:shopId/facebook` | Disconnect the Page |
-| GET / POST | `/api/pagebot/shops/:shopId/products` | List / create products |
-| PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product |
+| GET / POST | `/api/pagebot/shops/:shopId/products` | List / create products (optional `variantStock: [{size, color, stock}]`; `stock` becomes its sum) |
+| PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product (send `expectedStock` with a `stock` or `variantStock` change: 409 if orders changed it meanwhile) |
 | GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations; `?before=<lastMessageAt>_<id>` for the next 100 |
 | GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation, oldest first; `?before=<createdAt>_<id>` (the oldest shown) for the 200 before them |
 | PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you", the AI-error flag and the off-topic strikes |

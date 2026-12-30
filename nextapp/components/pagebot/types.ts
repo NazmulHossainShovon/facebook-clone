@@ -24,10 +24,15 @@ export type Product = {
   price: number;
   sizes: string[];
   colors: string[];
+  /** Total pieces in stock (the sum of variantStock when that is used). */
   stock: number;
+  /** Optional stock per size/color; a size/color not listed counts as sold out. */
+  variantStock?: VariantStock[];
   imageUrls: string[];
   active: boolean;
 };
+
+export type VariantStock = { size: string; color: string; stock: number };
 
 export type Conversation = {
   _id: string;

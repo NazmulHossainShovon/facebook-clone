@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import mongoose from "mongoose";
 import { IPagebotShop } from "../../models/pagebotShopModel";
-import { PagebotProduct } from "../../models/pagebotProductModel";
+import { IPagebotProduct, PagebotProduct } from "../../models/pagebotProductModel";
 import {
   IPagebotOrder,
   IPagebotOrderItem,
@@ -61,6 +61,47 @@ function pick(value: string | undefined, allowed: string[]): string | undefined 
   return match ?? false;
 }
 
+// ---- Stock -------------------------------------------------------------------------------------
+// A product has one stock number, or (optionally) stock per size/color in variantStock. With
+// variants, `stock` is kept equal to their sum, so lists and the catalog keep reading `stock`.
+
+type StockLine = { productId: mongoose.Types.ObjectId | string; size?: string; color?: string; quantity: number };
+const variantOf = (size?: string, color?: string) => ({ size: size || "", color: color || "" });
+const lineKey = (l: StockLine) => `${l.productId}|${l.size || ""}|${l.color || ""}`;
+
+/** Pieces of this size/color that can be sold now (the whole stock when the product has no variants). */
+export function stockFor(product: Pick<IPagebotProduct, "stock" | "variantStock">, size?: string, color?: string): number {
+  if (!product.variantStock?.length) return product.stock;
+  const v = variantOf(size, color);
+  return product.variantStock.find((e) => e.size === v.size && e.color === v.color)?.stock ?? 0;
+}
+
+/** Takes stock for one line in one database step. False when there isn't enough. */
+async function takeStock(shopId: mongoose.Types.ObjectId, line: StockLine): Promise<boolean> {
+  const v = variantOf(line.size, line.color);
+  const fromVariant = await PagebotProduct.findOneAndUpdate(
+    { _id: line.productId, shopId, variantStock: { $elemMatch: { ...v, stock: { $gte: line.quantity } } } },
+    { $inc: { "variantStock.$.stock": -line.quantity, stock: -line.quantity } }
+  );
+  if (fromVariant) return true;
+  // No stock per size/color on this product: take from the one number
+  const plainStock = await PagebotProduct.findOneAndUpdate(
+    { _id: line.productId, shopId, "variantStock.0": { $exists: false }, stock: { $gte: line.quantity } },
+    { $inc: { stock: -line.quantity } }
+  );
+  return Boolean(plainStock);
+}
+
+/** Puts stock back for one line (to its size/color when the product still lists it). */
+async function giveStock(shopId: mongoose.Types.ObjectId, line: StockLine): Promise<void> {
+  const v = variantOf(line.size, line.color);
+  const toVariant = await PagebotProduct.updateOne(
+    { _id: line.productId, shopId, variantStock: { $elemMatch: v } },
+    { $inc: { "variantStock.$.stock": line.quantity, stock: line.quantity } }
+  );
+  if (!toVariant.matchedCount) await PagebotProduct.updateOne({ _id: line.productId, shopId }, { $inc: { stock: line.quantity } });
+}
+
 export type OrderOutcome = { ok: true; order: IPagebotOrder } | { ok: false; reason: string };
 
 /** The most pieces of one item the bot takes in an order when the shop set no limit. */
@@ -112,23 +153,44 @@ export async function checkOrder(
     if (!mongoose.isValidObjectId(item.productId)) {
       return { ok: false, reason: "একটা প্রোডাক্ট খুঁজে পাচ্ছি না" };
     }
-    const alreadyOrdered = freedItems.some((i) => String(i.productId) === String(item.productId));
+    const oldLines = freedItems.filter((i) => String(i.productId) === String(item.productId));
+    const alreadyOrdered = oldLines.length > 0;
     const product = await PagebotProduct.findOne({
       _id: item.productId,
       shopId: shop._id,
       ...(alreadyOrdered ? {} : { active: true }),
     });
-    if (!product) return { ok: false, reason: "একটা প্রোডাক্ট খুঁজে পাচ্ছি না" };
     const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
+    const sameText = (a?: string, b?: string) => (a || "").trim().toLowerCase() === (b || "").trim().toLowerCase();
+    if (!product) {
+      // Deleted since the order was placed: a line the order already had stays as it was (no more pieces)
+      const old = oldLines.find((i) => sameText(i.size, item.size) && sameText(i.color, item.color));
+      if (old && quantity <= old.quantity) {
+        items.push({ productId: old.productId, name: old.name, size: old.size, color: old.color, quantity, unitPrice: old.unitPrice });
+        continue;
+      }
+      return { ok: false, reason: "একটা প্রোডাক্ট খুঁজে পাচ্ছি না" };
+    }
     if (quantity > maxQuantity(shop)) return { ok: false, reason: bulkReason(product.name, maxQuantity(shop)), bulk: true };
-    const size = pick(item.size, product.sizes);
+    // A size or color the shop removed since still stands for a line the order already had
+    let size = pick(item.size, product.sizes);
+    const oldSize = oldLines.find((i) => sameText(i.size, item.size));
+    if (size === false && oldSize) size = oldSize.size || undefined;
     if (size === false) return { ok: false, reason: `${product.name} এর সাইজ বলুন (${product.sizes.join(", ")})` };
-    const color = pick(item.color, product.colors);
+    let color = pick(item.color, product.colors);
+    const oldColor = oldLines.find((i) => sameText(i.color, item.color));
+    if (color === false && oldColor) color = oldColor.color || undefined;
     if (color === false) return { ok: false, reason: `${product.name} এর কালার বলুন (${product.colors.join(", ")})` };
+    // The order being changed holds some stock already: it counts as available for it
+    const variants = Boolean(product.variantStock?.length);
     const freed = freedItems
       .filter((i) => String(i.productId) === String(product._id))
+      .filter((i) => !variants || ((i.size || "") === (size || "") && (i.color || "") === (color || "")))
       .reduce((sum, i) => sum + i.quantity, 0);
-    if (product.stock + freed < quantity) return { ok: false, reason: `${product.name} এই পরিমাণে স্টকে নেই` };
+    if (stockFor(product, size, color) + freed < quantity) {
+      const which = variants ? ` (${[size, color].filter(Boolean).join(", ")})` : "";
+      return { ok: false, reason: `${product.name}${which} এই পরিমাণে স্টকে নেই` };
+    }
     // A line the order already had keeps its price: changing the address must not re-price the order
     const kept = freedItems.find(
       (i) => String(i.productId) === String(product._id) && (i.size || undefined) === size && (i.color || undefined) === color
@@ -136,6 +198,17 @@ export async function checkOrder(
     items.push({ productId: product._id, name: product.name, size, color, quantity, unitPrice: kept ? kept.unitPrice : product.price });
   }
   if (!items.length) return { ok: false, reason: "অর্ডারে কোনো প্রোডাক্ট নেই" };
+  // The per-item limit counts all lines of one product together ("5 M + 5 M + 5 L" is 15 pieces)
+  const perProduct = new Map<string, { name: string; quantity: number }>();
+  for (const i of items) {
+    const key = String(i.productId);
+    const sum = perProduct.get(key) ?? { name: i.name, quantity: 0 };
+    sum.quantity += i.quantity;
+    perProduct.set(key, sum);
+  }
+  for (const { name, quantity } of perProduct.values()) {
+    if (quantity > maxQuantity(shop)) return { ok: false, reason: bulkReason(name, maxQuantity(shop)), bulk: true };
+  }
 
   const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
   const deliveryArea = input.deliveryArea === "outside_dhaka" ? "outside_dhaka" : "inside_dhaka";
@@ -172,7 +245,9 @@ export async function createOrderFromAi(
 
   // The same order (same items, for the same person and address) from the same conversation in the
   // last 10 minutes: the AI repeated itself. The same dress for a sister at another address is a new order.
-  if (opts.conversationId) {
+  // A confirmed 📋 review (it has a reviewId, claimed once) is always a new order: the customer saw it
+  // and said yes, so "one more, same address" is a real second order.
+  if (opts.conversationId && !input.reviewId) {
     const recent = await PagebotOrder.findOne({
       shopId: shop._id,
       conversationId: opts.conversationId,
@@ -193,11 +268,7 @@ export async function createOrderFromAi(
   // Reserve stock; undo on the first item that is short
   const reserved: IPagebotOrderItem[] = [];
   for (const item of items) {
-    const updated = await PagebotProduct.findOneAndUpdate(
-      { _id: item.productId, shopId: shop._id, stock: { $gte: item.quantity } },
-      { $inc: { stock: -item.quantity } }
-    );
-    if (!updated) {
+    if (!(await takeStock(shop._id, item))) {
       await releaseStock(shop._id, reserved);
       return { ok: false, reason: `${item.name} এই পরিমাণে স্টকে নেই` };
     }
@@ -243,27 +314,28 @@ export async function applyOrderEdit(
   const checked = await checkOrder(shop, input, current);
   if (!checked.ok) return checked;
 
-  // Net stock change per product: positive = we need more, negative = we give some back
-  const need = new Map<string, number>();
-  for (const i of checked.order.items) need.set(String(i.productId), (need.get(String(i.productId)) ?? 0) + i.quantity);
-  for (const i of current.items) need.set(String(i.productId), (need.get(String(i.productId)) ?? 0) - i.quantity);
-
-  const taken: [string, number][] = [];
-  const undo = async () => {
-    for (const [id, qty] of taken) await PagebotProduct.updateOne({ _id: id, shopId: shop._id }, { $inc: { stock: qty } });
+  // Net stock change per product and size/color: positive = we need more, negative = we give some back
+  const need = new Map<string, StockLine & { name: string }>();
+  const add = (i: IPagebotOrderItem, sign: number) => {
+    const key = lineKey(i);
+    const line = need.get(key) ?? { productId: i.productId, size: i.size, color: i.color, quantity: 0, name: i.name };
+    line.quantity += sign * i.quantity;
+    need.set(key, line);
   };
-  for (const [id, qty] of need) {
-    if (qty <= 0) continue;
-    const updated = await PagebotProduct.findOneAndUpdate(
-      { _id: id, shopId: shop._id, stock: { $gte: qty } },
-      { $inc: { stock: -qty } }
-    );
-    if (!updated) {
+  for (const i of checked.order.items) add(i, 1);
+  for (const i of current.items) add(i, -1);
+
+  const taken: StockLine[] = [];
+  const undo = async () => {
+    for (const line of taken) await giveStock(shop._id, line);
+  };
+  for (const line of need.values()) {
+    if (line.quantity <= 0) continue;
+    if (!(await takeStock(shop._id, line))) {
       await undo();
-      const name = checked.order.items.find((i) => String(i.productId) === id)?.name ?? "একটা প্রোডাক্ট";
-      return { ok: false, reason: `${name} এই পরিমাণে স্টকে নেই` };
+      return { ok: false, reason: `${line.name} এই পরিমাণে স্টকে নেই` };
     }
-    taken.push([id, qty]);
+    taken.push({ ...line });
   }
 
   const order = await PagebotOrder.findOneAndUpdate(
@@ -275,16 +347,14 @@ export async function applyOrderEdit(
     await undo();
     return { ok: false, reason: "অর্ডারটি এর মধ্যে শপ থেকে প্রসেস করা শুরু হয়েছে", notPending: true };
   }
-  for (const [id, qty] of need) {
-    if (qty < 0) await PagebotProduct.updateOne({ _id: id, shopId: shop._id }, { $inc: { stock: -qty } });
+  for (const line of need.values()) {
+    if (line.quantity < 0) await giveStock(shop._id, { ...line, quantity: -line.quantity });
   }
   return { ok: true, order };
 }
 
 export async function releaseStock(shopId: mongoose.Types.ObjectId, items: IPagebotOrderItem[]) {
-  for (const item of items) {
-    await PagebotProduct.updateOne({ _id: item.productId, shopId }, { $inc: { stock: item.quantity } });
-  }
+  for (const item of items) await giveStock(shopId, item);
 }
 
 /**

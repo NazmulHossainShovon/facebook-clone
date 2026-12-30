@@ -37,6 +37,8 @@ export interface IPagebotConversation extends Document {
    * the bot back on. Every owner reply moves it later. Not set for a manual pause or an off-topic stop.
    */
   autoResumeAt?: Date | null;
+  /** When the owner last replied by hand or paused the bot: a bot turn that started earlier must not answer over them. */
+  takenOverAt?: Date | null;
   /** Where the customer opened the chat from (an ad or an m.me link), waiting for their next message. */
   pendingReferral?: IPagebotAttachment | null;
   /** The latest ad or link the customer came from, for the Inbox label. */
@@ -64,6 +66,7 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
     botStoppedOffTopic: { type: Boolean, default: false },
     aiFailed: { type: Boolean, default: false },
     autoResumeAt: { type: Date, default: null },
+    takenOverAt: { type: Date, default: null },
     pendingReferral: { type: Schema.Types.Mixed, default: null },
     lastReferral: { type: Schema.Types.Mixed, default: null },
   },

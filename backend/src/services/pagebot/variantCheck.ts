@@ -21,9 +21,10 @@ const COLOR_WORDS: Record<string, string[]> = {
   maroon: ["maroon", "merun", "mehron", "মেরুন"],
   purple: ["purple", "beguni", "বেগুনি", "পার্পল"],
   orange: ["orange", "komola", "কমলা"],
-  grey: ["grey", "gray", "ash", "chai", "ছাই", "অ্যাশ", "এশ", "গ্রে"],
-  gray: ["grey", "gray", "ash", "chai", "ছাই", "অ্যাশ", "এশ", "গ্রে"],
-  ash: ["grey", "gray", "ash", "chai", "ছাই", "অ্যাশ", "এশ", "গ্রে"],
+  // Not "chai": in Banglish that is mostly "want" ("ekta kurti chai"), which would count as choosing grey
+  grey: ["grey", "gray", "ash", "chhai", "ছাই", "অ্যাশ", "এশ", "গ্রে"],
+  gray: ["grey", "gray", "ash", "chhai", "ছাই", "অ্যাশ", "এশ", "গ্রে"],
+  ash: ["grey", "gray", "ash", "chhai", "ছাই", "অ্যাশ", "এশ", "গ্রে"],
   brown: ["brown", "khoyeri", "খয়েরি", "ব্রাউন"],
   cream: ["cream", "krim", "ক্রিম"],
   golden: ["golden", "gold", "sonali", "সোনালি", "গোল্ডেন"],
@@ -50,14 +51,23 @@ const SIZE_WORDS: Record<string, string[]> = {
 
 const BN_DIGITS = "০১২৩৪৫৬৭৮৯";
 const normalize = (text: string) =>
-  text.toLowerCase().replace(/[০-৯]/g, (d) => String(BN_DIGITS.indexOf(d)));
+  text.normalize("NFC").toLowerCase().replace(/[০-৯]/g, (d) => String(BN_DIGITS.indexOf(d)));
 
-/** True if `term` appears in `text` as a whole word (Latin/digits) or as a substring (Bangla script). */
+/** Letters that continue a word: an apostrophe too, so "I'm" / "it's" don't count as sizes M / S. */
+const WORD_CHAR = "a-z0-9ঀ-৿'’";
+/** Endings customers add to a color or size: "লালটা", "এলটাই", "নীলের", "kalota", "xlti". */
+const BN_ENDINGS = "(টা|টি|টাই|টিই|টার|টির|ই|ের|এর|র|ও)?";
+const LATIN_ENDINGS = "(ta|ti|tai|tar|er)?";
+
+/**
+ * True if `term` appears in `text` as a word of its own, optionally with one of the common endings
+ * above. So "এল" (L) is found in "এলটা" but not in "এলাকা" (area), and "লাল" (red) not in "লালবাগ".
+ */
 function mentions(text: string, term: string): boolean {
-  const t = term.toLowerCase();
-  if (/[ঀ-৿]/.test(t)) return text.includes(t);
+  const t = term.normalize("NFC").toLowerCase();
   const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`).test(text);
+  const endings = /[ঀ-৿]/.test(t) ? BN_ENDINGS : LATIN_ENDINGS;
+  return new RegExp(`(^|[^${WORD_CHAR}])${escaped}${endings}(?=[^${WORD_CHAR}]|$)`, "u").test(text);
 }
 
 /** Did the customer write this color (any of its words, in any of the ways above)? */
@@ -77,12 +87,16 @@ export function customerNamedSize(size: string, texts: string[]): boolean {
   return terms.some((term) => all.some((t) => mentions(t, term)));
 }
 
+/** How far back (chat turns) a photo, voice note, shared post, ad or reply still explains a choice. */
+const CHOICE_WINDOW = 8;
+
 /**
  * The customer may have chosen without typing it: by a photo or video, a voice message, a shared
- * post, an ad or product link, or by replying to an earlier message. Then the AI is trusted.
+ * post, an ad or product link, or by replying to an earlier message. Then the AI is trusted, but only
+ * if that happened in the last few turns: an old photo must not switch the check off for the whole chat.
  */
 function choseWithoutTyping(history: ChatTurn[]): boolean {
-  return history.some(
+  return history.slice(-CHOICE_WINDOW).some(
     (t) =>
       t.role === "customer" &&
       (Boolean(t.media?.length) ||

@@ -155,6 +155,15 @@ const RESPONSE_SCHEMA = {
 const shortId = (index: number) => `P${index + 1}`;
 const LOW_STOCK = 5;
 
+const stockText = (n: number) => (n > LOW_STOCK ? "in stock" : n > 0 ? `in stock (only ${n} left)` : "OUT OF STOCK");
+
+/** Stock per size/color, e.g. "stock by option: M/Red in stock, XL/Red OUT OF STOCK". Unlisted options are sold out. */
+function variantStockText(p: IPagebotProduct): string {
+  const all = p.variantStock.map((v) => `${[v.size, v.color].filter(Boolean).join("/") || "default"} ${stockText(v.stock)}`);
+  const shown = all.slice(0, 40);
+  return `stock by option (any size/color not listed is OUT OF STOCK): ${shown.join(", ")}${all.length > shown.length ? ", …" : ""}`;
+}
+
 function productLine(p: IPagebotProduct, index: number): string {
   const bits = [
     `id=${shortId(index)}`,
@@ -163,7 +172,7 @@ function productLine(p: IPagebotProduct, index: number): string {
     p.sizes.length ? `sizes=${p.sizes.join("/")}` : "",
     p.colors.length ? `colors=${p.colors.join("/")}` : "",
     // Exact counts only when few are left: a large number invites someone to order all of it
-    p.stock > LOW_STOCK ? "in stock" : p.stock > 0 ? `in stock (only ${p.stock} left)` : "OUT OF STOCK",
+    p.variantStock?.length ? variantStockText(p) : stockText(p.stock),
     p.description ? `about: ${p.description.replace(/\s+/g, " ").slice(0, 300)}` : "",
   ];
   return "- " + bits.filter(Boolean).join(" | ");
@@ -175,7 +184,9 @@ function placedOrderLine(o: PlacedOrder, products: IPagebotProduct[]): string {
   const items = d.items.map((i) => {
     const index = products.findIndex((p) => String(p._id) === String(i.productId));
     const variant = [i.size && `size=${i.size}`, i.color && `color=${i.color}`].filter(Boolean).join(" ");
-    return `${index >= 0 ? shortId(index) : "?"}${variant ? ` ${variant}` : ""} ×${i.quantity}`;
+    // A product deleted since keeps its database id, so the order can still be changed (e.g. a new address)
+    const id = index >= 0 ? shortId(index) : String(i.productId);
+    return `${id}${variant ? ` ${variant}` : ""} ×${i.quantity}`;
   });
   return `- ${o.code}: items ${items.join(", ")} | name ${d.customerName} | phone ${d.phone} | address ${d.address} | ${d.deliveryArea}${d.note ? ` | note ${d.note}` : ""}`;
 }
@@ -183,8 +194,12 @@ function placedOrderLine(o: PlacedOrder, products: IPagebotProduct[]): string {
 export function buildSystemPrompt(
   shop: IPagebotShop,
   products: IPagebotProduct[],
-  placedOrders: PlacedOrder[] = []
+  placedOrders: PlacedOrder[] = [],
+  /** Products no longer sold (turned off) that this customer's pending orders still hold. */
+  retired: IPagebotProduct[] = []
 ): string {
+  const all = [...products, ...retired];
+  const retiredLines = retired.map((p, i) => `- id=${shortId(products.length + i)} | name="${p.name}" | NO LONGER SOLD`).join("\n");
   return `You are the Messenger sales assistant for "${shop.name}", an online shop that sells through its Facebook Page in Bangladesh.
 
 LANGUAGE (fixed; it decides only the language and script, while STYLE below decides tone and how to address the customer):
@@ -203,7 +218,11 @@ Delivery charge inside Dhaka: ৳${shop.deliveryChargeInsideDhaka}. Outside Dhak
 ${shop.deliveryTimeInfo ? `Delivery time: ${shop.deliveryTimeInfo}` : ""}
 
 PRODUCT CATALOG (the only products, prices and stock that exist):
-${products.length ? products.map(productLine).join("\n") : "(no products yet)"}
+${products.length ? products.map(productLine).join("\n") : "(no products yet)"}${
+    retired.length
+      ? `\nNo longer sold, listed only because a pending order below still has them (keep them when changing that order; never offer them to anyone):\n${retiredLines}`
+      : ""
+  }
 
 RULES:
 1. Never invent prices, products, discounts, sizes, colors, policies or delivery promises. If the answer is not above, say you will check with the team and set handoff=true.
@@ -220,7 +239,7 @@ When asked about the color (or another detail) of the customer's photo, look at 
 8. Off-topic: set "offTopic" to true only when the customer's latest message is clearly unrelated to this shop (poems, jokes, homework, politics, general knowledge, random spam). The system then sends its own short reply. Greetings, small talk ("kemon achen"), thanks, complaints, and anything about products, photos, prices, orders, delivery, payment, exchange or the shop are never off-topic. When unsure, it is not off-topic.
 ${placedOrders.length ? `9. Orders already placed in this conversation: ${placedOrders.map((o) => `${o.code} (${o.status})`).join(", ")}. Do not place them again; only create a new order if the customer asks for something new.
 10. Changing a placed order: when the customer wants to change an order above (address, phone, name, size, color, quantity, or add/remove a product), fill "orderDraft" with the COMPLETE new order: start from that order's details below, apply only the change, and set "replacesOrder" to its code. The system checks it, shows a review (📋) and changes the order after the customer confirms (the confirm works like rule 5). Only pending orders can be changed here, and their details are listed below; for any other order set handoff=true and say the team will help. Never say an order was changed yourself.
-${placedOrders.filter((o) => o.details).map((o) => placedOrderLine(o, products)).join("\n")}` : ""}
+${placedOrders.filter((o) => o.details).map((o) => placedOrderLine(o, all)).join("\n")}` : ""}
 
 Messages marked [Shop owner] were written by a human from the shop. Stay consistent with them.`;
 }
@@ -309,8 +328,10 @@ export async function generateReply(
   shop: IPagebotShop,
   products: IPagebotProduct[],
   history: ChatTurn[],
-  placedOrders: PlacedOrder[] = []
+  placedOrders: PlacedOrder[] = [],
+  retired: IPagebotProduct[] = []
 ): Promise<AiResult> {
+  const all = [...products, ...retired];
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
 
@@ -342,7 +363,7 @@ export async function generateReply(
   }
 
   const body = {
-    systemInstruction: { parts: [{ text: buildSystemPrompt(shop, products, placedOrders) }] },
+    systemInstruction: { parts: [{ text: buildSystemPrompt(shop, products, placedOrders, retired) }] },
     contents,
     generationConfig: {
       temperature: 0.4,
@@ -368,8 +389,8 @@ export async function generateReply(
   return {
     reply: parsed.reply.trim(),
     handoff: Boolean(parsed.handoff),
-    handoffReason: withProductNames(parsed.handoffReason, products),
-    orderDraft: hasItems(parsed.orderDraft) ? toRealIds(parsed.orderDraft, products) : null,
+    handoffReason: withProductNames(parsed.handoffReason, all),
+    orderDraft: hasItems(parsed.orderDraft) ? toRealIds(parsed.orderDraft, all) : null,
     confirmsOrder: parsed.confirmsOrder === true,
     wantsCancel: parsed.cancel?.action === "request",
     cancelOrderCode: typeof parsed.cancel?.orderCode === "string" ? parsed.cancel.orderCode.trim() : undefined,
