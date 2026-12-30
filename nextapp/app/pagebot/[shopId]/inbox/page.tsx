@@ -233,6 +233,13 @@ export default function Inbox() {
     setError("");
   };
 
+  // Home links straight to a chat: /inbox?c=<conversation id>
+  useEffect(() => {
+    const wanted = new URLSearchParams(window.location.search).get("c");
+    if (wanted) openChat(wanted);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const typeReply = (text: string) => {
     setReply(text);
     if (selectedRef.current) writeDraft(shopId, selectedRef.current, text);

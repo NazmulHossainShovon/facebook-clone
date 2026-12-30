@@ -38,6 +38,7 @@ import { videoToFrames, VIDEO_FRAMES_NOTE } from "../services/pagebot/videoFrame
 import { cancelOrder, OWNER_CANCELLABLE, returnOrder, withPhoneHistory } from "../services/pagebot/orderService";
 import { createDemoShop, DemoShopConnectedError } from "../services/pagebot/demoShop";
 import { deleteShopData } from "../services/pagebot/shopCleanup";
+import { shopSummary } from "../services/pagebot/shopSummary";
 import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
 import crypto from "crypto";
 import { attachmentForInbox, deleteShopMedia } from "../services/pagebot/mediaStore";
@@ -349,6 +350,15 @@ shops.post(
 shops.get("/:shopId", loadShop, (req: ShopRequest, res) => {
   res.json(req.shop);
 });
+
+// The Home screen and the menu counts: what needs the owner, today's numbers, stock, setup progress
+shops.get(
+  "/:shopId/summary",
+  loadShop,
+  asyncHandler(async (req: ShopRequest, res) => {
+    res.json(await shopSummary(req.shop!));
+  })
+);
 
 shops.patch(
   "/:shopId",
@@ -1094,6 +1104,10 @@ shops.post(
   asyncHandler(async (req: ShopRequest, res) => {
     const body = parse(playgroundBody, req.body, res);
     if (!body) return;
+    // "Test the bot" step of the setup checklist: only the first try is written down
+    if (!req.shop!.playgroundUsedAt) {
+      await PagebotShop.updateOne({ _id: req.shop!._id, playgroundUsedAt: { $exists: false } }, { playgroundUsedAt: new Date() });
+    }
     const history: ChatTurn[] = await Promise.all(
       body.history.map(async (turn) => {
         // Recorders may add parameters, e.g. data:audio/webm;codecs=opus;base64,...

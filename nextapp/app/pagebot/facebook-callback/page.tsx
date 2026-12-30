@@ -72,6 +72,7 @@ function FacebookCallback() {
       const res = await apiClient.post(`/api/pagebot/shops/${shopId}/facebook/pages/${page.id}`);
       window.dispatchEvent(new CustomEvent("pagebot:shop-updated", { detail: res.data }));
       sessionStorage.removeItem("pagebot:fb-login-shop");
+      // Home: the setup checklist shows the Page step done and what comes next
       router.push(`/pagebot/${shopId}`);
     } catch (e) {
       setError(errorMessage(e));
@@ -79,7 +80,7 @@ function FacebookCallback() {
     }
   };
 
-  const back = shopId ? `/pagebot/${shopId}` : "/pagebot";
+  const back = shopId ? `/pagebot/${shopId}/settings` : "/pagebot";
 
   return (
     <div className="max-w-xl space-y-4">

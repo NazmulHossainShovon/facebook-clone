@@ -116,3 +116,28 @@ export const primaryButton =
   "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-base font-medium text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 md:text-sm";
 export const secondaryButton =
   "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-gray-300 bg-white px-4 text-base font-medium text-gray-800 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 md:text-sm";
+
+/** GET /shops/:shopId/summary: the Home screen and the menu counts. */
+export type ShopSummary = {
+  counts: { needsYou: number; pendingOrders: number };
+  needsYou: Pick<Conversation, "_id" | "customerName" | "psid" | "lastMessagePreview" | "lastMessageAt" | "handoffReason" | "aiFailed">[];
+  pendingOrders: Pick<Order, "_id" | "code" | "customerName" | "total" | "createdAt" | "items">[];
+  today: { orders: number; sales: number; chats: number };
+  stock: {
+    outCount: number;
+    lowCount: number;
+    out: { _id: string; name: string; stock: number; imageUrls: string[] }[];
+    low: { _id: string; name: string; stock: number; imageUrls: string[] }[];
+  };
+  setup: { businessInfo: boolean; products: number; pageConnected: boolean; tested: boolean; botOn: boolean };
+};
+
+/** "just now", "5 min ago", "3 h ago", "2 days ago". */
+export function timeAgo(date: string | Date, now = Date.now()): string {
+  const seconds = Math.max(0, (now - new Date(date).getTime()) / 1000);
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
+  const days = Math.floor(seconds / 86400);
+  return days === 1 ? "yesterday" : `${days} days ago`;
+}

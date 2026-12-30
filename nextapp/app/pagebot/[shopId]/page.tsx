@@ -1,395 +1,329 @@
 "use client";
 
-import { useParams, useRouter } from "next/navigation";
-import { FormEvent, useEffect, useState } from "react";
+// Home: the first screen of a shop. It answers "what needs me right now?" — chats the bot passed on,
+// orders to confirm, stock to refill — plus today's numbers, and the setup checklist until the shop is ready.
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
+import { Check, ChevronRight, FlaskConical, MessageCircle, Package, ShoppingBag } from "lucide-react";
 import apiClient from "../../lib/api-client";
-import {
-  Shop,
-  errorMessage,
-  inputClass,
-  labelClass,
-  primaryButton,
-  secondaryButton,
-} from "components/pagebot/types";
-import { leaveWithoutWarning, setUnsaved, warnOnTabClose } from "components/pagebot/unsaved";
-import { askConfirm } from "components/pagebot/ui/dialogs";
+import { Shop, ShopSummary, errorMessage, timeAgo } from "components/pagebot/types";
+import { Button, Card, EmptyState, Notice, Skeleton, buttonClass } from "components/pagebot/ui/primitives";
 import { toast } from "components/pagebot/ui/toast";
 
-function announce(shop: Shop) {
-  window.dispatchEvent(new CustomEvent("pagebot:shop-updated", { detail: shop }));
+const REFRESH_MS = 30000;
+
+type Step = { done: boolean; title: string; body: string; href: string; action: string };
+
+function setupSteps(summary: ShopSummary, base: string): Step[] {
+  const { setup } = summary;
+  return [
+    {
+      done: setup.businessInfo,
+      title: "Tell the bot about your shop",
+      body: "Payment, delivery, exchange policy, opening hours. The bot only answers with facts you write.",
+      href: `${base}/settings`,
+      action: "Add business details",
+    },
+    {
+      done: setup.products > 0,
+      title: "Add your products",
+      body: "Name, price, sizes, colors and a photo. The bot only sells what is listed (3 or more is a good start).",
+      href: `${base}/products`,
+      action: "Add products",
+    },
+    {
+      done: setup.tested,
+      title: "Try the bot yourself",
+      body: "Chat with it as a customer would, in Bangla or Banglish, before real customers do.",
+      href: `${base}/playground`,
+      action: "Test the bot",
+    },
+    {
+      done: setup.pageConnected,
+      title: "Connect your Facebook Page",
+      body: "Log in with the Facebook account that manages your Page and pick it.",
+      href: `${base}/settings`,
+      action: "Connect Page",
+    },
+    {
+      done: setup.botOn,
+      title: "Turn the bot on",
+      body: "It starts answering your Page's Messenger chats and taking orders.",
+      href: `${base}/settings`,
+      action: "Turn on",
+    },
+  ];
 }
 
-export default function ShopSettings() {
+function Checklist({ steps }: { steps: Step[] }) {
+  const done = steps.filter((s) => s.done).length;
+  const next = steps.find((s) => !s.done);
+  return (
+    <Card>
+      <div className="flex items-baseline justify-between gap-2">
+        <h2 className="text-lg font-semibold">Get your shop ready</h2>
+        <span className="text-sm text-gray-600">
+          {done} of {steps.length} done
+        </span>
+      </div>
+      <div className="mt-2 h-2 overflow-hidden rounded-full bg-gray-100" role="progressbar" aria-valuemin={0} aria-valuemax={steps.length} aria-valuenow={done}>
+        <div className="h-full rounded-full bg-green-500 transition-all" style={{ width: `${(done / steps.length) * 100}%` }} />
+      </div>
+      <ol className="mt-4 space-y-1">
+        {steps.map((step, i) => (
+          <li key={step.title} className={`flex gap-3 rounded-lg p-2 ${step === next ? "bg-blue-50" : ""}`}>
+            <span
+              className={`mt-0.5 flex h-7 w-7 flex-none items-center justify-center rounded-full text-sm font-semibold ${
+                step.done ? "bg-green-500 text-white" : step === next ? "bg-blue-600 text-white" : "bg-gray-200 text-gray-600"
+              }`}
+              aria-hidden
+            >
+              {step.done ? <Check className="h-4 w-4" /> : i + 1}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className={`font-medium ${step.done ? "text-gray-500 line-through" : "text-gray-900"}`}>
+                {step.title}
+                <span className="sr-only">{step.done ? " (done)" : ""}</span>
+              </div>
+              {step === next ? (
+                <>
+                  <p className="mt-0.5 text-sm text-gray-600">{step.body}</p>
+                  <Link href={step.href} className={`${buttonClass("primary", "sm")} mt-2`}>
+                    {step.action}
+                  </Link>
+                </>
+              ) : null}
+            </div>
+          </li>
+        ))}
+      </ol>
+    </Card>
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <Card className="!p-3 md:!p-4">
+      <div className="text-sm text-gray-600">{label}</div>
+      <div className="mt-1 text-2xl font-bold text-gray-900">{value}</div>
+    </Card>
+  );
+}
+
+/** A Home card: a heading with a count and a "See all" link, then a short list. */
+function Section({ title, count, href, icon: Icon, children }: { title: string; count?: number; href: string; icon: typeof MessageCircle; children: React.ReactNode }) {
+  return (
+    <Card className="!p-0">
+      <div className="flex items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
+        <h2 className="flex items-center gap-2 text-base font-semibold">
+          <Icon className="h-5 w-5 text-gray-500" aria-hidden />
+          {title}
+          {count ? <span className="rounded-full bg-red-100 px-2 py-0.5 text-sm font-semibold text-red-700">{count}</span> : null}
+        </h2>
+        <Link href={href} className="flex min-h-9 items-center gap-0.5 rounded-lg px-2 text-sm font-medium text-blue-700 hover:bg-blue-50">
+          See all <ChevronRight className="h-4 w-4" aria-hidden />
+        </Link>
+      </div>
+      <div className="p-2">{children}</div>
+    </Card>
+  );
+}
+
+function Row({ href, title, sub, right }: { href: string; title: string; sub?: string; right?: React.ReactNode }) {
+  return (
+    <Link href={href} className="flex min-h-14 items-center gap-3 rounded-lg px-2 py-2 hover:bg-gray-50">
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-medium text-gray-900">{title}</div>
+        {sub ? <div className="truncate text-sm text-gray-600">{sub}</div> : null}
+      </div>
+      {right ? <div className="flex-none text-right text-sm">{right}</div> : null}
+    </Link>
+  );
+}
+
+export default function Home() {
   const { shopId } = useParams<{ shopId: string }>();
-  const router = useRouter();
+  const base = `/pagebot/${shopId}`;
   const [shop, setShop] = useState<Shop | null>(null);
-  const [form, setForm] = useState<Shop | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [summary, setSummary] = useState<ShopSummary | null>(null);
+  const [error, setError] = useState("");
+  const [turningOn, setTurningOn] = useState(false);
 
-  const [pageId, setPageId] = useState("");
-  const [pageToken, setPageToken] = useState("");
-  const [connecting, setConnecting] = useState(false);
-  const [openingFacebook, setOpeningFacebook] = useState(false);
-
-  // Leaving with unsaved Business details asks first: a sidebar link, closing or reloading the tab
-  // (not when we send the owner to Facebook, which saves first)
-  useEffect(() => {
-    warnOnTabClose();
-    return () => setUnsaved("shop-settings", false);
-  }, []);
-
-  useEffect(() => {
-    apiClient
-      .get(`/api/pagebot/shops/${shopId}`)
-      .then((res) => {
-        setShop(res.data);
-        setForm(res.data);
-        if (res.data.fbTokenError) setPageId(res.data.fbPageId || "");
-      })
-      .catch((e) => setNotice({ kind: "error", text: errorMessage(e) }));
+  const load = useCallback(async () => {
+    try {
+      const [shopRes, summaryRes] = await Promise.all([
+        apiClient.get(`/api/pagebot/shops/${shopId}`),
+        apiClient.get(`/api/pagebot/shops/${shopId}/summary`),
+      ]);
+      setShop(shopRes.data);
+      setSummary(summaryRes.data);
+      setError("");
+    } catch (e) {
+      setError(errorMessage(e));
+    }
   }, [shopId]);
 
-  if (!form || !shop) {
-    return <div className="text-sm text-gray-500">{notice?.text || "Loading…"}</div>;
+  useEffect(() => {
+    void load();
+    const refresh = () => {
+      if (!document.hidden) void load();
+    };
+    const timer = setInterval(refresh, REFRESH_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [load]);
+
+  const turnBotOn = async () => {
+    setTurningOn(true);
+    try {
+      const res = await apiClient.patch(`/api/pagebot/shops/${shopId}`, { botEnabled: true, previous: { botEnabled: false } });
+      setShop(res.data);
+      window.dispatchEvent(new CustomEvent("pagebot:shop-updated", { detail: res.data }));
+      toast("The bot is on");
+      void load();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setTurningOn(false);
+    }
+  };
+
+  if (!summary || !shop) {
+    return error ? <Notice tone="error">{error}</Notice> : <Skeleton rows={4} className="h-28" />;
   }
 
-  const update = <K extends keyof Shop>(key: K, value: Shop[K]) => setForm({ ...form, [key]: value });
-
-  /** The Business details as the server would store them. */
-  const fieldsOf = (f: Shop) => ({
-    name: f.name,
-    businessInfo: f.businessInfo,
-    tone: f.tone,
-    deliveryChargeInsideDhaka: Number(f.deliveryChargeInsideDhaka) || 0,
-    deliveryChargeOutsideDhaka: Number(f.deliveryChargeOutsideDhaka) || 0,
-    deliveryTimeInfo: f.deliveryTimeInfo,
-    botEnabled: f.botEnabled,
-    maxQuantityPerItem: Math.min(1000, Math.max(1, Math.floor(Number(f.maxQuantityPerItem) || 10))),
-  });
-  // Only the fields the owner changed are sent, with what they were when this page loaded them. A tab
-  // opened earlier then can't turn the bot back on or undo edits made meanwhile on another device.
-  const now = fieldsOf(form);
-  const before = fieldsOf(shop);
-  const changed = (Object.keys(now) as (keyof typeof now)[]).filter((k) => JSON.stringify(now[k]) !== JSON.stringify(before[k]));
-  const unsaved = changed.length > 0;
-  setUnsaved("shop-settings", unsaved);
-
-  /** Saves the Business details. Returns false (with the error shown) when the server refused them. */
-  const saveForm = async (): Promise<boolean> => {
-    if (!unsaved) return true;
-    setSaving(true);
-    setNotice(null);
-    try {
-      const res = await apiClient.patch(`/api/pagebot/shops/${shopId}`, {
-        ...Object.fromEntries(changed.map((k) => [k, now[k]])),
-        previous: Object.fromEntries(changed.map((k) => [k, before[k]])),
-      });
-      setShop(res.data);
-      setForm(res.data);
-      announce(res.data);
-      return true;
-    } catch (err: any) {
-      const fresh: Shop | undefined = err?.response?.status === 409 ? err.response.data?.shop : undefined;
-      if (fresh) {
-        // Changed elsewhere meanwhile: keep the owner's typing, but compare with the newest values now,
-        // so a second Save overwrites knowingly
-        setShop(fresh);
-        announce(fresh);
-      }
-      setNotice({ kind: "error", text: `Business details not saved: ${errorMessage(err)}` });
-      return false;
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const save = async (e: FormEvent) => {
-    e.preventDefault();
-    if (await saveForm()) toast("Business details saved");
-  };
-
-  const connect = async (e: FormEvent) => {
-    e.preventDefault();
-    setConnecting(true);
-    setNotice(null);
-    try {
-      const res = await apiClient.post(`/api/pagebot/shops/${shopId}/facebook`, {
-        pageId: pageId.trim(),
-        pageAccessToken: pageToken.trim(),
-      });
-      setShop(res.data);
-      setForm({ ...form, fbPageId: res.data.fbPageId, fbPageName: res.data.fbPageName });
-      announce(res.data);
-      setPageToken("");
-      toast(`Connected to “${res.data.fbPageName}”`);
-    } catch (err) {
-      setNotice({ kind: "error", text: errorMessage(err) });
-    } finally {
-      setConnecting(false);
-    }
-  };
-
-  // Connect with Facebook: go to Facebook's login dialog; it comes back to /pagebot/facebook-callback
-  const connectWithFacebook = async () => {
-    setOpeningFacebook(true);
-    setNotice(null);
-    // Going to Facebook leaves this page: save the Business details first so unsaved changes aren't lost
-    if (unsaved && !(await saveForm())) {
-      setOpeningFacebook(false);
-      return;
-    }
-    try {
-      const res = await apiClient.get(`/api/pagebot/shops/${shopId}/facebook/login`);
-      sessionStorage.setItem("pagebot:fb-login-shop", shopId);
-      leaveWithoutWarning();
-      window.location.href = res.data.url;
-    } catch (err) {
-      setNotice({ kind: "error", text: errorMessage(err) });
-      setOpeningFacebook(false);
-    }
-  };
-
-  const facebookButton = (label: string, style = primaryButton) => (
-    <button type="button" className={style} onClick={connectWithFacebook} disabled={openingFacebook}>
-      {openingFacebook ? "Opening Facebook…" : label}
-    </button>
-  );
-
-  const disconnect = async () => {
-    if (
-      !(await askConfirm({
-        title: "Disconnect this Facebook Page?",
-        body: "The bot stops answering on it. Chats and orders stay here, and you can connect it again later.",
-        confirmLabel: "Disconnect",
-        danger: true,
-      }))
-    )
-      return;
-    try {
-      const res = await apiClient.delete(`/api/pagebot/shops/${shopId}/facebook`);
-      setShop(res.data);
-      announce(res.data);
-      toast("Facebook Page disconnected");
-    } catch (err) {
-      setNotice({ kind: "error", text: errorMessage(err) });
-    }
-  };
-
-  const removeShop = async () => {
-    if (
-      !(await askConfirm({
-        title: `Delete “${shop.name}”?`,
-        body: "All its products, chats and orders are deleted, and the bot stops answering on its Page. This can't be undone.",
-        confirmLabel: "Delete shop",
-        danger: true,
-      }))
-    )
-      return;
-    try {
-      await apiClient.delete(`/api/pagebot/shops/${shopId}`);
-      router.push("/pagebot");
-    } catch (err) {
-      setNotice({ kind: "error", text: errorMessage(err) });
-    }
-  };
-
-  const webhookUrl = `${process.env.NEXT_PUBLIC_API_URL || "https://YOUR-PUBLIC-BACKEND"}/api/pagebot/webhook`;
+  const steps = setupSteps(summary, base);
+  // Ready once everything but "turn the bot on" is done: from then on a notice covers the bot being off, so an
+  // owner who turns it off on purpose doesn't get the whole checklist back
+  const ready = steps.slice(0, 4).every((s) => s.done);
+  const { stock } = summary;
+  const stockItems = [...stock.out, ...stock.low];
 
   return (
-    <div className="max-w-3xl space-y-8">
+    <div className="mx-auto max-w-5xl space-y-4 md:space-y-6">
       <div>
-        <h1 className="text-2xl font-bold [overflow-wrap:anywhere]">{shop.name}</h1>
-        <p className="text-sm text-gray-600">Everything the AI knows about your business comes from this page and Products.</p>
+        <h1 className="text-2xl font-bold text-gray-900 [overflow-wrap:anywhere]">{shop.name}</h1>
+        <p className="mt-1 text-sm text-gray-600 md:text-base">
+          {new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}
+        </p>
       </div>
 
-      {notice ? (
-        <div className={`rounded p-3 text-sm ${notice.kind === "ok" ? "bg-green-50 text-green-800" : "bg-red-50 text-red-700"}`}>
-          {notice.text}
-        </div>
+      {error ? <Notice tone="warning">Couldn&apos;t refresh ({error}). Trying again…</Notice> : null}
+
+      {/* Problems that stop the bot come first */}
+      {shop.fbTokenError ? (
+        <Notice tone="error">
+          <strong>The bot can&apos;t reply on “{shop.fbPageName}”.</strong> Facebook stopped accepting the Page&apos;s access.{" "}
+          <Link href={`${base}/settings`} className="font-semibold underline">
+            Reconnect the Page
+          </Link>
+        </Notice>
+      ) : null}
+      {ready && !shop.botEnabled && summary.setup.pageConnected ? (
+        <Notice tone="warning">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>The bot is off.</strong> Customer messages wait for you in the Inbox.
+            </span>
+            <Button size="sm" onClick={turnBotOn} disabled={turningOn}>
+              {turningOn ? "Turning on…" : "Turn bot on"}
+            </Button>
+          </div>
+        </Notice>
       ) : null}
 
-      {/* ---------------- Facebook connection ---------------- */}
-      <section className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm md:p-5">
-        <h2 className="mb-2 text-lg font-semibold">Facebook Page</h2>
-        {shop.fbTokenError ? (
-          <div className="mb-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
-            <strong>The bot can&apos;t reply on “{shop.fbPageName}” any more.</strong> Facebook stopped accepting this
-            Page&apos;s access token
-            {shop.fbTokenErrorAt ? ` on ${new Date(shop.fbTokenErrorAt).toLocaleString()}` : ""}. This happens when the
-            Page admin changes their Facebook password, loses their role on the Page, or removes the app. Customer
-            messages are still saved in the Inbox for 7 days. Someone who manages the Page can also connect it to
-            another PageBot shop now. Click “Connect with Facebook” below to connect it again.
-            <span className="mt-1 block text-xs text-red-600">{shop.fbTokenError}</span>
-          </div>
-        ) : null}
-        {!shop.fbPageId && shop.fbPageLostReason ? (
-          <div className="mb-3 rounded bg-amber-50 p-3 text-sm text-amber-800 [overflow-wrap:anywhere]">
-            <strong>This shop no longer has its Facebook Page.</strong> {shop.fbPageLostReason}
-            {shop.fbPageLostAt ? ` (${new Date(shop.fbPageLostAt).toLocaleString()})` : ""} Your chats and orders are still here.
-          </div>
-        ) : null}
-        {shop.fbPageId && !shop.fbTokenError ? (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0 text-sm [overflow-wrap:anywhere]">
-              Connected to <strong>{shop.fbPageName}</strong> <span className="text-gray-500">(ID {shop.fbPageId})</span>
-            </div>
-            <div className="flex gap-2">
-              {facebookButton("Switch Page", secondaryButton)}
-              <button type="button" className={secondaryButton} onClick={disconnect}>
-                Disconnect
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-3">
-            <p className="text-sm text-gray-600">
-              Log in with the Facebook account that manages your Page, choose the Page, and PageBot starts answering
-              its Messenger chats.
-            </p>
-            {facebookButton("Connect with Facebook")}
-            <details className="text-sm">
-              <summary className="cursor-pointer text-gray-500">Advanced: paste a Page token instead</summary>
-          <form onSubmit={connect} className="mt-3 space-y-3">
-            <p className="text-sm text-gray-600">
-              For testing: paste the Page ID and a Page access token from your Meta app (see the README).
-            </p>
-            <div>
-              <label htmlFor="page-id" className={labelClass}>Page ID</label>
-              <input id="page-id" className={inputClass} value={pageId} onChange={(e) => setPageId(e.target.value)} placeholder="e.g. 102938475610293" />
-            </div>
-            <div>
-              <label htmlFor="page-token" className={labelClass}>Page access token</label>
-              <input
-                id="page-token"
-                className={inputClass}
-                type="password"
-                autoComplete="off"
-                value={pageToken}
-                onChange={(e) => setPageToken(e.target.value)}
-                placeholder="EAAB…"
+      {!ready ? <Checklist steps={steps} /> : null}
+
+      <div className="grid grid-cols-3 gap-3">
+        <Stat label="Orders today" value={String(summary.today.orders)} />
+        <Stat label="Sales today" value={`৳${summary.today.sales.toLocaleString("en-IN")}`} />
+        <Stat label="Chats today" value={String(summary.today.chats)} />
+      </div>
+
+      <div className="grid gap-4 md:grid-cols-2 md:gap-6">
+        <Section title="Needs your reply" count={summary.counts.needsYou} href={`${base}/inbox`} icon={MessageCircle}>
+          {summary.needsYou.length ? (
+            summary.needsYou.map((c) => (
+              <Row
+                key={c._id}
+                href={`${base}/inbox?c=${c._id}`}
+                title={c.customerName || `Customer ${c.psid.slice(-4)}`}
+                sub={c.aiFailed ? "The AI couldn't answer: please reply" : c.handoffReason || c.lastMessagePreview}
+                right={<span className="text-gray-500">{timeAgo(c.lastMessageAt)}</span>}
               />
+            ))
+          ) : (
+            <div className="px-2 py-6 text-center text-sm text-gray-600">
+              <div className="mb-1 text-2xl" aria-hidden>
+                🎉
+              </div>
+              All caught up. The bot is handling the chats.
             </div>
-            <button className={primaryButton} disabled={connecting || !pageId.trim() || !pageToken.trim()}>
-              {connecting ? "Connecting…" : "Connect Page"}
-            </button>
-          </form>
-            </details>
-          </div>
-        )}
-        <div className="mt-4 rounded bg-gray-50 p-3 text-xs text-gray-600">
-          Webhook URL for the Meta app dashboard (must be public HTTPS, e.g. through a Cloudflare Tunnel or ngrok):
-          <code className="mt-1 block break-all text-gray-800">{webhookUrl}</code>
-          Until the Meta app passes App Review, only people with a role on the app (admins, developers, testers) get
-          AI replies. Other customers&apos; messages just land in the normal Page inbox.
-        </div>
-      </section>
+          )}
+        </Section>
 
-      {/* ---------------- Business info ---------------- */}
-      <form onSubmit={save} className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm md:p-5">
-        {/* Locked while saving, so typing on a slow connection isn't overwritten when the save comes back */}
-        <fieldset disabled={saving} className="space-y-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-lg font-semibold">Business details</h2>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={form.botEnabled} onChange={(e) => update("botEnabled", e.target.checked)} />
-            Bot answers customers
-          </label>
-        </div>
+        <Section title="New orders to confirm" count={summary.counts.pendingOrders} href={`${base}/orders`} icon={ShoppingBag}>
+          {summary.pendingOrders.length ? (
+            summary.pendingOrders.map((o) => (
+              <Row
+                key={o._id}
+                href={`${base}/orders`}
+                title={`#${o.code} · ${o.customerName || "Customer"}`}
+                sub={o.items.map((i) => `${i.name} × ${i.quantity}`).join(", ")}
+                right={
+                  <>
+                    <div className="font-semibold text-gray-900">৳{o.total.toLocaleString("en-IN")}</div>
+                    <div className="text-gray-500">{timeAgo(o.createdAt)}</div>
+                  </>
+                }
+              />
+            ))
+          ) : (
+            <div className="px-2 py-6 text-center text-sm text-gray-600">No orders waiting. New ones from Messenger show up here.</div>
+          )}
+        </Section>
+      </div>
 
-        <div>
-          <label htmlFor="shop-name" className={labelClass}>Shop name</label>
-          <input id="shop-name" className={inputClass} value={form.name} onChange={(e) => update("name", e.target.value)} />
-        </div>
-
-        <div>
-          <label htmlFor="shop-info" className={labelClass}>Business information</label>
-          <textarea
-            id="shop-info"
-            className={`${inputClass} h-48`}
-            value={form.businessInfo}
-            onChange={(e) => update("businessInfo", e.target.value)}
-            placeholder={`Write everything a customer might ask about, for example:
-- Payment: cash on delivery. Outside Dhaka, ৳120 delivery charge in advance by bKash 017XXXXXXXX.
-- Exchange within 3 days if the size doesn't fit. No refunds.
-- We reply 10am–10pm. Showroom: none, online only.
-- All kurtis are cotton, made in Bangladesh.`}
-          />
-          <p className="mt-1 text-xs text-gray-500">The bot only states facts written here or in Products. Anything else goes to you.</p>
-        </div>
-
-        <div className="grid gap-4 md:grid-cols-2">
-          <div>
-            <label htmlFor="shop-inside" className={labelClass}>Delivery charge inside Dhaka (৳)</label>
-            <input
-              id="shop-inside"
-              className={inputClass}
-              type="number"
-              min={0}
-              value={form.deliveryChargeInsideDhaka}
-              onChange={(e) => update("deliveryChargeInsideDhaka", Number(e.target.value))}
+      {stockItems.length ? (
+        <Section title="Stock to refill" count={stock.outCount + stock.lowCount} href={`${base}/products`} icon={Package}>
+          {stockItems.map((p) => (
+            <Row
+              key={p._id}
+              href={`${base}/products`}
+              title={p.name}
+              right={
+                p.stock > 0 ? (
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-800">{p.stock} left</span>
+                ) : (
+                  <span className="rounded-full bg-red-100 px-2 py-0.5 font-medium text-red-700">Sold out</span>
+                )
+              }
             />
+          ))}
+        </Section>
+      ) : summary.setup.products === 0 ? null : (
+        <EmptyState icon="📦" title="Stock looks fine" body="No product is sold out or running low." />
+      )}
+
+      {ready ? (
+        <Card className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <FlaskConical className="h-6 w-6 text-gray-500" aria-hidden />
+            <div>
+              <div className="font-medium">Changed a price or a policy?</div>
+              <div className="text-sm text-gray-600">Try the bot as a customer to see how it answers now.</div>
+            </div>
           </div>
-          <div>
-            <label htmlFor="shop-outside" className={labelClass}>Delivery charge outside Dhaka (৳)</label>
-            <input
-              id="shop-outside"
-              className={inputClass}
-              type="number"
-              min={0}
-              value={form.deliveryChargeOutsideDhaka}
-              onChange={(e) => update("deliveryChargeOutsideDhaka", Number(e.target.value))}
-            />
-          </div>
-        </div>
-
-        <div>
-          <label htmlFor="shop-delivery-time" className={labelClass}>Delivery time</label>
-          <input
-            id="shop-delivery-time"
-            className={inputClass}
-            value={form.deliveryTimeInfo}
-            onChange={(e) => update("deliveryTimeInfo", e.target.value)}
-            placeholder="Inside Dhaka 1–2 days, outside Dhaka 3–5 days"
-          />
-        </div>
-
-        <div>
-          <label htmlFor="shop-max-qty" className={labelClass}>Most pieces of one item per order</label>
-          <input
-            id="shop-max-qty"
-            className={`${inputClass} max-w-[10rem]`}
-            type="number"
-            min={1}
-            max={1000}
-            value={form.maxQuantityPerItem ?? 10}
-            onChange={(e) => update("maxQuantityPerItem", e.target.value === "" ? undefined : Number(e.target.value))}
-          />
-          <p className="mt-1 text-xs text-gray-500">
-            Bigger orders are passed to you instead of being placed by the bot, so one customer can&apos;t hold all your stock.
-          </p>
-        </div>
-
-        <div>
-          <label htmlFor="shop-tone" className={labelClass}>How the bot should talk</label>
-          <textarea id="shop-tone" className={`${inputClass} h-20`} value={form.tone} onChange={(e) => update("tone", e.target.value)} />
-        </div>
-
-        <div className="flex items-center gap-3">
-          <button className={primaryButton} disabled={saving}>
-            {saving ? "Saving…" : "Save"}
-          </button>
-          {unsaved ? <span className="text-sm text-amber-700">You have unsaved changes.</span> : null}
-        </div>
-        </fieldset>
-      </form>
-
-      <section className="rounded-xl border border-red-200 bg-white p-4 shadow-sm md:p-5">
-        <h2 className="mb-2 text-lg font-semibold text-red-700">Danger zone</h2>
-        <button type="button" className="rounded border border-red-300 px-4 py-2 text-sm text-red-700 hover:bg-red-50" onClick={removeShop}>
-          Delete shop
-        </button>
-      </section>
+          <Link href={`${base}/playground`} className={buttonClass("secondary")}>
+            Test the bot
+          </Link>
+        </Card>
+      ) : null}
     </div>
   );
 }

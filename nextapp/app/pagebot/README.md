@@ -475,6 +475,36 @@ Problems from the same review, in the API, the webhook and the background jobs. 
    * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
    * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
+### Dashboard redesign, phase 2: Home and setup checklist (2026-12-31)
+
+* **Home is the first screen of a shop** (`/pagebot/<shopId>`). Settings moved to `/pagebot/<shopId>/settings`. Home answers "what needs me now?":
+  * Problems that stop the bot come first: the Page's access was refused, or the bot is off (with a "Turn bot on" button).
+  * Today's numbers: orders, sales and chats since midnight in Bangladesh. Test orders and cancelled orders are left out.
+  * "Needs your reply": chats the bot passed to the owner or couldn't answer. Each one opens straight into the chat (`/inbox?c=<id>`).
+  * "New orders to confirm": pending Messenger orders.
+  * "Stock to refill": sold-out and running-low products (3 or fewer left; turned-off products don't count).
+  * Each list shows at most 5, with a count and "See all". Home refreshes every 30 s while the tab is shown.
+* **Setup checklist** (on Home until the shop is ready). The next step is highlighted with its button:
+  1. Tell the bot about your shop (business info of 40+ characters).
+  2. Add products.
+  3. Try the bot in the playground.
+  4. Connect the Facebook Page.
+  5. Turn the bot on.
+  * The checklist hides once steps 1–4 are done. After that, the "bot is off" notice covers step 5, so an owner who turns the bot off on purpose doesn't get the checklist back.
+  * "Tried the bot" is recorded the first time the playground is used (`playgroundUsedAt`). Older shops count as tried if they have a playground test order.
+* **Menu counts.** Inbox and Orders show red numbers (chats that need the owner, orders to confirm), refreshed on every page change and every 30 s.
+  * The menu now starts with Home.
+  * The phone tab bar is Home, Inbox, Orders, Products, Settings. Test the bot moved to Home and the laptop sidebar, because phones fit 5 tabs.
+* **One shop, no detour.** An owner with a single shop goes straight into it from `/pagebot`. "All shops" (`/pagebot?all=1`) still shows the list. After connecting a Page through Facebook's login, the owner lands on Home, where the checklist shows the next step.
+* **API: `GET /shops/:shopId/summary`** (`services/pagebot/shopSummary.ts`). Returns:
+  * `counts` (needsYou, pendingOrders)
+  * `needsYou` and `pendingOrders` (up to 5 each)
+  * `today` (orders, sales, chats)
+  * `stock` (outCount, lowCount, out, low)
+  * `setup` (businessInfo, products, pageConnected, tested, botOn)
+
+  Tests: "dashboard Home summary" in `pagebot.test.ts`.
+
 ### Dashboard redesign, phase 1: frame and building blocks (2026-12-31)
 
 The dashboard is being redesigned for its real users: shop owners on phones, often on slow mobile data. The plan, in order:
@@ -488,7 +518,7 @@ What phase 1 changed:
 * **PageBot's own frame.**
   * The site's black header and footer are hidden on `/pagebot` (`components/navigation/SiteChrome.tsx`; other apps keep them).
   * Laptops: a sidebar with the shop, its bot and Page status, the sections, and All shops, All apps and Log out at the bottom.
-  * Phones: a slim top bar (shop name, bot status, account menu) and a bottom tab bar: Inbox, Orders, Products, Test, Settings. The sections are ordered by daily use. The ☰ Menu from group F is gone.
+  * Phones: a slim top bar (shop name, bot status, account menu) and a bottom tab bar: Inbox, Orders, Products, Test, Settings. The sections are ordered by daily use. The ☰ Menu from group F is gone. (Phase 2 put Home first and moved Test to Home.)
 * **Shared building blocks** in `components/pagebot/ui/`.
   * `askConfirm()`: one dialog for every yes/no question instead of the browser's `confirm()`. It's a bottom sheet on phones, with a red button for things that can't be undone, and focus starts on Cancel. `showLink()` replaces `prompt()`.
   * `toast()`: short messages that go away by themselves ("Business details saved", "Order #12 marked shipped"). Errors still stay on the page, next to what failed.

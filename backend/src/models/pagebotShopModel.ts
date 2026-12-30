@@ -30,6 +30,8 @@ export interface IPagebotShop extends Document {
   /** Set when another shop took this shop's Page over (its token here had stopped working). */
   fbPageLostAt?: Date;
   fbPageLostReason?: string;
+  /** First time the owner tried the bot in the Test Playground (a step of the setup checklist). */
+  playgroundUsedAt?: Date;
   /**
    * The Pages offered by the last "Connect with Facebook" login, waiting for the owner to pick one
    * (Page tokens encrypted). Kept for 15 minutes; never returned by the API.
@@ -74,6 +76,7 @@ const pagebotShopSchema = new Schema<IPagebotShop>(
     fbTokenErrorAt: { type: Date },
     fbPageLostAt: { type: Date },
     fbPageLostReason: { type: String },
+    playgroundUsedAt: { type: Date },
     fbLoginPages: { type: [Schema.Types.Mixed], select: false, default: undefined },
     fbLoginPagesAt: { type: Date, select: false, index: { sparse: true } },
     fbLoginUserId: { type: String, select: false, index: { sparse: true } },

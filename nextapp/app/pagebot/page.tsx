@@ -18,11 +18,21 @@ export default function PagebotShops() {
   const [creating, setCreating] = useState(false);
   const [creatingDemo, setCreatingDemo] = useState(false);
   const [error, setError] = useState("");
+  // Going straight into the only shop: say so instead of showing the list for a moment
+  const [opening, setOpening] = useState(false);
 
   useEffect(() => {
     apiClient
       .get("/api/pagebot/shops")
-      .then((res) => setShops(res.data || []))
+      .then((res) => {
+        const list: Shop[] = res.data || [];
+        // Most owners have one shop: go straight into it (the "All shops" link adds ?all=1 to stay here)
+        if (list.length === 1 && !new URLSearchParams(window.location.search).has("all")) {
+          setOpening(true);
+          router.replace(`/pagebot/${list[0]._id}`);
+        }
+        setShops(list);
+      })
       .catch((e) => setError(errorMessage(e)))
       .finally(() => setLoading(false));
   }, []);
@@ -63,6 +73,8 @@ export default function PagebotShops() {
       setCreatingDemo(false);
     }
   };
+
+  if (opening) return <Skeleton rows={3} className="h-20" />;
 
   return (
     <div className="max-w-3xl">

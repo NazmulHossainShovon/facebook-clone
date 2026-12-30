@@ -83,6 +83,7 @@ import { PAGE_IN_ANOTHER_SHOP } from "../routers/pagebotRouter";
 import { SWEEP_AFTER_MS, sweepDeletedShops } from "../services/pagebot/shopCleanup";
 import { PagebotShopDeletion } from "../models/pagebotShopDeletionModel";
 import { mapLimit } from "../services/pagebot/catalogSheets";
+import { LOW_STOCK, dhakaDayStart } from "../services/pagebot/shopSummary";
 
 const mockedGraph = graph as jest.Mocked<typeof graph>;
 const mockedAi = ai as jest.Mocked<typeof ai>;
@@ -3534,5 +3535,67 @@ describe("group F: dashboard safety on the server", () => {
     expect((await PagebotShop.findById(shop._id))!.name).toBe("Tabs Shop");
     // Saving again with the newest values works
     expect((await patch({ botEnabled: true, previous: { botEnabled: false } })).status).toBe(200);
+  });
+});
+
+describe("dashboard Home summary", () => {
+  const auth = () => ({ Authorization: `Bearer ${generateToken(owner)}` });
+  afterEach(() => mockedAi.generateReply.mockReset());
+
+  it("counts Bangladesh's day from midnight UTC+6", () => {
+    // 2026-12-31 20:30 UTC is already 1 January 02:30 in Dhaka
+    expect(dhakaDayStart(Date.UTC(2026, 11, 31, 20, 30)).toISOString()).toBe("2026-12-31T18:00:00.000Z");
+    expect(dhakaDayStart(Date.UTC(2026, 11, 31, 10, 0)).toISOString()).toBe("2026-12-30T18:00:00.000Z");
+  });
+
+  it("shows what needs the owner, today's real orders, stock to refill and setup progress", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Home Shop", botEnabled: true });
+    const summary = async () => (await request(app).get(`/api/pagebot/shops/${shop._id}/summary`).set(auth())).body;
+
+    const empty = await summary();
+    expect(empty.setup).toEqual({ businessInfo: false, products: 0, pageConnected: false, tested: false, botOn: false });
+    expect(empty.counts).toEqual({ needsYou: 0, pendingOrders: 0 });
+
+    await PagebotConversation.create([
+      { shopId: shop._id, psid: "h-1", needsHuman: true, handoffReason: "wants a discount" },
+      { shopId: shop._id, psid: "h-2", aiFailed: true },
+      { shopId: shop._id, psid: "h-3" },
+    ]);
+    const item = { productId: new mongoose.Types.ObjectId(), name: "Cap", quantity: 1, unitPrice: 100 };
+    const order = (code: string, source: string, status: string) =>
+      ({ shopId: shop._id, code, source, status, items: [item], subtotal: 100, deliveryCharge: 60, total: 160 });
+    await PagebotOrder.create([
+      order("H1", "messenger", "pending"),
+      order("H2", "messenger", "confirmed"),
+      order("H3", "messenger", "cancelled"),
+      order("H4", "playground", "pending"), // a test order: left out
+    ]);
+    await PagebotProduct.create([
+      { shopId: shop._id, name: "Low", price: 100, stock: LOW_STOCK },
+      { shopId: shop._id, name: "Out", price: 100, stock: 0 },
+      { shopId: shop._id, name: "Plenty", price: 100, stock: 50 },
+      { shopId: shop._id, name: "Off", price: 100, stock: 0, active: false }, // turned off: not "sold out"
+    ]);
+
+    const full = await summary();
+    expect(full.counts).toEqual({ needsYou: 2, pendingOrders: 1 });
+    expect(full.needsYou.map((c: any) => c.psid).sort()).toEqual(["h-1", "h-2"]);
+    expect(full.pendingOrders.map((o: any) => o.code)).toEqual(["H1"]);
+    expect(full.today).toEqual({ orders: 2, sales: 320, chats: 3 });
+    expect(full.stock).toMatchObject({ outCount: 1, lowCount: 1 });
+    expect(full.stock.out[0].name).toBe("Out");
+    expect(full.setup.products).toBe(3);
+  });
+
+  it("marks the shop tested after its first playground chat", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Tested Shop" });
+    mockedAi.generateReply.mockResolvedValue({ reply: "Hi!", handoff: false });
+    await request(app).post(`/api/pagebot/shops/${shop._id}/playground`).set(auth()).send({ history: [{ role: "customer", text: "hi" }] });
+    const first = (await PagebotShop.findById(shop._id))!.playgroundUsedAt;
+    expect(first).toBeTruthy();
+    await request(app).post(`/api/pagebot/shops/${shop._id}/playground`).set(auth()).send({ history: [{ role: "customer", text: "hi" }] });
+    expect((await PagebotShop.findById(shop._id))!.playgroundUsedAt!.getTime()).toBe(first!.getTime());
+    const res = await request(app).get(`/api/pagebot/shops/${shop._id}/summary`).set(auth());
+    expect(res.body.setup.tested).toBe(true);
   });
 });
