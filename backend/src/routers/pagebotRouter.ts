@@ -305,6 +305,18 @@ const shopFields = z.object({
   maxQuantityPerItem: z.number().int().min(1).max(1000),
 });
 
+/** Shop fields as the dashboard names them, for messages. */
+const SHOP_FIELD_NAMES: Record<string, string> = {
+  name: "shop name",
+  businessInfo: "business information",
+  tone: "how the bot should talk",
+  deliveryChargeInsideDhaka: "delivery charge inside Dhaka",
+  deliveryChargeOutsideDhaka: "delivery charge outside Dhaka",
+  deliveryTimeInfo: "delivery time",
+  botEnabled: "bot on/off",
+  maxQuantityPerItem: "most pieces per order",
+};
+
 shops.get(
   "/",
   asyncHandler(async (req, res) => {
@@ -342,8 +354,21 @@ shops.patch(
   "/:shopId",
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
-    const body = parse(shopFields.partial(), req.body, res);
-    if (!body) return;
+    const parsed = parse(shopFields.partial().extend({ previous: shopFields.partial().optional() }), req.body, res);
+    if (!parsed) return;
+    const { previous, ...body } = parsed;
+    // The dashboard sends what the changed fields were when it loaded them. If one changed since (another
+    // tab or device), nothing is saved: the owner sees the newest values and decides.
+    const changedMeanwhile = Object.entries(previous ?? {}).filter(
+      ([key, value]) => JSON.stringify((req.shop as any)[key] ?? null) !== JSON.stringify(value ?? null)
+    );
+    if (changedMeanwhile.length) {
+      res.status(409).json({
+        message: `It was changed on another tab or device meanwhile (${changedMeanwhile.map(([k]) => SHOP_FIELD_NAMES[k] ?? k).join(", ")}). The newest values are shown now: check them and save again to keep yours.`,
+        shop: req.shop,
+      });
+      return;
+    }
     req.shop!.set(body);
     await req.shop!.save();
     res.json(req.shop);
@@ -932,6 +957,12 @@ shops.patch(
       res.status(400).json({ message: "Only a shipped or delivered order can be marked returned. Cancel it instead." });
       return;
     }
+    // Orders only move forward: the customer was already told "shipped", so it can't become "pending" again
+    const forwardFrom = statusesBefore(body.status);
+    if (forwardFrom && !forwardFrom.includes(order.status)) {
+      res.status(400).json({ message: `A ${order.status} order can't go back to ${body.status}.` });
+      return;
+    }
     // One database step each, so a change can't race with a cancel (e.g. by the customer via the bot)
     const updated =
       body.status === "cancelled"
@@ -939,7 +970,8 @@ shops.patch(
         : body.status === "returned"
           ? await returnOrder(req.shop!._id, order._id)
           : await PagebotOrder.findOneAndUpdate(
-              { _id: order._id, shopId: req.shop!._id, status: { $nin: FINAL_ORDER_STATUSES } },
+              // Only from an earlier status: a change made meanwhile (another tab, the bot) is not undone
+              { _id: order._id, shopId: req.shop!._id, status: { $in: forwardFrom ?? [] } },
               { status: body.status },
               { new: true }
             );
@@ -957,6 +989,14 @@ shops.patch(
     res.json((await withPhoneHistory(req.shop!._id, [updated]))[0]);
   })
 );
+
+/** The usual path of an order. Cancelled and returned are side exits, checked on their own. */
+export const ORDER_PATH = ["pending", "confirmed", "shipped", "delivered"] as const;
+/** The statuses an order can move to `status` from (earlier on the path), or null for a side exit. */
+function statusesBefore(status: string): string[] | null {
+  const i = (ORDER_PATH as readonly string[]).indexOf(status);
+  return i < 0 ? null : ORDER_PATH.slice(0, i);
+}
 
 // --- Playground: talk to the bot without Facebook ---------------------------------------------
 

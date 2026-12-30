@@ -3489,3 +3489,50 @@ describe("group E: backend API edge cases", () => {
     expect(most).toBe(4);
   });
 });
+
+describe("group F: dashboard safety on the server", () => {
+  const auth = () => ({ Authorization: `Bearer ${generateToken(owner)}` });
+
+  it("F1: orders only move forward, and a status changed meanwhile isn't undone", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Forward Shop" });
+    const order = await PagebotOrder.create({
+      shopId: shop._id,
+      code: "F1001",
+      source: "playground",
+      items: [{ productId: new mongoose.Types.ObjectId(), name: "Cap", quantity: 1, unitPrice: 100 }],
+      subtotal: 100,
+      deliveryCharge: 60,
+      total: 160,
+    });
+    const setStatus = (status: string) =>
+      request(app).patch(`/api/pagebot/shops/${shop._id}/orders/${order._id}`).set(auth()).send({ status });
+    expect((await setStatus("shipped")).status).toBe(200); // skipping ahead is fine
+    const back = await setStatus("pending");
+    expect(back.status).toBe(400);
+    expect(back.body.message).toMatch(/can't go back/);
+    expect((await setStatus("confirmed")).status).toBe(400);
+    expect((await setStatus("delivered")).status).toBe(200);
+    expect((await PagebotOrder.findById(order._id))!.status).toBe("delivered");
+  });
+
+  it("F2: a shop save only changes what was sent, and refuses when a field changed elsewhere", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Tabs Shop", botEnabled: true, tone: "friendly" });
+    const patch = (body: object) => request(app).patch(`/api/pagebot/shops/${shop._id}`).set(auth()).send(body);
+
+    // Phone: the owner turns the bot off
+    expect((await patch({ botEnabled: false, previous: { botEnabled: true } })).status).toBe(200);
+    // Old laptop tab: fixes the tone only, so the bot stays off
+    const tone = await patch({ tone: "polite", previous: { tone: "friendly" } });
+    expect(tone.status).toBe(200);
+    expect(tone.body).toMatchObject({ botEnabled: false, tone: "polite" });
+
+    // The same old tab also tries to turn the bot on: it was changed meanwhile, so nothing is saved
+    const stale = await patch({ botEnabled: true, name: "Renamed", previous: { botEnabled: true, name: "Tabs Shop" } });
+    expect(stale.status).toBe(409);
+    expect(stale.body.message).toMatch(/bot on\/off/);
+    expect(stale.body.shop.botEnabled).toBe(false);
+    expect((await PagebotShop.findById(shop._id))!.name).toBe("Tabs Shop");
+    // Saving again with the newest values works
+    expect((await patch({ botEnabled: true, previous: { botEnabled: false } })).status).toBe(200);
+  });
+});

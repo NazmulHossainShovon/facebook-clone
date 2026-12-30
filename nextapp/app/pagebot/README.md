@@ -475,6 +475,37 @@ Problems from the same review, in the API, the webhook and the background jobs. 
    * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
    * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
+### Dashboard fixes, group F (2026-12-31)
+
+Dashboard problems from the same review (the Test Playground was left out on purpose). Server tests: "group F" in `pagebot.test.ts`.
+
+1. **Order status changes ask first and only go forward.**
+   * Every status button asks before changing anything. For Messenger orders the question says the customer gets a message right away.
+   * Orders move only forward on pending → confirmed → shipped → delivered (skipping ahead is fine), plus cancelled or returned.
+   * The server refuses a backward move, and its update only applies from an earlier status, so a change made meanwhile isn't undone.
+   * Buttons are bigger and spaced out for phones. Cancel and returned are red.
+   * Several orders can be saved at once. When an order changed meanwhile, the list reloads to show it as it is.
+2. **Shop settings send only what changed.**
+   * Save sends just the changed fields, with their values from when the page loaded (`previous`).
+   * If one of those fields changed since (another tab or device), the server saves nothing and answers 409 with the newest values. The page shows them, keeps the owner's typing, and a second Save keeps the owner's values. So an old tab can't turn the bot back on.
+   * The form is locked while saving, so typing on slow data isn't overwritten.
+3. **Unsaved work is guarded** (`components/pagebot/unsaved.ts`).
+   * Sidebar links ask before leaving unsaved shop settings or a half-filled product form. Closing or reloading the tab asks too. The browser's own back button doesn't.
+   * A half-typed Inbox reply is kept per chat for the tab (sessionStorage), so opening another chat or page doesn't lose it.
+   * Opening another product, or Cancel, asks before throwing away the form.
+4. **Lighter Inbox refresh.**
+   * A refresh isn't started while the last one is still running, and none run while the tab is hidden (it catches up when the owner comes back).
+   * A refresh that started before a Pause/Resume click is thrown away, so the button no longer flips back.
+5. **Product photos.**
+   * Photos are shrunk in the browser to 1600 px JPEG before upload (`shrinkImage.ts`), with the upload percentage shown. Photos over 10 MB after shrinking are refused.
+   * Save waits for the upload. A photo that finishes after another product was opened is dropped with a message, never added to the wrong product.
+6. **Smaller ones.**
+   * Inbox: when the connection drops while sending, the chat is checked first. If the reply arrived, the box is cleared; if not, the owner is told to check before sending again, so it isn't sent twice.
+   * Inbox and Orders: a failed refresh shows a yellow note that goes away when a refresh works. Refreshing stops if the shop was deleted or the login ended.
+   * Phones: the sidebar folds into a ☰ Menu button, and the Inbox fits the screen below it, with the reply box on screen. The Inbox height also counts the site header above PageBot now (it ran past the bottom on phones and laptops).
+   * Screen readers: form labels are linked to their fields, and icon-only buttons and fields have names.
+   * "Copy Messenger link" shows the link to copy by hand when copying is blocked.
+
 ### Why the AI does not retype the order on "confirm"
 
 First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).

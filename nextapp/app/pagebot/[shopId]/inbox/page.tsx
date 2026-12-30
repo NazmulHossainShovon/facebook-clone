@@ -8,6 +8,28 @@ import { PAGE_SIZES, cursorOf, mergeById } from "components/pagebot/paging";
 
 const POLL_MS = 5000;
 
+// A half-typed reply is kept per chat (in this tab), so opening another chat or another page doesn't lose it
+const draftKey = (shopId: string, conversationId: string) => `pagebot:draft:${shopId}:${conversationId}`;
+function readDraft(shopId: string, conversationId: string | null): string {
+  if (!conversationId) return "";
+  try {
+    return sessionStorage.getItem(draftKey(shopId, conversationId)) || "";
+  } catch {
+    return "";
+  }
+}
+function writeDraft(shopId: string, conversationId: string, text: string): void {
+  try {
+    if (text) sessionStorage.setItem(draftKey(shopId, conversationId), text);
+    else sessionStorage.removeItem(draftKey(shopId, conversationId));
+  } catch {
+    // storage full or blocked: the draft just isn't kept
+  }
+}
+
+/** The server said this shop is gone or the login ended: refreshing again won't help. */
+const stopsRefreshing = (error: any) => [401, 403, 404].includes(error?.response?.status);
+
 // The server gives private media fresh links (valid 1 hour) on every refresh. A new link makes a playing voice
 // message or video start again, so a link is kept for 30 minutes and only then swapped for a newer one.
 const KEEP_LINK_MS = 30 * 60 * 1000;
@@ -101,41 +123,65 @@ export default function Inbox() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [reply, setReply] = useState("");
   const [sending, setSending] = useState(false);
+  // An error from something the owner did stays until the next action; a failed refresh goes away when one works
   const [error, setError] = useState("");
+  const [refreshError, setRefreshError] = useState("");
+  const [stopped, setStopped] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  // A refresh still on its way isn't started again (slow mobile data)
+  const loadingChats = useRef(false);
+  const loadingChat = useRef(false);
+  // Counts the owner's pause/resume clicks: a list refresh that started before one is thrown away, so it
+  // can't flip the button back for a few seconds
+  const chatChanges = useRef(0);
   // The chat on screen right now: an answer for a chat the owner already left is thrown away
   const selectedRef = useRef<string | null>(null);
   const keptLinks = useRef(new Map<string, KeptLink>());
 
   const selected = conversations.find((c) => c._id === selectedId) || null;
 
-  const loadConversations = useCallback(
-    () =>
-      apiClient
-        .get(`/api/pagebot/shops/${shopId}/conversations`)
-        .then((res) => {
-          const page: Conversation[] = res.data || [];
-          setConversations((shown) => mergeById(shown, page, "lastMessageAt", "newest-first"));
-          setMoreConversations((more) => more || page.length >= PAGE_SIZES.conversations);
-        })
-        .catch((e) => setError(errorMessage(e))),
-    [shopId]
-  );
+  const refreshFailed = useCallback((e: any) => {
+    setRefreshError(errorMessage(e));
+    if (stopsRefreshing(e)) setStopped(true);
+  }, []);
+
+  const loadConversations = useCallback(async () => {
+    if (loadingChats.current) return;
+    loadingChats.current = true;
+    const startedAt = chatChanges.current;
+    try {
+      const res = await apiClient.get(`/api/pagebot/shops/${shopId}/conversations`);
+      if (chatChanges.current !== startedAt) return;
+      const page: Conversation[] = res.data || [];
+      setConversations((shown) => mergeById(shown, page, "lastMessageAt", "newest-first"));
+      setMoreConversations((more) => more || page.length >= PAGE_SIZES.conversations);
+      setRefreshError("");
+    } catch (e) {
+      refreshFailed(e);
+    } finally {
+      loadingChats.current = false;
+    }
+  }, [shopId, refreshFailed]);
 
   const loadMessages = useCallback(
-    (id: string) =>
-      apiClient
-        .get(`/api/pagebot/shops/${shopId}/conversations/${id}/messages`)
-        .then((res) => {
-          if (selectedRef.current !== id) return;
-          const page = keepLinks(res.data || [], keptLinks.current);
-          setMessages((shown) => mergeById(shown, page, "createdAt", "oldest-first"));
-          setOlderMessages((older) => older || page.length >= PAGE_SIZES.messages);
-        })
-        .catch((e) => {
-          if (selectedRef.current === id) setError(errorMessage(e));
-        }),
-    [shopId]
+    async (id: string, force = false) => {
+      if (loadingChat.current && !force) return;
+      loadingChat.current = true;
+      try {
+        const res = await apiClient.get(`/api/pagebot/shops/${shopId}/conversations/${id}/messages`);
+        if (selectedRef.current !== id) return;
+        const page = keepLinks(res.data || [], keptLinks.current);
+        setMessages((shown) => mergeById(shown, page, "createdAt", "oldest-first"));
+        setOlderMessages((older) => older || page.length >= PAGE_SIZES.messages);
+        setRefreshError("");
+        return page;
+      } catch (e) {
+        if (selectedRef.current === id) refreshFailed(e);
+      } finally {
+        loadingChat.current = false;
+      }
+    },
+    [shopId, refreshFailed]
   );
 
   const loadMoreConversations = async () => {
@@ -183,22 +229,35 @@ export default function Inbox() {
     setSelectedId(id);
     setMessages([]);
     setOlderMessages(false);
-    setReply("");
+    setReply(readDraft(shopId, id));
     setError("");
   };
 
-  // Simple polling: good enough for the MVP (a socket can replace it later)
+  const typeReply = (text: string) => {
+    setReply(text);
+    if (selectedRef.current) writeDraft(shopId, selectedRef.current, text);
+  };
+
+  // Simple polling: good enough for the MVP (a socket can replace it later). Not while the tab is hidden
+  // (it catches up as soon as the owner comes back), and not after the shop was deleted or the login ended.
   useEffect(() => {
-    loadConversations();
-    const timer = setInterval(() => {
+    if (stopped) return;
+    const refresh = () => {
+      if (document.hidden) return;
       loadConversations();
       if (selectedId) loadMessages(selectedId);
-    }, POLL_MS);
-    return () => clearInterval(timer);
-  }, [loadConversations, loadMessages, selectedId]);
+    };
+    loadConversations();
+    const timer = setInterval(refresh, POLL_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [loadConversations, loadMessages, selectedId, stopped]);
 
   useEffect(() => {
-    if (selectedId) loadMessages(selectedId);
+    if (selectedId) loadMessages(selectedId, true);
   }, [selectedId, loadMessages]);
 
   // Scroll down for a new message, but not when older messages are added at the top
@@ -207,41 +266,68 @@ export default function Inbox() {
     bottomRef.current?.scrollIntoView({ block: "end" });
   }, [newestId]);
 
+  const [pausing, setPausing] = useState(false);
   const setPaused = async (botPaused: boolean) => {
     if (!selected) return;
+    chatChanges.current += 1;
+    setPausing(true);
     try {
       const res = await apiClient.patch(`/api/pagebot/shops/${shopId}/conversations/${selected._id}`, { botPaused });
+      chatChanges.current += 1;
       setConversations((list) => list.map((c) => (c._id === selected._id ? res.data : c)));
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setPausing(false);
     }
   };
 
   const send = async (e: FormEvent) => {
     e.preventDefault();
     if (!selected || !reply.trim()) return;
+    const id = selected._id;
+    const text = reply.trim();
+    const sent = () => {
+      writeDraft(shopId, id, "");
+      if (selectedRef.current === id) setReply("");
+    };
     setSending(true);
     setError("");
     try {
-      const id = selected._id;
-      await apiClient.post(`/api/pagebot/shops/${shopId}/conversations/${id}/reply`, { text: reply.trim() });
-      if (selectedRef.current === id) setReply("");
-      await Promise.all([loadMessages(selected._id), loadConversations()]);
-    } catch (err) {
-      setError(errorMessage(err));
+      await apiClient.post(`/api/pagebot/shops/${shopId}/conversations/${id}/reply`, { text });
+      sent();
+      await Promise.all([loadMessages(id, true), loadConversations()]);
+    } catch (err: any) {
+      if (err?.response) {
+        setError(errorMessage(err));
+      } else {
+        // No answer (the connection dropped): the reply may still have reached the customer. Look before
+        // letting the owner press Send again, so they don't send it twice.
+        const latest = await loadMessages(id, true);
+        const last = latest?.filter((m) => m.role === "owner").pop();
+        if (last && last.text.trim() === text) sent();
+        else setError("The connection dropped, so it's not clear the reply was sent. Check the chat above before sending it again.");
+      }
     } finally {
       setSending(false);
     }
   };
 
   return (
-    <div className="flex h-[calc(100dvh-2rem)] min-h-[28rem] flex-col md:h-[calc(100vh-3rem)]">
+    // Phones: the full screen minus the site header, the PageBot bar and the padding (about 9rem), so the
+    // reply box is on screen
+    <div className="flex h-[calc(100dvh-9rem)] min-h-[24rem] flex-col md:h-[calc(100vh-6.5rem)]">
       <h1 className="mb-1 text-2xl font-bold">Inbox</h1>
       <p className={`mb-3 text-sm text-gray-600 ${selectedId ? "hidden md:block" : ""}`}>
         Messenger conversations the bot has handled. Replying here, or from the Page inbox on Facebook, pauses the bot
         for that customer until you resume it.
       </p>
       {error ? <div className="mb-3 rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
+      {refreshError && !error ? (
+        <div className="mb-3 rounded bg-amber-50 p-3 text-sm text-amber-800">
+          {stopped ? `Stopped refreshing: ${refreshError}. Reload the page.` : `Couldn't refresh (${refreshError}). Trying again…`}
+        </div>
+      ) : null}
 
       <div className="flex min-h-0 flex-1 overflow-hidden rounded border">
         {/* On a phone only one side shows: the list, or the open chat with a Back button */}
@@ -326,16 +412,16 @@ export default function Inbox() {
                 {selected.botPaused ? (
                   <div className="flex flex-none gap-2">
                     {selected.autoResumeAt && !selected.botStoppedOffTopic ? (
-                      <button className={secondaryButton} onClick={() => setPaused(true)}>
+                      <button className={secondaryButton} onClick={() => setPaused(true)} disabled={pausing}>
                         Pause bot
                       </button>
                     ) : null}
-                    <button className={primaryButton} onClick={() => setPaused(false)}>
+                    <button className={primaryButton} onClick={() => setPaused(false)} disabled={pausing}>
                       Resume bot
                     </button>
                   </div>
                 ) : (
-                  <button className={secondaryButton} onClick={() => setPaused(true)}>
+                  <button className={secondaryButton} onClick={() => setPaused(true)} disabled={pausing}>
                     Pause bot (I&apos;ll handle it)
                   </button>
                 )}
@@ -384,7 +470,13 @@ export default function Inbox() {
               </div>
 
               <form onSubmit={send} className="flex gap-2 border-t p-2 md:p-3">
-                <input className={inputClass} value={reply} onChange={(e) => setReply(e.target.value)} placeholder="Reply as the shop…" />
+                <input
+                  className={inputClass}
+                  value={reply}
+                  onChange={(e) => typeReply(e.target.value)}
+                  placeholder="Reply as the shop…"
+                  aria-label="Reply to the customer"
+                />
                 <button className={primaryButton} disabled={sending || !reply.trim()}>
                   {sending ? "Sending…" : "Send"}
                 </button>

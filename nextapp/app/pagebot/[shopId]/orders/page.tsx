@@ -15,14 +15,27 @@ const statusStyle: Record<OrderStatus, string> = {
   cancelled: "bg-gray-200 text-gray-600",
 };
 
-/** Statuses the owner can move an order to from where it is now. */
+/** The usual path of an order; cancelled and returned are side exits. */
+const ORDER_PATH: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered"];
+/** Statuses the bot tells the customer about on Messenger. */
+const TOLD_TO_CUSTOMER: OrderStatus[] = ["confirmed", "shipped", "delivered"];
+
+/** Statuses the owner can move an order to from where it is now: only forward on the path. */
 function nextStatuses(o: Order): OrderStatus[] {
   if (o.status === "cancelled" || o.status === "returned") return [];
   const leftTheShop = o.status === "shipped" || o.status === "delivered";
+  const forward = ORDER_PATH.slice(ORDER_PATH.indexOf(o.status) + 1);
   // Once shipped, an order is not cancelled (its stock would come back while the item is away): it is returned
-  return ORDER_STATUSES.filter(
-    (s) => s !== o.status && (s !== "returned" || leftTheShop) && (s !== "cancelled" || !leftTheShop)
-  );
+  return [...forward, leftTheShop ? "returned" : "cancelled"];
+}
+
+/** The question asked before a status change. Every change asks: a mis-tap can't be taken back. */
+function confirmText(o: Order, status: OrderStatus): string {
+  if (status === "cancelled") return `Cancel order #${o.code}? Its stock goes back to the products.`;
+  if (status === "returned")
+    return `Mark order #${o.code} as returned (the customer refused it or sent it back)? Its stock goes back to the products.`;
+  const told = o.source === "messenger" && TOLD_TO_CUSTOMER.includes(status);
+  return `Mark order #${o.code} ${status}?${told ? " The customer gets a Messenger message about it right away." : ""} This can't be undone.`;
 }
 
 /** Earlier orders from this phone number: a quick hint for spotting fake orders. */
@@ -54,13 +67,17 @@ export default function Orders() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<OrderStatus | "all">("all");
+  // An error from a status change stays until the next one; a failed refresh goes away when one works
   const [error, setError] = useState("");
+  const [refreshError, setRefreshError] = useState("");
+  const [stopped, setStopped] = useState(false);
   const [more, setMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   // Counts the owner's status changes. A refresh that started before a change is thrown away when it comes back,
   // so it can't put back the old status on screen.
   const changes = useRef(0);
-  const [busy, setBusy] = useState<string | null>(null);
+  // Orders being saved now (several can save at once)
+  const [busy, setBusy] = useState<Set<string>>(new Set());
 
   const load = () => {
     const startedAt = changes.current;
@@ -71,17 +88,31 @@ export default function Orders() {
         const page: Order[] = res.data || [];
         setOrders((shownOrders) => mergeById(shownOrders, page, "createdAt", "newest-first"));
         setMore((m) => m || page.length >= PAGE_SIZES.orders);
+        setRefreshError("");
       })
-      .catch((e) => setError(errorMessage(e)))
+      .catch((e) => {
+        setRefreshError(errorMessage(e));
+        // The shop was deleted or the login ended: refreshing again won't help
+        if ([401, 403, 404].includes(e?.response?.status)) setStopped(true);
+      })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
+    if (stopped) return;
     load();
-    const timer = setInterval(load, 15000);
-    return () => clearInterval(timer);
+    // Not while the tab is hidden: it catches up when the owner comes back
+    const refresh = () => {
+      if (!document.hidden) load();
+    };
+    const timer = setInterval(refresh, 15000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shopId]);
+  }, [shopId, stopped]);
 
   const loadMore = async () => {
     const last = orders[orders.length - 1];
@@ -106,23 +137,27 @@ export default function Orders() {
   };
 
   const setStatus = async (order: Order, status: OrderStatus) => {
-    if (status === "cancelled" && !confirm(`Cancel order ${order.code}? Its stock goes back to the products.`)) return;
-    if (
-      status === "returned" &&
-      !confirm(`Mark order ${order.code} as returned (the customer refused it or sent it back)? Its stock goes back to the products.`)
-    )
-      return;
+    if (!confirm(confirmText(order, status))) return;
     changes.current += 1;
-    setBusy(order._id);
+    setBusy((b) => new Set(b).add(order._id));
     setError("");
     try {
       const res = await apiClient.patch(`/api/pagebot/shops/${shopId}/orders/${order._id}`, { status });
       changes.current += 1;
       setOrders((list) => list.map((o) => (o._id === order._id ? { ...res.data, phoneHistory: o.phoneHistory } : o)));
-    } catch (err) {
+    } catch (err: any) {
       setError(errorMessage(err));
+      // The order changed meanwhile (the customer cancelled, another tab): show it as it is now
+      if (err?.response?.status === 409 || err?.response?.status === 400) {
+        changes.current += 1;
+        void load();
+      }
     } finally {
-      setBusy(null);
+      setBusy((b) => {
+        const left = new Set(b);
+        left.delete(order._id);
+        return left;
+      });
     }
   };
 
@@ -135,7 +170,7 @@ export default function Orders() {
           <h1 className="text-2xl font-bold">Orders</h1>
           <p className="text-sm text-gray-600">Orders the bot took on Messenger (and test orders from the playground).</p>
         </div>
-        <select className="rounded border px-2 py-1 text-sm" value={filter} onChange={(e) => setFilter(e.target.value as OrderStatus | "all")}>
+        <select aria-label="Show orders with status" className="rounded border px-2 py-1 text-sm" value={filter} onChange={(e) => setFilter(e.target.value as OrderStatus | "all")}>
           <option value="all">All statuses</option>
           {ORDER_STATUSES.map((s) => (
             <option key={s} value={s}>
@@ -146,6 +181,11 @@ export default function Orders() {
       </div>
 
       {error ? <div className="rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
+      {refreshError && !error ? (
+        <div className="rounded bg-amber-50 p-3 text-sm text-amber-800">
+          {stopped ? `Stopped refreshing: ${refreshError}. Reload the page.` : `Couldn't refresh (${refreshError}). Trying again…`}
+        </div>
+      ) : null}
       {loading ? <div className="text-sm text-gray-500">Loading…</div> : null}
       {!loading && !shown.length ? <div className="rounded border p-4 text-sm text-gray-600">No orders.</div> : null}
 
@@ -219,15 +259,17 @@ export default function Orders() {
             ) : null}
 
             {nextStatuses(o).length ? (
-              <div className="mt-3 flex flex-wrap gap-2">
+              <div className="mt-3 flex flex-wrap gap-3">
                 {nextStatuses(o).map((s) => (
                   <button
                     key={s}
-                    className="rounded border px-2 py-1 text-xs hover:bg-gray-50 disabled:opacity-50"
-                    disabled={busy === o._id}
+                    className={`min-h-10 rounded border px-4 py-2 text-sm hover:bg-gray-50 disabled:opacity-50 ${
+                      s === "cancelled" || s === "returned" ? "border-red-300 text-red-700" : ""
+                    }`}
+                    disabled={busy.has(o._id)}
                     onClick={() => setStatus(o, s)}
                   >
-                    Mark {s}
+                    {busy.has(o._id) ? "Saving…" : `Mark ${s}`}
                   </button>
                 ))}
               </div>

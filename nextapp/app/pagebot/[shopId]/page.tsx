@@ -1,7 +1,7 @@
 "use client";
 
 import { useParams, useRouter } from "next/navigation";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import apiClient from "../../lib/api-client";
 import {
   Shop,
@@ -11,6 +11,7 @@ import {
   primaryButton,
   secondaryButton,
 } from "components/pagebot/types";
+import { leaveWithoutWarning, setUnsaved, warnOnTabClose } from "components/pagebot/unsaved";
 
 function announce(shop: Shop) {
   window.dispatchEvent(new CustomEvent("pagebot:shop-updated", { detail: shop }));
@@ -29,15 +30,11 @@ export default function ShopSettings() {
   const [connecting, setConnecting] = useState(false);
   const [openingFacebook, setOpeningFacebook] = useState(false);
 
-  // Closing or reloading the tab with unsaved Business details asks first (not when we send the owner to Facebook)
-  const unsavedRef = useRef(false);
-  const leavingForFacebook = useRef(false);
+  // Leaving with unsaved Business details asks first: a sidebar link, closing or reloading the tab
+  // (not when we send the owner to Facebook, which saves first)
   useEffect(() => {
-    const warn = (e: BeforeUnloadEvent) => {
-      if (unsavedRef.current && !leavingForFacebook.current) e.preventDefault();
-    };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
+    warnOnTabClose();
+    return () => setUnsaved("shop-settings", false);
   }, []);
 
   useEffect(() => {
@@ -68,20 +65,36 @@ export default function ShopSettings() {
     botEnabled: f.botEnabled,
     maxQuantityPerItem: Math.min(1000, Math.max(1, Math.floor(Number(f.maxQuantityPerItem) || 10))),
   });
-  const unsaved = JSON.stringify(fieldsOf(form)) !== JSON.stringify(fieldsOf(shop));
-  unsavedRef.current = unsaved;
+  // Only the fields the owner changed are sent, with what they were when this page loaded them. A tab
+  // opened earlier then can't turn the bot back on or undo edits made meanwhile on another device.
+  const now = fieldsOf(form);
+  const before = fieldsOf(shop);
+  const changed = (Object.keys(now) as (keyof typeof now)[]).filter((k) => JSON.stringify(now[k]) !== JSON.stringify(before[k]));
+  const unsaved = changed.length > 0;
+  setUnsaved("shop-settings", unsaved);
 
   /** Saves the Business details. Returns false (with the error shown) when the server refused them. */
   const saveForm = async (): Promise<boolean> => {
+    if (!unsaved) return true;
     setSaving(true);
     setNotice(null);
     try {
-      const res = await apiClient.patch(`/api/pagebot/shops/${shopId}`, fieldsOf(form));
+      const res = await apiClient.patch(`/api/pagebot/shops/${shopId}`, {
+        ...Object.fromEntries(changed.map((k) => [k, now[k]])),
+        previous: Object.fromEntries(changed.map((k) => [k, before[k]])),
+      });
       setShop(res.data);
       setForm(res.data);
       announce(res.data);
       return true;
-    } catch (err) {
+    } catch (err: any) {
+      const fresh: Shop | undefined = err?.response?.status === 409 ? err.response.data?.shop : undefined;
+      if (fresh) {
+        // Changed elsewhere meanwhile: keep the owner's typing, but compare with the newest values now,
+        // so a second Save overwrites knowingly
+        setShop(fresh);
+        announce(fresh);
+      }
       setNotice({ kind: "error", text: `Business details not saved: ${errorMessage(err)}` });
       return false;
     } finally {
@@ -127,7 +140,7 @@ export default function ShopSettings() {
     try {
       const res = await apiClient.get(`/api/pagebot/shops/${shopId}/facebook/login`);
       sessionStorage.setItem("pagebot:fb-login-shop", shopId);
-      leavingForFacebook.current = true;
+      leaveWithoutWarning();
       window.location.href = res.data.url;
     } catch (err) {
       setNotice({ kind: "error", text: errorMessage(err) });
@@ -224,12 +237,13 @@ export default function ShopSettings() {
               For testing: paste the Page ID and a Page access token from your Meta app (see the README).
             </p>
             <div>
-              <label className={labelClass}>Page ID</label>
-              <input className={inputClass} value={pageId} onChange={(e) => setPageId(e.target.value)} placeholder="e.g. 102938475610293" />
+              <label htmlFor="page-id" className={labelClass}>Page ID</label>
+              <input id="page-id" className={inputClass} value={pageId} onChange={(e) => setPageId(e.target.value)} placeholder="e.g. 102938475610293" />
             </div>
             <div>
-              <label className={labelClass}>Page access token</label>
+              <label htmlFor="page-token" className={labelClass}>Page access token</label>
               <input
+                id="page-token"
                 className={inputClass}
                 type="password"
                 autoComplete="off"
@@ -254,7 +268,9 @@ export default function ShopSettings() {
       </section>
 
       {/* ---------------- Business info ---------------- */}
-      <form onSubmit={save} className="space-y-4 rounded border p-4">
+      <form onSubmit={save} className="rounded border p-4">
+        {/* Locked while saving, so typing on a slow connection isn't overwritten when the save comes back */}
+        <fieldset disabled={saving} className="space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-semibold">Business details</h2>
           <label className="flex items-center gap-2 text-sm">
@@ -264,13 +280,14 @@ export default function ShopSettings() {
         </div>
 
         <div>
-          <label className={labelClass}>Shop name</label>
-          <input className={inputClass} value={form.name} onChange={(e) => update("name", e.target.value)} />
+          <label htmlFor="shop-name" className={labelClass}>Shop name</label>
+          <input id="shop-name" className={inputClass} value={form.name} onChange={(e) => update("name", e.target.value)} />
         </div>
 
         <div>
-          <label className={labelClass}>Business information</label>
+          <label htmlFor="shop-info" className={labelClass}>Business information</label>
           <textarea
+            id="shop-info"
             className={`${inputClass} h-48`}
             value={form.businessInfo}
             onChange={(e) => update("businessInfo", e.target.value)}
@@ -285,8 +302,9 @@ export default function ShopSettings() {
 
         <div className="grid gap-4 md:grid-cols-2">
           <div>
-            <label className={labelClass}>Delivery charge inside Dhaka (৳)</label>
+            <label htmlFor="shop-inside" className={labelClass}>Delivery charge inside Dhaka (৳)</label>
             <input
+              id="shop-inside"
               className={inputClass}
               type="number"
               min={0}
@@ -295,8 +313,9 @@ export default function ShopSettings() {
             />
           </div>
           <div>
-            <label className={labelClass}>Delivery charge outside Dhaka (৳)</label>
+            <label htmlFor="shop-outside" className={labelClass}>Delivery charge outside Dhaka (৳)</label>
             <input
+              id="shop-outside"
               className={inputClass}
               type="number"
               min={0}
@@ -307,8 +326,9 @@ export default function ShopSettings() {
         </div>
 
         <div>
-          <label className={labelClass}>Delivery time</label>
+          <label htmlFor="shop-delivery-time" className={labelClass}>Delivery time</label>
           <input
+            id="shop-delivery-time"
             className={inputClass}
             value={form.deliveryTimeInfo}
             onChange={(e) => update("deliveryTimeInfo", e.target.value)}
@@ -317,8 +337,9 @@ export default function ShopSettings() {
         </div>
 
         <div>
-          <label className={labelClass}>Most pieces of one item per order</label>
+          <label htmlFor="shop-max-qty" className={labelClass}>Most pieces of one item per order</label>
           <input
+            id="shop-max-qty"
             className={`${inputClass} max-w-[10rem]`}
             type="number"
             min={1}
@@ -332,8 +353,8 @@ export default function ShopSettings() {
         </div>
 
         <div>
-          <label className={labelClass}>How the bot should talk</label>
-          <textarea className={`${inputClass} h-20`} value={form.tone} onChange={(e) => update("tone", e.target.value)} />
+          <label htmlFor="shop-tone" className={labelClass}>How the bot should talk</label>
+          <textarea id="shop-tone" className={`${inputClass} h-20`} value={form.tone} onChange={(e) => update("tone", e.target.value)} />
         </div>
 
         <div className="flex items-center gap-3">
@@ -342,6 +363,7 @@ export default function ShopSettings() {
           </button>
           {unsaved ? <span className="text-sm text-amber-700">You have unsaved changes.</span> : null}
         </div>
+        </fieldset>
       </form>
 
       <section className="rounded border border-red-200 p-4">

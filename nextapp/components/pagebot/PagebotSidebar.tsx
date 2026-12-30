@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import apiClient from "../../app/lib/api-client";
 import type { Shop } from "./types";
+import { okToLeave } from "./unsaved";
 
 function linkClass(isActive: boolean): string {
   return isActive
@@ -18,6 +19,14 @@ export default function PagebotSidebar() {
   // /pagebot/facebook-callback is where Facebook's login comes back to, not a shop
   const shopId = segment === "facebook-callback" ? undefined : segment;
   const [shop, setShop] = useState<Shop | null>(null);
+  // Phones: the links fold into a "Menu" button so each page starts at the top of the screen
+  const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => setMenuOpen(false), [pathname]);
+
+  /** Sidebar links ask before leaving unsaved work on the current page. */
+  const guard = (e: React.MouseEvent) => {
+    if (!okToLeave()) e.preventDefault();
+  };
 
   useEffect(() => {
     if (!shopId) {
@@ -44,12 +53,26 @@ export default function PagebotSidebar() {
   ];
 
   return (
-    <aside className="w-full border-b bg-gray-100 p-4 md:min-h-screen md:w-72 md:border-b-0 md:border-r">
-      <h2 className="mb-1 text-lg font-bold text-gray-900">PageBot</h2>
-      <p className="mb-4 text-xs text-gray-600">AI sales assistant for your Facebook Page.</p>
+    <aside className="w-full border-b bg-gray-100 px-4 py-2 md:min-h-screen md:w-72 md:border-b-0 md:border-r md:p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-lg font-bold text-gray-900 md:mb-1">
+          PageBot
+          {shop ? <span className="ml-2 text-sm font-normal text-gray-600 md:hidden">· {shop.name}</span> : null}
+        </h2>
+        <button
+          type="button"
+          className="rounded border border-gray-300 bg-white px-3 py-1.5 text-sm md:hidden"
+          aria-expanded={menuOpen}
+          aria-controls="pagebot-nav"
+          onClick={() => setMenuOpen((open) => !open)}
+        >
+          {menuOpen ? "✕ Close" : "☰ Menu"}
+        </button>
+      </div>
+      <p className="mb-4 hidden text-xs text-gray-600 md:block">AI sales assistant for your Facebook Page.</p>
 
-      <nav className="space-y-1">
-        <Link href="/pagebot" className={linkClass(pathname === "/pagebot")}>
+      <nav id="pagebot-nav" className={`space-y-1 pb-2 md:block md:pb-0 ${menuOpen ? "mt-3 block" : "hidden"}`}>
+        <Link href="/pagebot" className={linkClass(pathname === "/pagebot")} onClick={guard}>
           All shops
         </Link>
 
@@ -75,7 +98,7 @@ export default function PagebotSidebar() {
             ) : null}
             <div className="space-y-1">
               {links.map((l) => (
-                <Link key={l.href} href={l.href} className={linkClass(pathname === l.href)}>
+                <Link key={l.href} href={l.href} className={linkClass(pathname === l.href)} onClick={guard}>
                   {l.label}
                 </Link>
               ))}

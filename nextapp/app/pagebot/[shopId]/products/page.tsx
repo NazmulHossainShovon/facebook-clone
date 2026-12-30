@@ -1,7 +1,7 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import { FormEvent, useContext, useEffect, useState } from "react";
+import { FormEvent, useContext, useEffect, useRef, useState } from "react";
 import apiClient from "../../../lib/api-client";
 import { Store } from "../../../lib/store";
 import { uploadToS3 } from "utils/uploadToS3";
@@ -14,6 +14,8 @@ import {
   primaryButton,
   secondaryButton,
 } from "components/pagebot/types";
+import { setUnsaved, warnOnTabClose } from "components/pagebot/unsaved";
+import { MAX_PHOTO_BYTES, shrinkImage } from "components/pagebot/shrinkImage";
 
 type Draft = {
   name: string;
@@ -79,8 +81,13 @@ export default function Products() {
   // ...and its stock per size/color then (JSON), to send it only when the owner changed it
   const [loadedVariants, setLoadedVariants] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
+  // The draft as it was when the form opened: anything different is unsaved work
+  const [baseline, setBaseline] = useState<Draft>(emptyDraft);
   const [imageUrlInput, setImageUrlInput] = useState("");
-  const [uploading, setUploading] = useState(false);
+  const [uploading, setUploading] = useState<number | null>(null);
+  // Changes each time the form is opened for another product: a photo that finishes uploading after that
+  // belongs to the old form and is dropped, never added to the wrong product
+  const formGeneration = useRef(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [fbPageId, setFbPageId] = useState<string | undefined>();
@@ -104,10 +111,27 @@ export default function Products() {
   /** m.me link that opens the Page's chat; the bot then knows the customer asks about this product. */
   const copyMessengerLink = async (p: Product) => {
     if (!fbPageId) return;
-    await navigator.clipboard.writeText(`https://m.me/${fbPageId}?ref=p_${p._id}`);
+    const link = `https://m.me/${fbPageId}?ref=p_${p._id}`;
+    try {
+      await navigator.clipboard.writeText(link);
+    } catch {
+      // Copying is blocked (an older phone browser, no permission): show the link to copy by hand
+      window.prompt("Copy this link:", link);
+      return;
+    }
     setCopiedId(p._id);
     setTimeout(() => setCopiedId((id) => (id === p._id ? null : id)), 2000);
   };
+
+  const dirty = JSON.stringify(draft) !== JSON.stringify(baseline) || Boolean(imageUrlInput.trim());
+  useEffect(() => {
+    warnOnTabClose();
+    return () => setUnsaved("product-draft", false);
+  }, []);
+  useEffect(() => setUnsaved("product-draft", dirty), [dirty]);
+
+  /** Asks before throwing away a half-filled form. */
+  const okToDiscard = () => !dirty || confirm("Discard the changes in the product form?");
 
   useEffect(() => {
     load();
@@ -115,10 +139,12 @@ export default function Products() {
   }, [shopId]);
 
   const startEdit = (p: Product) => {
+    if (editingId === p._id || !okToDiscard()) return;
+    formGeneration.current += 1;
     setEditingId(p._id);
     setLoadedStock(p.stock);
     setLoadedVariants(JSON.stringify(p.variantStock ?? []));
-    setDraft({
+    const loaded: Draft = {
       name: p.name,
       description: p.description,
       price: String(p.price),
@@ -129,15 +155,20 @@ export default function Products() {
       variantStock: asInputs(p.variantStock),
       imageUrls: p.imageUrls,
       active: p.active,
-    });
+    };
+    setDraft(loaded);
+    setBaseline(loaded);
+    setImageUrlInput("");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const reset = () => {
+    formGeneration.current += 1;
     setEditingId(null);
     setLoadedStock(null);
     setLoadedVariants(null);
     setDraft(emptyDraft);
+    setBaseline(emptyDraft);
     setImageUrlInput("");
   };
 
@@ -148,17 +179,24 @@ export default function Products() {
     setImageUrlInput("");
   };
 
-  const upload = async (file: File | undefined) => {
-    if (!file) return;
-    setUploading(true);
+  const upload = async (picked: File | undefined) => {
+    if (!picked) return;
+    const generation = formGeneration.current;
+    setUploading(0);
     setError("");
     try {
-      const { imageUrl } = await uploadToS3(file, userInfo?.name || "pagebot");
+      const file = await shrinkImage(picked);
+      if (file.size > MAX_PHOTO_BYTES) throw new Error("This photo is too large (over 10 MB). Please pick a smaller one.");
+      const { imageUrl } = await uploadToS3(file, userInfo?.name || "pagebot", (percent) => setUploading(Math.round(percent)));
+      if (formGeneration.current !== generation) {
+        setError("The photo finished uploading after you opened another product, so it was not added. Upload it again.");
+        return;
+      }
       setDraft((d) => ({ ...d, imageUrls: [...d.imageUrls, imageUrl] }));
     } catch (err) {
       setError(errorMessage(err, "Upload failed"));
     } finally {
-      setUploading(false);
+      setUploading(null);
     }
   };
 
@@ -237,17 +275,18 @@ export default function Products() {
         <h2 className="text-lg font-semibold">{editingId ? "Edit product" : "Add product"}</h2>
         <div className="grid gap-4 md:grid-cols-3">
           <div className="md:col-span-2">
-            <label className={labelClass}>Name</label>
-            <input className={inputClass} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Red cotton kurti" />
+            <label htmlFor="product-name" className={labelClass}>Name</label>
+            <input id="product-name" className={inputClass} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Red cotton kurti" />
           </div>
           <div>
-            <label className={labelClass}>Price (৳)</label>
-            <input className={inputClass} type="number" min={0} value={draft.price} onChange={(e) => setDraft({ ...draft, price: e.target.value })} />
+            <label htmlFor="product-price" className={labelClass}>Price (৳)</label>
+            <input id="product-price" className={inputClass} type="number" min={0} value={draft.price} onChange={(e) => setDraft({ ...draft, price: e.target.value })} />
           </div>
         </div>
         <div>
-          <label className={labelClass}>Description</label>
+          <label htmlFor="product-description" className={labelClass}>Description</label>
           <textarea
+            id="product-description"
             className={`${inputClass} h-20`}
             value={draft.description}
             onChange={(e) => setDraft({ ...draft, description: e.target.value })}
@@ -256,19 +295,19 @@ export default function Products() {
         </div>
         <div className="grid gap-4 md:grid-cols-3">
           <div>
-            <label className={labelClass}>Sizes (comma separated)</label>
-            <input className={inputClass} value={draft.sizes} onChange={(e) => setDraft({ ...draft, sizes: e.target.value })} placeholder="S, M, L, XL" />
+            <label htmlFor="product-sizes" className={labelClass}>Sizes (comma separated)</label>
+            <input id="product-sizes" className={inputClass} value={draft.sizes} onChange={(e) => setDraft({ ...draft, sizes: e.target.value })} placeholder="S, M, L, XL" />
           </div>
           <div>
-            <label className={labelClass}>Colors (comma separated)</label>
-            <input className={inputClass} value={draft.colors} onChange={(e) => setDraft({ ...draft, colors: e.target.value })} placeholder="Red, Maroon" />
+            <label htmlFor="product-colors" className={labelClass}>Colors (comma separated)</label>
+            <input id="product-colors" className={inputClass} value={draft.colors} onChange={(e) => setDraft({ ...draft, colors: e.target.value })} placeholder="Red, Maroon" />
           </div>
           <div>
-            <label className={labelClass}>Stock</label>
+            <label htmlFor="product-stock" className={labelClass}>Stock</label>
             {draft.perVariant ? (
               <div className="rounded border bg-gray-50 px-3 py-2 text-sm">{variantList(draft).reduce((sum, v) => sum + v.stock, 0)} in total</div>
             ) : (
-              <input className={inputClass} type="number" min={0} value={draft.stock} onChange={(e) => setDraft({ ...draft, stock: e.target.value })} />
+              <input id="product-stock" className={inputClass} type="number" min={0} value={draft.stock} onChange={(e) => setDraft({ ...draft, stock: e.target.value })} />
             )}
           </div>
         </div>
@@ -318,6 +357,7 @@ export default function Products() {
                 <button
                   type="button"
                   className="absolute -right-2 -top-2 rounded-full bg-red-600 px-1.5 text-xs text-white"
+                  aria-label="Remove this photo"
                   onClick={() => setDraft({ ...draft, imageUrls: draft.imageUrls.filter((u) => u !== url) })}
                 >
                   ×
@@ -327,8 +367,17 @@ export default function Products() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <label className={`${secondaryButton} cursor-pointer`}>
-              {uploading ? "Uploading…" : "Upload photo"}
-              <input type="file" accept="image/*" className="hidden" disabled={uploading} onChange={(e) => upload(e.target.files?.[0])} />
+              {uploading !== null ? `Uploading… ${uploading}%` : "Upload photo"}
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                disabled={uploading !== null}
+                onChange={(e) => {
+                  void upload(e.target.files?.[0]);
+                  e.target.value = ""; // picking the same photo again works too
+                }}
+              />
             </label>
             <span className="text-xs text-gray-500">or</span>
             <input
@@ -336,6 +385,7 @@ export default function Products() {
               value={imageUrlInput}
               onChange={(e) => setImageUrlInput(e.target.value)}
               placeholder="https://… image URL"
+              aria-label="Image URL"
             />
             <button type="button" className={secondaryButton} onClick={addImageUrl}>
               Add URL
@@ -349,11 +399,11 @@ export default function Products() {
         </label>
 
         <div className="flex gap-2">
-          <button className={primaryButton} disabled={saving || !draft.name.trim() || draft.price === ""}>
-            {saving ? "Saving…" : editingId ? "Save changes" : "Add product"}
+          <button className={primaryButton} disabled={saving || uploading !== null || !draft.name.trim() || draft.price === ""}>
+            {saving ? "Saving…" : uploading !== null ? "Wait for the photo…" : editingId ? "Save changes" : "Add product"}
           </button>
-          {editingId ? (
-            <button type="button" className={secondaryButton} onClick={reset}>
+          {editingId || dirty ? (
+            <button type="button" className={secondaryButton} onClick={() => okToDiscard() && reset()}>
               Cancel
             </button>
           ) : null}
