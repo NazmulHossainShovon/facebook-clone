@@ -94,8 +94,8 @@ export default function PagebotShops() {
         {shops.map((shop) => (
           <li key={shop._id}>
             <Link href={`/pagebot/${shop._id}`} className="block rounded border p-4 hover:bg-gray-50">
-              <div className="font-semibold text-blue-700">{shop.name}</div>
-              <div className="mt-1 text-xs text-gray-600">
+              <div className="font-semibold text-blue-700 [overflow-wrap:anywhere]">{shop.name}</div>
+              <div className="mt-1 text-xs text-gray-600 [overflow-wrap:anywhere]">
                 {shop.fbTokenError ? (
                   <span className="font-semibold text-red-700">⚠️ Facebook Page needs reconnecting</span>
                 ) : shop.fbPageName ? (

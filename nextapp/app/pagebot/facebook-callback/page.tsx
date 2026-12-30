@@ -24,9 +24,10 @@ function FacebookCallback() {
   useEffect(() => {
     // Already handled; this also runs again when we clear the code from the address bar below
     if (sent.current) return;
-    setShopId(sessionStorage.getItem("pagebot:fb-login-shop"));
     const code = params.get("code");
     const state = params.get("state");
+    const savedShop = params.get("shop") || sessionStorage.getItem("pagebot:fb-login-shop");
+    setShopId(savedShop);
     if (params.get("error")) {
       setError(
         params.get("error_reason") === "user_denied" || params.get("error") === "access_denied"
@@ -35,18 +36,30 @@ function FacebookCallback() {
       );
       return;
     }
+    sent.current = true;
     if (!code || !state) {
-      setError("This page is opened by Facebook after you click “Connect with Facebook”.");
+      // A reload after the code was used: the server still holds this login's Pages for 15 minutes
+      if (!savedShop) {
+        setError("This page is opened by Facebook after you click “Connect with Facebook”.");
+        return;
+      }
+      apiClient
+        .get(`/api/pagebot/shops/${savedShop}/facebook/pages`)
+        .then((res) => {
+          if (res.data?.length) setPages(res.data);
+          else setError("This Facebook login has expired. Go back to the shop and click “Connect with Facebook” again.");
+        })
+        .catch((e) => setError(errorMessage(e)));
       return;
     }
-    sent.current = true;
     apiClient
       .post("/api/pagebot/shops/facebook/callback", { code, state })
       .then((res) => {
         setShopId(res.data.shopId);
         setPages(res.data.pages);
-        // Remove the one-time code from the address bar
-        window.history.replaceState(null, "", "/pagebot/facebook-callback");
+        sessionStorage.setItem("pagebot:fb-login-shop", res.data.shopId);
+        // Remove the one-time code from the address bar; keep the shop so a reload can show the Pages again
+        window.history.replaceState(null, "", `/pagebot/facebook-callback?shop=${encodeURIComponent(res.data.shopId)}`);
       })
       .catch((e) => setError(errorMessage(e)));
   }, [params]);
@@ -93,7 +106,7 @@ function FacebookCallback() {
                   : "";
               return (
                 <li key={page.id} className="flex items-center justify-between gap-3 rounded border p-3">
-                  <div className="flex items-center gap-3">
+                  <div className="flex min-w-0 items-center gap-3">
                     {page.pictureUrl ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img src={page.pictureUrl} alt="" className="h-10 w-10 rounded-full" />
@@ -101,7 +114,7 @@ function FacebookCallback() {
                       <div className="h-10 w-10 rounded-full bg-gray-200" />
                     )}
                     <div>
-                      <div className="font-medium">{page.name}</div>
+                      <div className="font-medium [overflow-wrap:anywhere]">{page.name}</div>
                       <div className="text-xs text-gray-500">{blocked || `ID ${page.id}`}</div>
                     </div>
                   </div>

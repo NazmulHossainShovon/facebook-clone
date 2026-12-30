@@ -307,17 +307,17 @@ export default function Playground() {
         {turns.map((t, i) => (
           <div
             key={i}
-            className={`max-w-[75%] whitespace-pre-wrap rounded-lg px-3 py-2 text-sm ${
+            className={`max-w-[85%] whitespace-pre-wrap rounded-lg px-3 py-2 text-sm [overflow-wrap:anywhere] md:max-w-[75%] ${
               t.role === "customer" ? "self-end bg-blue-600 text-white" : "self-start bg-gray-100 text-gray-900"
             }`}
           >
             {t.mediaDataUrl && t.mediaKind === "audio" ? (
               <audio src={t.mediaDataUrl} controls className="mb-1 h-10 max-w-full" />
             ) : t.mediaDataUrl && t.mediaKind === "video" ? (
-              <video src={t.mediaDataUrl} controls className="mb-1 max-h-64 rounded" />
+              <video src={t.mediaDataUrl} controls className="mb-1 max-h-64 max-w-full rounded" />
             ) : t.mediaDataUrl ? (
               // eslint-disable-next-line @next/next/no-img-element
-              <img src={t.mediaDataUrl} alt="" className="mb-1 max-h-48 rounded" />
+              <img src={t.mediaDataUrl} alt="" className="mb-1 max-h-48 max-w-full rounded" />
             ) : null}
             {t.text}
             {t.orderCode ? (

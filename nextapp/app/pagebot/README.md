@@ -415,6 +415,20 @@ Before this, one secret (`JWT_SECRET`) signed every dashboard login, signed the 
 
 All of group B from the review is now fixed.
 
+### Dashboard fixes, group C (2026-12-30)
+
+Nine problems from the review, all in the dashboard (`nextapp/app/pagebot/`). Only the paging needed a backend change.
+
+1. **Inbox media no longer restarts.** The Inbox refreshes every 5 seconds, and each refresh brings new 1-hour links to the stored files, so a playing voice message or video started again. The page now keeps a file's first link for 30 minutes (`keepLinks` in `inbox/page.tsx`) and only then takes a fresh one.
+2. **Inbox on a phone.** Below the `md` width only one side shows: the chat list, or the open chat with a "← Back" button. Bubbles are wider, and photos and videos fit the screen.
+3. **Expired login.** When the login has run out, the first PageBot request answers 401. `LoginExpiredGuard` (in the PageBot layout) then signs out and opens `/login`; after logging in, the owner comes back to the same page. It only reacts to `/api/pagebot/` requests, so the rest of the app is unchanged.
+4. **Fast chat switching.** Opening another chat clears the old messages at once, and an answer that comes back for a chat already left is thrown away, so one chat's messages never show in another.
+5. **Load more past the first page.** Conversations (100), messages (200) and orders (200) come one page at a time. `GET …/conversations`, `…/messages` and `…/orders` take `?before=<date>_<id>` (the last item shown) for the next page; the id breaks ties between items with the same time (`beforeCursor` in `pagebotRouter.ts`). The dashboard shows "Load older conversations", "Load earlier messages" and "Load older orders" when a page came back full. The 5- and 15-second refreshes only reload the first page and keep what was loaded with these buttons. Tests: "C5" in `pagebot.test.ts`.
+6. **Long text.** Long words and links (in messages, addresses, notes, product, shop and Page names) wrap instead of spilling out of their boxes.
+7. **Unsaved settings on Connect.** "Connect with Facebook" (and "Switch Page") leaves the page, which threw away unsaved Business details. They are now saved first; if saving fails, the error shows and the owner stays on the page. The Save button also says "You have unsaved changes.", and closing or reloading the tab with unsaved changes asks first.
+8. **Reloading after Facebook login.** The code Facebook sends works once, so reloading the Page picker showed an error. The address now keeps `?shop=<id>`, and a reload gets the same Pages again from `GET /shops/:shopId/facebook/pages` while they are kept (15 minutes). After that it says the login expired and to click "Connect with Facebook" again.
+9. **Orders refresh vs. status change.** A refresh that started before a status change could come back after it and show the old status. The page now counts status changes and drops a refresh that started before one. The buttons are disabled while a change is being saved, and an order keeps its phone-history badge after a change.
+
 ### Why the AI does not retype the order on "confirm"
 
 First version: on the customer's "yes" the AI had to output the full order again. With the fast model this failed in about 1 of 4 test chats (no order saved, or the review shown again), and it could even place details different from what the customer saw. Now the reviewed order is remembered (on the conversation for Messenger, `pendingOrder`; in the browser for the playground, which sends it back with each message) and the AI only answers "did they confirm?". If the AI repeats identical details with the confirm, it still counts (`sameOrder` ignores case, spacing and phone format). If a change fails the checks, the old review is dropped so a later "yes" cannot place outdated details. When catalogs get large we move to search (RAG) or tool calls (`search_products`, `check_stock`, `create_order`).
@@ -465,11 +479,11 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | DELETE | `/api/pagebot/shops/:shopId/facebook` | Disconnect the Page |
 | GET / POST | `/api/pagebot/shops/:shopId/products` | List / create products |
 | PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product |
-| GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations |
-| GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation |
+| GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations; `?before=<lastMessageAt>_<id>` for the next 100 |
+| GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation, oldest first; `?before=<createdAt>_<id>` (the oldest shown) for the 200 before them |
 | PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you", the AI-error flag and the off-topic strikes |
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
-| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders, each with `phoneHistory` (the shop's other orders from that phone) |
+| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders, each with `phoneHistory` (the shop's other orders from that phone); `?before=<createdAt>_<id>` for the next 200 |
 | PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock, and so does `returned` (only from shipped/delivered); cancelled and returned are final (409 if it was cancelled meanwhile, e.g. by the customer). Confirmed / shipped / delivered also message the customer on Messenger when allowed; the order's `customerNotice` says whether it was sent |
 | POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, mediaDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
 

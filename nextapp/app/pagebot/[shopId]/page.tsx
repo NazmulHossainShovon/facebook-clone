@@ -1,7 +1,7 @@
 "use client";
 
 import { useParams, useRouter } from "next/navigation";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import apiClient from "../../lib/api-client";
 import {
   Shop,
@@ -29,6 +29,17 @@ export default function ShopSettings() {
   const [connecting, setConnecting] = useState(false);
   const [openingFacebook, setOpeningFacebook] = useState(false);
 
+  // Closing or reloading the tab with unsaved Business details asks first (not when we send the owner to Facebook)
+  const unsavedRef = useRef(false);
+  const leavingForFacebook = useRef(false);
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => {
+      if (unsavedRef.current && !leavingForFacebook.current) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, []);
+
   useEffect(() => {
     apiClient
       .get(`/api/pagebot/shops/${shopId}`)
@@ -46,30 +57,41 @@ export default function ShopSettings() {
 
   const update = <K extends keyof Shop>(key: K, value: Shop[K]) => setForm({ ...form, [key]: value });
 
-  const save = async (e: FormEvent) => {
-    e.preventDefault();
+  /** The Business details as the server would store them. */
+  const fieldsOf = (f: Shop) => ({
+    name: f.name,
+    businessInfo: f.businessInfo,
+    tone: f.tone,
+    deliveryChargeInsideDhaka: Number(f.deliveryChargeInsideDhaka) || 0,
+    deliveryChargeOutsideDhaka: Number(f.deliveryChargeOutsideDhaka) || 0,
+    deliveryTimeInfo: f.deliveryTimeInfo,
+    botEnabled: f.botEnabled,
+    maxQuantityPerItem: Math.min(1000, Math.max(1, Math.floor(Number(f.maxQuantityPerItem) || 10))),
+  });
+  const unsaved = JSON.stringify(fieldsOf(form)) !== JSON.stringify(fieldsOf(shop));
+  unsavedRef.current = unsaved;
+
+  /** Saves the Business details. Returns false (with the error shown) when the server refused them. */
+  const saveForm = async (): Promise<boolean> => {
     setSaving(true);
     setNotice(null);
     try {
-      const res = await apiClient.patch(`/api/pagebot/shops/${shopId}`, {
-        name: form.name,
-        businessInfo: form.businessInfo,
-        tone: form.tone,
-        deliveryChargeInsideDhaka: Number(form.deliveryChargeInsideDhaka) || 0,
-        deliveryChargeOutsideDhaka: Number(form.deliveryChargeOutsideDhaka) || 0,
-        deliveryTimeInfo: form.deliveryTimeInfo,
-        botEnabled: form.botEnabled,
-        maxQuantityPerItem: Math.min(1000, Math.max(1, Math.floor(Number(form.maxQuantityPerItem) || 10))),
-      });
+      const res = await apiClient.patch(`/api/pagebot/shops/${shopId}`, fieldsOf(form));
       setShop(res.data);
       setForm(res.data);
       announce(res.data);
-      setNotice({ kind: "ok", text: "Saved." });
+      return true;
     } catch (err) {
-      setNotice({ kind: "error", text: errorMessage(err) });
+      setNotice({ kind: "error", text: `Business details not saved: ${errorMessage(err)}` });
+      return false;
     } finally {
       setSaving(false);
     }
+  };
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (await saveForm()) setNotice({ kind: "ok", text: "Saved." });
   };
 
   const connect = async (e: FormEvent) => {
@@ -97,9 +119,15 @@ export default function ShopSettings() {
   const connectWithFacebook = async () => {
     setOpeningFacebook(true);
     setNotice(null);
+    // Going to Facebook leaves this page: save the Business details first so unsaved changes aren't lost
+    if (unsaved && !(await saveForm())) {
+      setOpeningFacebook(false);
+      return;
+    }
     try {
       const res = await apiClient.get(`/api/pagebot/shops/${shopId}/facebook/login`);
       sessionStorage.setItem("pagebot:fb-login-shop", shopId);
+      leavingForFacebook.current = true;
       window.location.href = res.data.url;
     } catch (err) {
       setNotice({ kind: "error", text: errorMessage(err) });
@@ -140,7 +168,7 @@ export default function ShopSettings() {
   return (
     <div className="max-w-3xl space-y-8">
       <div>
-        <h1 className="text-2xl font-bold">{shop.name}</h1>
+        <h1 className="text-2xl font-bold [overflow-wrap:anywhere]">{shop.name}</h1>
         <p className="text-sm text-gray-600">Everything the AI knows about your business comes from this page and Products.</p>
       </div>
 
@@ -165,7 +193,7 @@ export default function ShopSettings() {
         ) : null}
         {shop.fbPageId && !shop.fbTokenError ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-sm">
+            <div className="min-w-0 text-sm [overflow-wrap:anywhere]">
               Connected to <strong>{shop.fbPageName}</strong> <span className="text-gray-500">(ID {shop.fbPageId})</span>
             </div>
             <div className="flex gap-2">
@@ -301,9 +329,12 @@ export default function ShopSettings() {
           <textarea className={`${inputClass} h-20`} value={form.tone} onChange={(e) => update("tone", e.target.value)} />
         </div>
 
-        <button className={primaryButton} disabled={saving}>
-          {saving ? "Saving…" : "Save"}
-        </button>
+        <div className="flex items-center gap-3">
+          <button className={primaryButton} disabled={saving}>
+            {saving ? "Saving…" : "Save"}
+          </button>
+          {unsaved ? <span className="text-sm text-amber-700">You have unsaved changes.</span> : null}
+        </div>
       </form>
 
       <section className="rounded border border-red-200 p-4">

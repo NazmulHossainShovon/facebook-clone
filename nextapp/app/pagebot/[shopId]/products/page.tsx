@@ -283,7 +283,7 @@ export default function Products() {
               <div className="flex h-20 w-20 flex-none items-center justify-center rounded bg-gray-100 text-xs text-gray-400">No photo</div>
             )}
             <div className="min-w-0 flex-1">
-              <div className="font-semibold">{p.name}</div>
+              <div className="font-semibold [overflow-wrap:anywhere]">{p.name}</div>
               <div className="text-sm">
                 ৳{p.price} · <span className={p.stock > 0 ? "text-green-700" : "text-red-700"}>{p.stock > 0 ? `${p.stock} in stock` : "out of stock"}</span>
                 {!p.active ? " · inactive" : ""}

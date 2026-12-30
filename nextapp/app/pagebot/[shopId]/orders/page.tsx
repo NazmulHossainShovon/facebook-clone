@@ -1,9 +1,10 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import apiClient from "../../../lib/api-client";
-import { ORDER_STATUSES, Order, OrderStatus, PhoneHistory, errorMessage } from "components/pagebot/types";
+import { ORDER_STATUSES, Order, OrderStatus, PhoneHistory, errorMessage, secondaryButton } from "components/pagebot/types";
+import { PAGE_SIZES, cursorOf, mergeById } from "components/pagebot/paging";
 
 const statusStyle: Record<OrderStatus, string> = {
   pending: "bg-yellow-100 text-yellow-800",
@@ -54,13 +55,26 @@ export default function Orders() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<OrderStatus | "all">("all");
   const [error, setError] = useState("");
+  const [more, setMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // Counts the owner's status changes. A refresh that started before a change is thrown away when it comes back,
+  // so it can't put back the old status on screen.
+  const changes = useRef(0);
+  const [busy, setBusy] = useState<string | null>(null);
 
-  const load = () =>
-    apiClient
+  const load = () => {
+    const startedAt = changes.current;
+    return apiClient
       .get(`/api/pagebot/shops/${shopId}/orders`)
-      .then((res) => setOrders(res.data || []))
+      .then((res) => {
+        if (changes.current !== startedAt) return;
+        const page: Order[] = res.data || [];
+        setOrders((shownOrders) => mergeById(shownOrders, page, "createdAt", "newest-first"));
+        setMore((m) => m || page.length >= PAGE_SIZES.orders);
+      })
       .catch((e) => setError(errorMessage(e)))
       .finally(() => setLoading(false));
+  };
 
   useEffect(() => {
     load();
@@ -69,6 +83,28 @@ export default function Orders() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shopId]);
 
+  const loadMore = async () => {
+    const last = orders[orders.length - 1];
+    if (!last) return;
+    setLoadingMore(true);
+    const startedAt = changes.current;
+    try {
+      const res = await apiClient.get(`/api/pagebot/shops/${shopId}/orders`, { params: { before: cursorOf(last, "createdAt") } });
+      const page: Order[] = res.data || [];
+      // Older orders the owner just changed keep their new status: only orders not on screen are added then
+      setOrders((shownOrders) =>
+        changes.current === startedAt
+          ? mergeById(shownOrders, page, "createdAt", "newest-first")
+          : mergeById(page, shownOrders, "createdAt", "newest-first")
+      );
+      setMore(page.length >= PAGE_SIZES.orders);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
   const setStatus = async (order: Order, status: OrderStatus) => {
     if (status === "cancelled" && !confirm(`Cancel order ${order.code}? Its stock goes back to the products.`)) return;
     if (
@@ -76,11 +112,17 @@ export default function Orders() {
       !confirm(`Mark order ${order.code} as returned (the customer refused it or sent it back)? Its stock goes back to the products.`)
     )
       return;
+    changes.current += 1;
+    setBusy(order._id);
+    setError("");
     try {
       const res = await apiClient.patch(`/api/pagebot/shops/${shopId}/orders/${order._id}`, { status });
-      setOrders((list) => list.map((o) => (o._id === order._id ? res.data : o)));
+      changes.current += 1;
+      setOrders((list) => list.map((o) => (o._id === order._id ? { ...res.data, phoneHistory: o.phoneHistory } : o)));
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -131,21 +173,21 @@ export default function Orders() {
 
             <div className="mt-2 grid gap-3 text-sm md:grid-cols-2">
               <div>
-                <div className="font-medium">{o.customerName || "—"}</div>
+                <div className="font-medium [overflow-wrap:anywhere]">{o.customerName || "—"}</div>
                 <div className="flex flex-wrap items-center gap-2">
                   <a href={`tel:${o.phone}`} className="text-blue-700">
                     {o.phone}
                   </a>
                   <PhoneBadge history={o.phoneHistory} />
                 </div>
-                <div className="text-gray-700">{o.address}</div>
+                <div className="text-gray-700 [overflow-wrap:anywhere]">{o.address}</div>
                 <div className="text-xs text-gray-500">{o.deliveryArea === "outside_dhaka" ? "Outside Dhaka" : "Inside Dhaka"}</div>
-                {o.note ? <div className="mt-1 text-xs italic text-gray-600">Note: {o.note}</div> : null}
+                {o.note ? <div className="mt-1 text-xs italic text-gray-600 [overflow-wrap:anywhere]">Note: {o.note}</div> : null}
               </div>
               <div>
                 {o.items.map((i, idx) => (
-                  <div key={idx} className="flex justify-between">
-                    <span>
+                  <div key={idx} className="flex justify-between gap-2">
+                    <span className="min-w-0 [overflow-wrap:anywhere]">
                       {i.name}
                       {[i.size, i.color].filter(Boolean).length ? ` (${[i.size, i.color].filter(Boolean).join(", ")})` : ""} × {i.quantity}
                     </span>
@@ -167,7 +209,7 @@ export default function Orders() {
               o.customerNotice.sent ? (
                 <div className="mt-3 text-xs text-green-700">✓ Customer told on Messenger that the order is {o.status}.</div>
               ) : (
-                <div className="mt-3 rounded bg-amber-50 p-2 text-xs text-amber-800">
+                <div className="mt-3 rounded bg-amber-50 p-2 text-xs text-amber-800 [overflow-wrap:anywhere]">
                   {o.status === "pending"
                     ? "⚠️ The customer didn't get the bot's message about this order. Please contact them"
                     : `Customer not told that the order is ${o.status}`}
@@ -179,7 +221,12 @@ export default function Orders() {
             {nextStatuses(o).length ? (
               <div className="mt-3 flex flex-wrap gap-2">
                 {nextStatuses(o).map((s) => (
-                  <button key={s} className="rounded border px-2 py-1 text-xs hover:bg-gray-50" onClick={() => setStatus(o, s)}>
+                  <button
+                    key={s}
+                    className="rounded border px-2 py-1 text-xs hover:bg-gray-50 disabled:opacity-50"
+                    disabled={busy === o._id}
+                    onClick={() => setStatus(o, s)}
+                  >
                     Mark {s}
                   </button>
                 ))}
@@ -188,6 +235,11 @@ export default function Orders() {
           </li>
         ))}
       </ul>
+      {more ? (
+        <button className={secondaryButton} onClick={loadMore} disabled={loadingMore}>
+          {loadingMore ? "Loading…" : "Load older orders"}
+        </button>
+      ) : null}
     </div>
   );
 }

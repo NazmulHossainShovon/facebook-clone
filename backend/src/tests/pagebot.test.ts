@@ -73,7 +73,7 @@ import { customerNamedColor, customerNamedSize } from "../services/pagebot/varia
 import { PagebotWebhookEvent } from "../models/pagebotWebhookEventModel";
 import { replayWebhookEvents } from "../services/pagebot/botEngine";
 import { isPublicAddress, MAX_REDIRECTS, safeGet, unsafeUrlReason } from "../services/pagebot/safeFetch";
-import { clearExpiredLoginPages, PLAYGROUND_LIMITS, resetPlaygroundLimit, signLoginState, unsubscribeAll } from "../routers/pagebotRouter";
+import { beforeCursor, clearExpiredLoginPages, PAGE_SIZES, PLAYGROUND_LIMITS, resetPlaygroundLimit, signLoginState, unsubscribeAll } from "../routers/pagebotRouter";
 import { DEMO_SHOP_NAME } from "../services/pagebot/demoShop";
 import { EDIT_ANSWER_WINDOW_MS, answerConversation, runAiTurn, HANDOFF_FALLBACK, REVIEW_TTL_MS, NO_ANSWER_REASON } from "../services/pagebot/botEngine";
 
@@ -2969,6 +2969,100 @@ describe("B3 and B10: Page tokens have their own key, and a key change breaks no
     // A state sent as a dashboard login is refused
     const state = signLoginState({ shopId: String(shop._id), uid: owner._id, purpose: "pagebot-fb-login" });
     expect((await request(app).get("/api/pagebot/shops").set({ Authorization: `Bearer ${state}` })).status).toBe(401);
+    await PagebotShop.deleteOne({ _id: shop._id });
+  });
+});
+
+describe("C5: load more on the Inbox and Orders lists", () => {
+  const auth = () => ({ Authorization: `Bearer ${generateToken(owner)}` });
+  const cursor = (item: any, field: string) => `${new Date(item[field]).toISOString()}_${item._id}`;
+
+  test("beforeCursor reads <date>_<id> and refuses anything else", () => {
+    const id = new mongoose.Types.ObjectId().toString();
+    expect(beforeCursor(undefined, "createdAt")).toEqual({});
+    expect(beforeCursor(`2026-12-30T10:00:00.000Z_${id}`, "createdAt")).toBeDefined();
+    expect(beforeCursor("2026-12-30T10:00:00.000Z", "createdAt")).toBeUndefined();
+    expect(beforeCursor(`not-a-date_${id}`, "createdAt")).toBeUndefined();
+    expect(beforeCursor("2026-12-30T10:00:00.000Z_nope", "createdAt")).toBeUndefined();
+    expect(beforeCursor(["a", "b"], "createdAt")).toBeUndefined();
+  });
+
+  test("orders come in pages, with ties on the same time split by id, and none twice", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Paging shop" });
+    const sameTime = new Date("2026-12-01T10:00:00Z");
+    const total = PAGE_SIZES.orders + 7;
+    await PagebotOrder.insertMany(
+      Array.from({ length: total }, (_, i) => ({
+        shopId: shop._id,
+        code: `P${i}`,
+        // Many orders share one time, so the page edge falls inside a tie
+        createdAt: i < 20 ? new Date(sameTime.getTime() + i * 1000) : sameTime,
+        items: [{ productId: new mongoose.Types.ObjectId(), name: "Kurti", quantity: 1, unitPrice: 100 }],
+        subtotal: 100,
+        deliveryCharge: 60,
+        total: 160,
+      }))
+    );
+    const first = await request(app).get(`/api/pagebot/shops/${shop._id}/orders`).set(auth());
+    expect(first.status).toBe(200);
+    expect(first.body).toHaveLength(PAGE_SIZES.orders);
+    const second = await request(app)
+      .get(`/api/pagebot/shops/${shop._id}/orders`)
+      .query({ before: cursor(first.body[first.body.length - 1], "createdAt") })
+      .set(auth());
+    expect(second.status).toBe(200);
+    expect(second.body).toHaveLength(7);
+    const codes = new Set([...first.body, ...second.body].map((o: any) => o.code));
+    expect(codes.size).toBe(total);
+    // Phone history still comes with each order on the later pages
+    expect(second.body[0].phoneHistory).toBeDefined();
+
+    const bad = await request(app).get(`/api/pagebot/shops/${shop._id}/orders`).query({ before: "yesterday" }).set(auth());
+    expect(bad.status).toBe(400);
+    await PagebotOrder.deleteMany({ shopId: shop._id });
+    await PagebotShop.deleteOne({ _id: shop._id });
+  });
+
+  test("conversations and earlier messages come in pages", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Paging inbox" });
+    const base = new Date("2026-12-01T10:00:00Z").getTime();
+    await PagebotConversation.insertMany(
+      Array.from({ length: PAGE_SIZES.conversations + 3 }, (_, i) => ({
+        shopId: shop._id,
+        psid: `page-${i}`,
+        lastMessageAt: new Date(base + i * 1000),
+      }))
+    );
+    const firstChats = await request(app).get(`/api/pagebot/shops/${shop._id}/conversations`).set(auth());
+    expect(firstChats.body).toHaveLength(PAGE_SIZES.conversations);
+    expect(firstChats.body[0].psid).toBe(`page-${PAGE_SIZES.conversations + 2}`);
+    const olderChats = await request(app)
+      .get(`/api/pagebot/shops/${shop._id}/conversations`)
+      .query({ before: cursor(firstChats.body[firstChats.body.length - 1], "lastMessageAt") })
+      .set(auth());
+    expect(olderChats.body.map((c: any) => c.psid)).toEqual(["page-2", "page-1", "page-0"]);
+
+    const chat = await PagebotConversation.findOne({ shopId: shop._id, psid: "page-0" });
+    await PagebotMessage.insertMany(
+      Array.from({ length: PAGE_SIZES.messages + 2 }, (_, i) => ({
+        shopId: shop._id,
+        conversationId: chat!._id,
+        role: "customer",
+        text: `message ${i}`,
+        mid: `paging-${i}`,
+        createdAt: new Date(base + i * 1000),
+      }))
+    );
+    const url = `/api/pagebot/shops/${shop._id}/conversations/${chat!._id}/messages`;
+    const newest = await request(app).get(url).set(auth());
+    expect(newest.body).toHaveLength(PAGE_SIZES.messages);
+    // Oldest first on screen; the newest page ends with the latest message
+    expect(newest.body[newest.body.length - 1].text).toBe(`message ${PAGE_SIZES.messages + 1}`);
+    const earlier = await request(app).get(url).query({ before: cursor(newest.body[0], "createdAt") }).set(auth());
+    expect(earlier.body.map((m: any) => m.text)).toEqual(["message 0", "message 1"]);
+
+    await PagebotMessage.deleteMany({ shopId: shop._id });
+    await PagebotConversation.deleteMany({ shopId: shop._id });
     await PagebotShop.deleteOne({ _id: shop._id });
   });
 });

@@ -259,6 +259,27 @@ function parse<T>(schema: z.ZodType<T>, body: unknown, res: Response): T | null 
 const shops = express.Router();
 shops.use(isAuth);
 
+/** How many items one page of the Inbox and Orders lists holds. */
+export const PAGE_SIZES = { conversations: 100, messages: 200, orders: 200 };
+
+/**
+ * "Load more": `?before=<date>_<id>` (the last item already shown) gives the items after it in the list's
+ * newest-first order. The id breaks ties between items with the same time. Undefined when the cursor is bad.
+ */
+export function beforeCursor(before: unknown, field: string): Record<string, unknown> | undefined {
+  if (before === undefined) return {};
+  if (typeof before !== "string") return undefined;
+  const cut = before.lastIndexOf("_");
+  const at = new Date(before.slice(0, cut));
+  const id = before.slice(cut + 1);
+  if (cut < 1 || Number.isNaN(at.getTime()) || !mongoose.isValidObjectId(id)) return undefined;
+  return { $or: [{ [field]: { $lt: at } }, { [field]: at, _id: { $lt: new mongoose.Types.ObjectId(id) } }] };
+}
+
+function badCursor(res: Response) {
+  res.status(400).json({ message: "before: expected <date>_<id> of the last item shown" });
+}
+
 const shopFields = z.object({
   name: z.string().trim().min(1).max(120),
   businessInfo: z.string().max(10000),
@@ -672,7 +693,13 @@ shops.get(
   "/:shopId/conversations",
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
-    res.json(await PagebotConversation.find({ shopId: req.shop!._id }).sort({ lastMessageAt: -1 }).limit(100));
+    const after = beforeCursor(req.query.before, "lastMessageAt");
+    if (!after) return badCursor(res);
+    res.json(
+      await PagebotConversation.find({ shopId: req.shop!._id, ...after })
+        .sort({ lastMessageAt: -1, _id: -1 })
+        .limit(PAGE_SIZES.conversations)
+    );
   })
 );
 
@@ -684,13 +711,16 @@ shops.get(
       res.status(404).json({ message: "Conversation not found" });
       return;
     }
+    // The newest page, or with ?before= the page of older messages before it
+    const older = beforeCursor(req.query.before, "createdAt");
+    if (!older) return badCursor(res);
     const messages = await PagebotMessage.find({
       shopId: req.shop!._id,
       conversationId: req.params.conversationId,
-      $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
+      $and: [{ $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }] }, older],
     })
-      .sort({ createdAt: -1 })
-      .limit(200)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(PAGE_SIZES.messages)
       .lean();
     // Our copies of customer files are private: the Inbox gets short-lived links to them
     const shown = await Promise.all(
@@ -761,7 +791,11 @@ shops.get(
   "/:shopId/orders",
   loadShop,
   asyncHandler(async (req: ShopRequest, res) => {
-    const orders = await PagebotOrder.find({ shopId: req.shop!._id }).sort({ createdAt: -1 }).limit(200);
+    const after = beforeCursor(req.query.before, "createdAt");
+    if (!after) return badCursor(res);
+    const orders = await PagebotOrder.find({ shopId: req.shop!._id, ...after })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(PAGE_SIZES.orders);
     res.json(await withPhoneHistory(req.shop!._id, orders));
   })
 );
