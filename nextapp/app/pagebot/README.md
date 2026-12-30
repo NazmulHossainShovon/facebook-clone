@@ -609,6 +609,7 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * Quota: it prints the request count first, runs one request at a time with a 4 s pause (`--delay` to change) to stay under the free tier's per-minute limit, and reports how many requests it really made (retries included). Set `PAGEBOT_EVAL_GEMINI_API_KEY` to a key from a separate Google project to keep evals off the live bot's daily quota.
 * A JSON report with every transcript goes to `backend/eval-results/` (git-ignored), to compare runs before and after a change.
 * Exit code is 1 if any run failed, 2 if the runner itself broke.
+* **Last run (2026-12-30, after fix groups A–C)**: a small quota-saving run of the 5 cases the group A order changes touch: `order-missing-color order-inside-dhaka change-quantity lang-banglish handoff-bargain`. All 5 passed with 15 Gemini requests (12 plus 3 retries after Gemini 503s), 126 s. `order-missing-color`, the one failure in the last full run (2026-12-21), now passes because of the code check that the customer named the color and size. Groups B (security) and C (dashboard) don't change the AI's replies, so they are covered by the unit tests only. The cancel, other change, off-topic and most fact cases were not re-run.
 
 ## Known Limitations / Roadmap
 
