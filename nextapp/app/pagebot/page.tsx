@@ -1,10 +1,12 @@
 "use client";
 
+import { Skeleton } from "components/pagebot/ui/primitives";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useEffect, useState } from "react";
 import apiClient from "../lib/api-client";
 import { Shop, errorMessage, inputClass, primaryButton, secondaryButton } from "components/pagebot/types";
+import { askConfirm } from "components/pagebot/ui/dialogs";
 
 const DEMO_SHOP_NAME = "Nilachol Fashion (Demo)";
 
@@ -40,7 +42,15 @@ export default function PagebotShops() {
   };
 
   const createDemo = async () => {
-    if (shops.some((s) => s.name === DEMO_SHOP_NAME) && !confirm("This replaces your existing demo shop, with its test orders and chats. Continue?")) {
+    if (
+      shops.some((s) => s.name === DEMO_SHOP_NAME) &&
+      !(await askConfirm({
+        title: "Reset the demo shop?",
+        body: "This replaces your existing demo shop, with its test orders and chats.",
+        confirmLabel: "Reset demo shop",
+        danger: true,
+      }))
+    ) {
       return;
     }
     setCreatingDemo(true);
@@ -84,8 +94,8 @@ export default function PagebotShops() {
         </button>
       </div>
 
-      {error ? <div className="mb-4 rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
-      {loading ? <div className="text-sm text-gray-500">Loading…</div> : null}
+      {error ? <div className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
+      {loading ? <Skeleton rows={2} className="h-16" /> : null}
       {!loading && !shops.length ? (
         <div className="rounded border p-4 text-sm text-gray-600">No shops yet. Create one above to get started.</div>
       ) : null}
@@ -93,7 +103,7 @@ export default function PagebotShops() {
       <ul className="space-y-2">
         {shops.map((shop) => (
           <li key={shop._id}>
-            <Link href={`/pagebot/${shop._id}`} className="block rounded border p-4 hover:bg-gray-50">
+            <Link href={`/pagebot/${shop._id}`} className="block rounded-xl border border-gray-200 bg-white p-4 shadow-sm md:p-5 hover:border-blue-300">
               <div className="font-semibold text-blue-700 [overflow-wrap:anywhere]">{shop.name}</div>
               <div className="mt-1 text-xs text-gray-600 [overflow-wrap:anywhere]">
                 {shop.fbTokenError ? (

@@ -6,6 +6,7 @@ import { ChatProvider } from './lib/chat-store';
 import Footer from 'components/Footer';
 import { Toaster } from '../components/ui/toaster';
 import RootNav from 'components/navigation/RootNav';
+import SiteChrome from 'components/navigation/SiteChrome';
 
 export const metadata: Metadata = {
   title: 'appq.online - Your All-in-One SaaS Platform',
@@ -22,9 +23,9 @@ export default function RootLayout({
       <body className="font-sans min-h-screen flex flex-col">
         <Providers>
           <ChatProvider>
-            <RootNav />
-            <div className="flex-grow pt-14">{children}</div>
-            <Footer />
+            <SiteChrome nav={<RootNav />} footer={<Footer />}>
+              {children}
+            </SiteChrome>
             <Toaster />
           </ChatProvider>
         </Providers>

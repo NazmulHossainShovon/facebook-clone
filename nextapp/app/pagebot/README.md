@@ -475,6 +475,33 @@ Problems from the same review, in the API, the webhook and the background jobs. 
    * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
    * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
+### Dashboard redesign, phase 1: frame and building blocks (2026-12-31)
+
+The dashboard is being redesigned for its real users: shop owners on phones, often on slow mobile data. The plan, in order:
+1. Frame and building blocks (this phase).
+2. A Home screen and a setup checklist.
+3. Inbox and Orders.
+4. Products and Settings.
+5. Bangla language, live updates and notifications.
+
+What phase 1 changed:
+* **PageBot's own frame.**
+  * The site's black header and footer are hidden on `/pagebot` (`components/navigation/SiteChrome.tsx`; other apps keep them).
+  * Laptops: a sidebar with the shop, its bot and Page status, the sections, and All shops, All apps and Log out at the bottom.
+  * Phones: a slim top bar (shop name, bot status, account menu) and a bottom tab bar: Inbox, Orders, Products, Test, Settings. The sections are ordered by daily use. The ☰ Menu from group F is gone.
+* **Shared building blocks** in `components/pagebot/ui/`.
+  * `askConfirm()`: one dialog for every yes/no question instead of the browser's `confirm()`. It's a bottom sheet on phones, with a red button for things that can't be undone, and focus starts on Cancel. `showLink()` replaces `prompt()`.
+  * `toast()`: short messages that go away by themselves ("Business details saved", "Order #12 marked shipped"). Errors still stay on the page, next to what failed.
+  * `Button`, `Card`, `Notice`, `PageHeader`, `EmptyState` and `Skeleton` (grey placeholders while loading).
+  * Built on the Radix packages the app already had: no new packages.
+* **Sizes for phones.**
+  * Buttons and fields are at least 44 px tall.
+  * Fields use 16 px text on phones (smaller text makes phone browsers zoom in).
+  * No text under 12 px (the 10–11 px timestamps are gone).
+  * Product card actions are real buttons instead of small text links.
+* **Bangla font.** Hind Siliguri (`next/font`) is used for Bangla text; Latin text stays in Inter.
+* The Inbox and Test Playground heights follow the new frame. The playground itself is unchanged.
+
 ### Dashboard fixes, group F (2026-12-31)
 
 Dashboard problems from the same review (the Test Playground was left out on purpose). Server tests: "group F" in `pagebot.test.ts`.
@@ -502,7 +529,7 @@ Dashboard problems from the same review (the Test Playground was left out on pur
 6. **Smaller ones.**
    * Inbox: when the connection drops while sending, the chat is checked first. If the reply arrived, the box is cleared; if not, the owner is told to check before sending again, so it isn't sent twice.
    * Inbox and Orders: a failed refresh shows a yellow note that goes away when a refresh works. Refreshing stops if the shop was deleted or the login ended.
-   * Phones: the sidebar folds into a ☰ Menu button, and the Inbox fits the screen below it, with the reply box on screen. The Inbox height also counts the site header above PageBot now (it ran past the bottom on phones and laptops).
+   * Phones: the sidebar folds into a ☰ Menu button, and the Inbox fits the screen below it, with the reply box on screen. The Inbox height also counts the site header above PageBot now (it ran past the bottom on phones and laptops). (Replaced by the phase 1 frame: bottom tab bar, no site header.)
    * Screen readers: form labels are linked to their fields, and icon-only buttons and fields have names.
    * "Copy Messenger link" shows the link to copy by hand when copying is blocked.
 

@@ -12,6 +12,8 @@ import {
   secondaryButton,
 } from "components/pagebot/types";
 import { leaveWithoutWarning, setUnsaved, warnOnTabClose } from "components/pagebot/unsaved";
+import { askConfirm } from "components/pagebot/ui/dialogs";
+import { toast } from "components/pagebot/ui/toast";
 
 function announce(shop: Shop) {
   window.dispatchEvent(new CustomEvent("pagebot:shop-updated", { detail: shop }));
@@ -104,7 +106,7 @@ export default function ShopSettings() {
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    if (await saveForm()) setNotice({ kind: "ok", text: "Saved." });
+    if (await saveForm()) toast("Business details saved");
   };
 
   const connect = async (e: FormEvent) => {
@@ -120,7 +122,7 @@ export default function ShopSettings() {
       setForm({ ...form, fbPageId: res.data.fbPageId, fbPageName: res.data.fbPageName });
       announce(res.data);
       setPageToken("");
-      setNotice({ kind: "ok", text: `Connected to “${res.data.fbPageName}”.` });
+      toast(`Connected to “${res.data.fbPageName}”`);
     } catch (err) {
       setNotice({ kind: "error", text: errorMessage(err) });
     } finally {
@@ -155,19 +157,35 @@ export default function ShopSettings() {
   );
 
   const disconnect = async () => {
-    if (!confirm("Disconnect this Facebook Page? The bot will stop answering on it.")) return;
+    if (
+      !(await askConfirm({
+        title: "Disconnect this Facebook Page?",
+        body: "The bot stops answering on it. Chats and orders stay here, and you can connect it again later.",
+        confirmLabel: "Disconnect",
+        danger: true,
+      }))
+    )
+      return;
     try {
       const res = await apiClient.delete(`/api/pagebot/shops/${shopId}/facebook`);
       setShop(res.data);
       announce(res.data);
-      setNotice({ kind: "ok", text: "Disconnected." });
+      toast("Facebook Page disconnected");
     } catch (err) {
       setNotice({ kind: "error", text: errorMessage(err) });
     }
   };
 
   const removeShop = async () => {
-    if (!confirm(`Delete “${shop.name}” with all its products, conversations and orders? This cannot be undone.`)) return;
+    if (
+      !(await askConfirm({
+        title: `Delete “${shop.name}”?`,
+        body: "All its products, chats and orders are deleted, and the bot stops answering on its Page. This can't be undone.",
+        confirmLabel: "Delete shop",
+        danger: true,
+      }))
+    )
+      return;
     try {
       await apiClient.delete(`/api/pagebot/shops/${shopId}`);
       router.push("/pagebot");
@@ -192,10 +210,10 @@ export default function ShopSettings() {
       ) : null}
 
       {/* ---------------- Facebook connection ---------------- */}
-      <section className="rounded border p-4">
+      <section className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm md:p-5">
         <h2 className="mb-2 text-lg font-semibold">Facebook Page</h2>
         {shop.fbTokenError ? (
-          <div className="mb-3 rounded bg-red-50 p-3 text-sm text-red-700">
+          <div className="mb-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
             <strong>The bot can&apos;t reply on “{shop.fbPageName}” any more.</strong> Facebook stopped accepting this
             Page&apos;s access token
             {shop.fbTokenErrorAt ? ` on ${new Date(shop.fbTokenErrorAt).toLocaleString()}` : ""}. This happens when the
@@ -268,7 +286,7 @@ export default function ShopSettings() {
       </section>
 
       {/* ---------------- Business info ---------------- */}
-      <form onSubmit={save} className="rounded border p-4">
+      <form onSubmit={save} className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm md:p-5">
         {/* Locked while saving, so typing on a slow connection isn't overwritten when the save comes back */}
         <fieldset disabled={saving} className="space-y-4">
         <div className="flex items-center justify-between">
@@ -366,7 +384,7 @@ export default function ShopSettings() {
         </fieldset>
       </form>
 
-      <section className="rounded border border-red-200 p-4">
+      <section className="rounded-xl border border-red-200 bg-white p-4 shadow-sm md:p-5">
         <h2 className="mb-2 text-lg font-semibold text-red-700">Danger zone</h2>
         <button type="button" className="rounded border border-red-300 px-4 py-2 text-sm text-red-700 hover:bg-red-50" onClick={removeShop}>
           Delete shop

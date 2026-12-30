@@ -1,6 +1,8 @@
 // Unsaved work across the dashboard: a page says it has some, and the sidebar asks before leaving.
 // Closing or reloading the tab asks too (the browser's own "Leave site?" question).
 
+import { askConfirm } from "./ui/dialogs";
+
 const pending = new Set<string>();
 
 /** Marks (or clears) unsaved work under a name, e.g. "shop-settings" or "product-draft". */
@@ -14,8 +16,15 @@ export function hasUnsaved(): boolean {
 }
 
 /** True when it's fine to leave the page: nothing unsaved, or the owner said yes. */
-export function okToLeave(): boolean {
-  return !hasUnsaved() || window.confirm("You have unsaved changes on this page. Leave without saving?");
+export async function okToLeave(): Promise<boolean> {
+  if (!hasUnsaved()) return true;
+  return askConfirm({
+    title: "Leave without saving?",
+    body: "You have unsaved changes on this page. They will be lost.",
+    confirmLabel: "Leave",
+    cancelLabel: "Stay",
+    danger: true,
+  });
 }
 
 let listening = false;

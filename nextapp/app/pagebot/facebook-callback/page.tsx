@@ -84,7 +84,7 @@ function FacebookCallback() {
   return (
     <div className="max-w-xl space-y-4">
       <h1 className="text-2xl font-bold">Connect a Facebook Page</h1>
-      {error ? <div className="rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
+      {error ? <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
       {!pages && !error ? <p className="text-sm text-gray-500">Getting your Pages from Facebook…</p> : null}
 
       {pages && pages.length === 0 ? (

@@ -1,10 +1,13 @@
 "use client";
 
+import { EmptyState, Skeleton } from "components/pagebot/ui/primitives";
 import { useParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import apiClient from "../../../lib/api-client";
 import { ORDER_STATUSES, Order, OrderStatus, PhoneHistory, errorMessage, secondaryButton } from "components/pagebot/types";
 import { PAGE_SIZES, cursorOf, mergeById } from "components/pagebot/paging";
+import { askConfirm } from "components/pagebot/ui/dialogs";
+import { toast } from "components/pagebot/ui/toast";
 
 const statusStyle: Record<OrderStatus, string> = {
   pending: "bg-yellow-100 text-yellow-800",
@@ -30,12 +33,22 @@ function nextStatuses(o: Order): OrderStatus[] {
 }
 
 /** The question asked before a status change. Every change asks: a mis-tap can't be taken back. */
-function confirmText(o: Order, status: OrderStatus): string {
-  if (status === "cancelled") return `Cancel order #${o.code}? Its stock goes back to the products.`;
+function confirmOf(o: Order, status: OrderStatus) {
+  if (status === "cancelled")
+    return { title: `Cancel order #${o.code}?`, body: "Its stock goes back to the products. This can't be undone.", confirmLabel: "Cancel order", cancelLabel: "Keep order", danger: true };
   if (status === "returned")
-    return `Mark order #${o.code} as returned (the customer refused it or sent it back)? Its stock goes back to the products.`;
+    return {
+      title: `Mark order #${o.code} returned?`,
+      body: "Use this when the customer refused the parcel or sent it back. Its stock goes back to the products. This can't be undone.",
+      confirmLabel: "Mark returned",
+      danger: true,
+    };
   const told = o.source === "messenger" && TOLD_TO_CUSTOMER.includes(status);
-  return `Mark order #${o.code} ${status}?${told ? " The customer gets a Messenger message about it right away." : ""} This can't be undone.`;
+  return {
+    title: `Mark order #${o.code} ${status}?`,
+    body: `${told ? "The customer gets a Messenger message about it right away. " : ""}This can't be undone.`,
+    confirmLabel: `Mark ${status}`,
+  };
 }
 
 /** Earlier orders from this phone number: a quick hint for spotting fake orders. */
@@ -137,7 +150,7 @@ export default function Orders() {
   };
 
   const setStatus = async (order: Order, status: OrderStatus) => {
-    if (!confirm(confirmText(order, status))) return;
+    if (!(await askConfirm(confirmOf(order, status)))) return;
     changes.current += 1;
     setBusy((b) => new Set(b).add(order._id));
     setError("");
@@ -145,6 +158,7 @@ export default function Orders() {
       const res = await apiClient.patch(`/api/pagebot/shops/${shopId}/orders/${order._id}`, { status });
       changes.current += 1;
       setOrders((list) => list.map((o) => (o._id === order._id ? { ...res.data, phoneHistory: o.phoneHistory } : o)));
+      toast(`Order #${order.code} marked ${status}`);
     } catch (err: any) {
       setError(errorMessage(err));
       // The order changed meanwhile (the customer cancelled, another tab): show it as it is now
@@ -180,18 +194,24 @@ export default function Orders() {
         </select>
       </div>
 
-      {error ? <div className="rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
+      {error ? <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
       {refreshError && !error ? (
         <div className="rounded bg-amber-50 p-3 text-sm text-amber-800">
           {stopped ? `Stopped refreshing: ${refreshError}. Reload the page.` : `Couldn't refresh (${refreshError}). Trying again…`}
         </div>
       ) : null}
-      {loading ? <div className="text-sm text-gray-500">Loading…</div> : null}
-      {!loading && !shown.length ? <div className="rounded border p-4 text-sm text-gray-600">No orders.</div> : null}
+      {loading ? <Skeleton rows={3} className="h-40" /> : null}
+      {!loading && !shown.length ? (
+        <EmptyState
+          icon="🛍️"
+          title={filter === "all" ? "No orders yet" : `No ${filter} orders`}
+          body={filter === "all" ? "Orders the bot takes on Messenger show up here, ready for you to confirm and ship." : undefined}
+        />
+      ) : null}
 
       <ul className="space-y-3">
         {shown.map((o) => (
-          <li key={o._id} className="rounded border p-4">
+          <li key={o._id} className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm md:p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="font-mono font-semibold">#{o.code}</span>

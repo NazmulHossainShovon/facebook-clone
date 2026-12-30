@@ -282,7 +282,8 @@ export default function Playground() {
   };
 
   return (
-    <div className="flex h-[calc(100vh-3rem)] max-w-3xl flex-col">
+    // Fits the screen inside the PageBot frame (same sizes as the Inbox)
+    <div className="flex h-[calc(100dvh-10.5rem)] max-w-3xl flex-col md:h-[calc(100dvh-4rem)]">
       <div className="mb-3 flex items-start justify-between gap-2">
         <div>
           <h1 className="text-2xl font-bold">Test Playground</h1>

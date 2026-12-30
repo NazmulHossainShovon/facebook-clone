@@ -107,7 +107,12 @@ export function errorMessage(error: any, fallback = "Something went wrong"): str
   return error?.response?.data?.message || error?.message || fallback;
 }
 
-export const inputClass = "w-full rounded border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none";
-export const labelClass = "mb-1 block text-sm font-medium text-gray-700";
-export const primaryButton = "rounded bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50";
-export const secondaryButton = "rounded border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50";
+// Shared field and button styles (see components/pagebot/ui/primitives.tsx): 44 px tall, 16 px text on
+// phones (smaller text makes phone browsers zoom in on the field)
+export const inputClass =
+  "w-full min-h-11 rounded-lg border border-gray-300 bg-white px-3 py-2 text-base focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50 md:text-sm";
+export const labelClass = "mb-1 block text-sm font-medium text-gray-800";
+export const primaryButton =
+  "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-base font-medium text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 md:text-sm";
+export const secondaryButton =
+  "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-gray-300 bg-white px-4 text-base font-medium text-gray-800 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 md:text-sm";

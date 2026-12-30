@@ -1,5 +1,6 @@
 "use client";
 
+import { EmptyState, Skeleton } from "components/pagebot/ui/primitives";
 import { useParams } from "next/navigation";
 import { FormEvent, useContext, useEffect, useRef, useState } from "react";
 import apiClient from "../../../lib/api-client";
@@ -16,6 +17,8 @@ import {
 } from "components/pagebot/types";
 import { setUnsaved, warnOnTabClose } from "components/pagebot/unsaved";
 import { MAX_PHOTO_BYTES, shrinkImage } from "components/pagebot/shrinkImage";
+import { askConfirm, showLink } from "components/pagebot/ui/dialogs";
+import { toast } from "components/pagebot/ui/toast";
 
 type Draft = {
   name: string;
@@ -116,9 +119,10 @@ export default function Products() {
       await navigator.clipboard.writeText(link);
     } catch {
       // Copying is blocked (an older phone browser, no permission): show the link to copy by hand
-      window.prompt("Copy this link:", link);
+      await showLink({ title: "Copy this link", body: "Copying was blocked by the browser. Select the link and copy it.", link });
       return;
     }
+    toast("Messenger link copied");
     setCopiedId(p._id);
     setTimeout(() => setCopiedId((id) => (id === p._id ? null : id)), 2000);
   };
@@ -131,15 +135,17 @@ export default function Products() {
   useEffect(() => setUnsaved("product-draft", dirty), [dirty]);
 
   /** Asks before throwing away a half-filled form. */
-  const okToDiscard = () => !dirty || confirm("Discard the changes in the product form?");
+  const okToDiscard = async () =>
+    !dirty ||
+    askConfirm({ title: "Discard your changes?", body: "The changes in the product form will be lost.", confirmLabel: "Discard", cancelLabel: "Keep editing", danger: true });
 
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shopId]);
 
-  const startEdit = (p: Product) => {
-    if (editingId === p._id || !okToDiscard()) return;
+  const startEdit = async (p: Product) => {
+    if (editingId === p._id || !(await okToDiscard())) return;
     formGeneration.current += 1;
     setEditingId(p._id);
     setLoadedStock(p.stock);
@@ -226,6 +232,7 @@ export default function Products() {
           : {};
         await apiClient.patch(`/api/pagebot/shops/${shopId}/products/${editingId}`, { ...body, ...stockChange });
       } else await apiClient.post(`/api/pagebot/shops/${shopId}/products`, { ...body, stock, variantStock: variants });
+      toast(editingId ? "Product saved" : "Product added");
       reset();
       await load();
     } catch (err) {
@@ -250,7 +257,15 @@ export default function Products() {
   };
 
   const remove = async (p: Product) => {
-    if (!confirm(`Delete “${p.name}”?`)) return;
+    if (
+      !(await askConfirm({
+        title: `Delete “${p.name}”?`,
+        body: "The bot stops selling it. Its past orders stay. This can't be undone (to stop selling for a while, turn it off instead).",
+        confirmLabel: "Delete product",
+        danger: true,
+      }))
+    )
+      return;
     try {
       await apiClient.delete(`/api/pagebot/shops/${shopId}/products/${p._id}`);
       if (editingId === p._id) reset();
@@ -269,9 +284,9 @@ export default function Products() {
         </p>
       </div>
 
-      {error ? <div className="rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
+      {error ? <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
 
-      <form onSubmit={save} className="space-y-4 rounded border p-4">
+      <form onSubmit={save} className="space-y-4 rounded-xl border border-gray-200 bg-white p-4 shadow-sm md:p-5">
         <h2 className="text-lg font-semibold">{editingId ? "Edit product" : "Add product"}</h2>
         <div className="grid gap-4 md:grid-cols-3">
           <div className="md:col-span-2">
@@ -331,7 +346,7 @@ export default function Products() {
                     <label key={key} className="flex items-center gap-2 rounded border p-2 text-sm">
                       <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{label}</span>
                       <input
-                        className="w-20 rounded border px-2 py-1"
+                        className="min-h-10 w-20 rounded-lg border border-gray-300 px-2 text-base md:text-sm"
                         type="number"
                         min={0}
                         aria-label={`Stock for ${label}`}
@@ -403,19 +418,21 @@ export default function Products() {
             {saving ? "Saving…" : uploading !== null ? "Wait for the photo…" : editingId ? "Save changes" : "Add product"}
           </button>
           {editingId || dirty ? (
-            <button type="button" className={secondaryButton} onClick={() => okToDiscard() && reset()}>
+            <button type="button" className={secondaryButton} onClick={async () => (await okToDiscard()) && reset()}>
               Cancel
             </button>
           ) : null}
         </div>
       </form>
 
-      {loading ? <div className="text-sm text-gray-500">Loading…</div> : null}
-      {!loading && !products.length ? <div className="rounded border p-4 text-sm text-gray-600">No products yet.</div> : null}
+      {loading ? <Skeleton rows={2} className="h-24" /> : null}
+      {!loading && !products.length ? (
+        <EmptyState icon="👗" title="No products yet" body="Add the clothes you sell with the form above. The bot only sells what is listed here." />
+      ) : null}
 
       <ul className="grid gap-3 md:grid-cols-2">
         {products.map((p) => (
-          <li key={p._id} className={`flex gap-3 rounded border p-3 ${p.active ? "" : "opacity-60"}`}>
+          <li key={p._id} className={`flex gap-3 rounded-xl border border-gray-200 bg-white p-3 shadow-sm ${p.active ? "" : "opacity-60"}`}>
             {p.imageUrls[0] ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img src={p.imageUrls[0]} alt="" className="h-20 w-20 flex-none rounded object-cover" />
@@ -438,16 +455,17 @@ export default function Products() {
                   ))}
                 </div>
               ) : null}
-              <div className="mt-2 flex gap-3 text-sm">
-                <button className="text-blue-700 hover:underline" onClick={() => startEdit(p)}>
+              {/* Real buttons (36 px tall) instead of small text links, so a thumb hits the right one */}
+              <div className="-ml-2 mt-2 flex flex-wrap gap-1 text-sm">
+                <button className="min-h-9 rounded-lg px-2 font-medium text-blue-700 hover:bg-blue-50" onClick={() => startEdit(p)}>
                   Edit
                 </button>
-                <button className="text-red-700 hover:underline" onClick={() => remove(p)}>
+                <button className="min-h-9 rounded-lg px-2 font-medium text-red-700 hover:bg-red-50" onClick={() => remove(p)}>
                   Delete
                 </button>
                 {fbPageId ? (
                   <button
-                    className="text-blue-700 hover:underline"
+                    className="min-h-9 rounded-lg px-2 font-medium text-blue-700 hover:bg-blue-50"
                     title="Put this link under the product's post or ad: the bot will know which product the customer means"
                     onClick={() => copyMessengerLink(p)}
                   >

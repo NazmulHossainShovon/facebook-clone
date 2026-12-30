@@ -314,25 +314,30 @@ export default function Inbox() {
   };
 
   return (
-    // Phones: the full screen minus the site header, the PageBot bar and the padding (about 9rem), so the
-    // reply box is on screen
-    <div className="flex h-[calc(100dvh-9rem)] min-h-[24rem] flex-col md:h-[calc(100vh-6.5rem)]">
+    // The full screen minus the frame, so the reply box is always on screen. Phones: top bar (3.5rem), padding
+    // (1rem) and room for the bottom tab bar (6rem); laptops: just the page padding (2 × 2rem)
+    <div className="flex h-[calc(100dvh-10.5rem)] min-h-[24rem] flex-col md:h-[calc(100dvh-4rem)]">
       <h1 className="mb-1 text-2xl font-bold">Inbox</h1>
       <p className={`mb-3 text-sm text-gray-600 ${selectedId ? "hidden md:block" : ""}`}>
         Messenger conversations the bot has handled. Replying here, or from the Page inbox on Facebook, pauses the bot
         for that customer until you resume it.
       </p>
-      {error ? <div className="mb-3 rounded bg-red-50 p-3 text-sm text-red-700">{error}</div> : null}
+      {error ? <div className="mb-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
       {refreshError && !error ? (
         <div className="mb-3 rounded bg-amber-50 p-3 text-sm text-amber-800">
           {stopped ? `Stopped refreshing: ${refreshError}. Reload the page.` : `Couldn't refresh (${refreshError}). Trying again…`}
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden rounded border">
+      <div className="flex min-h-0 flex-1 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
         {/* On a phone only one side shows: the list, or the open chat with a Back button */}
         <ul className={`w-full flex-none overflow-y-auto md:block md:w-72 md:border-r ${selectedId ? "hidden" : ""}`}>
-          {!conversations.length ? <li className="p-4 text-sm text-gray-500">No conversations yet.</li> : null}
+          {!conversations.length ? (
+            <li className="p-6 text-center text-sm text-gray-600">
+              <div className="mb-1 text-3xl" aria-hidden>💬</div>
+              No chats yet. When customers message your Facebook Page, they show up here.
+            </li>
+          ) : null}
           {conversations.map((c) => (
             <li key={c._id}>
               <button
@@ -352,12 +357,12 @@ export default function Inbox() {
                   ) : null}
                 </div>
                 {c.lastReferral ? (
-                  <div className="truncate text-[11px] text-blue-700">
+                  <div className="truncate text-xs text-blue-700">
                     {c.lastReferral.type === "ad" ? "From ad" : "From link"}: {c.lastReferral.title || "—"}
                   </div>
                 ) : null}
                 <div className="truncate text-xs text-gray-500">{c.lastMessagePreview}</div>
-                <div className="text-[10px] text-gray-400">{new Date(c.lastMessageAt).toLocaleString()}</div>
+                <div className="text-xs text-gray-400">{new Date(c.lastMessageAt).toLocaleString()}</div>
               </button>
             </li>
           ))}
@@ -446,7 +451,7 @@ export default function Inbox() {
                       m.notDelivered ? "border-2 border-dashed border-red-400 opacity-80" : ""
                     }`}
                   >
-                    <div className="mb-0.5 text-[10px] opacity-70">
+                    <div className="mb-0.5 text-xs opacity-70">
                       {roleLabel[m.role]} · {new Date(m.createdAt).toLocaleTimeString()}
                     </div>
                     {m.notDelivered ? (
@@ -456,7 +461,7 @@ export default function Inbox() {
                     ) : null}
                     {m.text}
                     {m.editedAt ? (
-                      <div className="mt-1 text-[11px] italic opacity-70">
+                      <div className="mt-1 text-xs italic opacity-70">
                         ✏️ edited{m.originalText !== undefined ? ` · first said: “${m.originalText}”` : ""}
                       </div>
                     ) : null}
