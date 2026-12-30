@@ -12,6 +12,7 @@ import { encryptToken, decryptToken, tryDecryptToken } from "../services/pagebot
 import { unsafeUrlReason } from "../services/pagebot/safeFetch";
 import {
   getPageInfo,
+  isDeadTokenError,
   isValidSignature,
   checkPageToken,
   facebookUserId,
@@ -67,7 +68,8 @@ pagebotRouter.get("/webhook", (req, res) => {
 
 // index.ts gives this route the raw body (express.raw) so the signature can be checked
 pagebotRouter.post("/webhook", async (req, res) => {
-  const appSecret = process.env.FB_APP_SECRET;
+  // Trimmed like the login code does: a stray space or newline in the setting must not break every webhook
+  const appSecret = process.env.FB_APP_SECRET?.trim();
   const raw: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
   if (!appSecret) {
     console.error("[pagebot] FB_APP_SECRET is not set: rejecting webhook");
@@ -88,10 +90,12 @@ pagebotRouter.post("/webhook", async (req, res) => {
   }
 
   const events: { pageId: string; event: FbMessagingEvent }[] = [];
-  if (payload?.object === "page") {
-    for (const entry of payload.entry || []) {
-      for (const event of (entry.messaging || []) as FbMessagingEvent[]) {
-        if (handledEvent(event)) events.push({ pageId: String(entry.id), event });
+  // Only Facebook can sign, but an odd shape (no list, a null event, no sender) must never crash the server
+  if (payload?.object === "page" && Array.isArray(payload.entry)) {
+    for (const entry of payload.entry) {
+      if (!entry?.id || !Array.isArray(entry.messaging)) continue;
+      for (const event of entry.messaging as FbMessagingEvent[]) {
+        if (wellFormedEvent(event) && handledEvent(event)) events.push({ pageId: String(entry.id), event });
       }
     }
   }
@@ -110,8 +114,18 @@ pagebotRouter.post("/webhook", async (req, res) => {
 
   // Answer Facebook right away (it retries slow webhooks), then do the work
   res.sendStatus(200);
-  events.forEach(({ pageId, event }, i) => enqueueMessagingEvent(pageId, event, storedIds[i]));
+  events.forEach(({ pageId, event }, i) =>
+    enqueueMessagingEvent(pageId, event, storedIds[i]).catch((error) =>
+      console.error("[pagebot] could not handle a webhook event (it stays recorded and is replayed):", error?.message)
+    )
+  );
 });
+
+/** A messaging event with the sender and Page ids the bot needs. */
+function wellFormedEvent(event: unknown): event is FbMessagingEvent {
+  const e = event as FbMessagingEvent | null;
+  return Boolean(e && typeof e === "object" && e.sender?.id && e.recipient?.id);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Facebook's callbacks about people who used "Connect with Facebook"
@@ -120,7 +134,7 @@ pagebotRouter.post("/webhook", async (req, res) => {
 // ---------------------------------------------------------------------------------------------
 
 function signedRequestUser(req: Request, res: Response): string | null {
-  const appSecret = process.env.FB_APP_SECRET;
+  const appSecret = process.env.FB_APP_SECRET?.trim();
   if (!appSecret) {
     console.error("[pagebot] FB_APP_SECRET is not set: rejecting a Facebook callback");
     res.sendStatus(500);
@@ -351,14 +365,40 @@ shops.delete(
 
 // --- Facebook Page connection --------------------------------------------------------------
 
+export const PAGE_IN_ANOTHER_SHOP =
+  "This Facebook Page is connected to another PageBot shop, and that shop's access to it still works. Its owner must disconnect it first.";
+
+/**
+ * True when a shop can no longer use its Page: Facebook already refused its token, the token can't be
+ * read, or Facebook refuses it now. A network error or anything else counts as still working.
+ */
+async function pageAccessIsDead(shop: IPagebotShop): Promise<boolean> {
+  if (shop.fbTokenError) return true;
+  const token = shop.fbPageAccessTokenEnc ? tryDecryptToken(shop.fbPageAccessTokenEnc) : undefined;
+  if (!token || !shop.fbPageId) return true;
+  try {
+    await getPageInfo(shop.fbPageId, token);
+    return false;
+  } catch (error: any) {
+    if (!isDeadTokenError(error)) return false;
+    await PagebotShop.updateOne(
+      { _id: shop._id, fbTokenError: { $exists: false } },
+      { fbTokenError: error?.message || "Facebook rejected the Page token", fbTokenErrorAt: new Date() }
+    );
+    return true;
+  }
+}
+
 /**
  * Connects a Page to the shop: checks the token belongs to that Page, subscribes the Page to our
  * webhook and saves the token encrypted. Shared by "Connect with Facebook" and the pasted-token form.
  */
 async function connectPage(shop: IPagebotShop, pageId: string, token: string, res: Response, connectedBy?: string): Promise<void> {
-  const taken = await PagebotShop.findOne({ fbPageId: pageId, _id: { $ne: shop._id } });
-  if (taken) {
-    res.status(409).json({ message: "This Facebook Page is already connected to another shop" });
+  // A Page belongs to one shop. Another shop may give it up only if its access to the Page is gone
+  // (e.g. someone who left connected it, then lost their role): then whoever manages the Page now takes it.
+  const taken = await PagebotShop.findOne({ fbPageId: pageId, _id: { $ne: shop._id } }).select("+fbPageAccessTokenEnc");
+  if (taken && !(await pageAccessIsDead(taken))) {
+    res.status(409).json({ message: PAGE_IN_ANOTHER_SHOP });
     return;
   }
   let page: { id: string; name: string };
@@ -369,6 +409,17 @@ async function connectPage(shop: IPagebotShop, pageId: string, token: string, re
   } catch (error: any) {
     res.status(400).json({ message: error.message });
     return;
+  }
+  if (taken) {
+    // The new connector proved they manage the Page: the old shop lets it go (its chats and orders stay)
+    await PagebotShop.updateOne(
+      { _id: taken._id, fbPageId: pageId },
+      {
+        $set: { fbPageLostAt: new Date(), fbPageLostReason: `"${page.name}" was connected to another PageBot shop by someone who manages the Page, because this shop's access to it had stopped working.` },
+        $unset: { fbPageId: 1, fbPageName: 1, fbPageAccessTokenEnc: 1, fbConnectedAt: 1, fbConnectedBy: 1 },
+      }
+    );
+    console.log(`[pagebot] Page ${pageId} moved from shop ${taken._id} (dead token) to shop ${shop._id}`);
   }
   const previous = await PagebotShop.findById(shop._id).select("+fbPageAccessTokenEnc");
   try {
@@ -385,6 +436,8 @@ async function connectPage(shop: IPagebotShop, pageId: string, token: string, re
         $unset: {
           fbTokenError: "",
           fbTokenErrorAt: "",
+          fbPageLostAt: "",
+          fbPageLostReason: "",
           fbLoginPages: "",
           fbLoginPagesAt: "",
           fbLoginUserId: "",
@@ -396,7 +449,7 @@ async function connectPage(shop: IPagebotShop, pageId: string, token: string, re
     // Two shops connecting the same Page at the same moment: both passed the check above, and the
     // unique index lets only one win (B8). The Page's webhook subscription is the winner's too, so leave it.
     if (error?.code !== 11000) throw error;
-    res.status(409).json({ message: "This Facebook Page is already connected to another shop" });
+    res.status(409).json({ message: PAGE_IN_ANOTHER_SHOP });
     return;
   }
   // Switched to another Page: stop the old one's webhook (only now that the new one is saved)
@@ -539,7 +592,8 @@ async function loginPagesForBrowser(shopId: mongoose.Types.ObjectId) {
   const shop = await PagebotShop.findById(shopId).select("+fbLoginPages +fbLoginPagesAt");
   if (!shop?.fbLoginPages || !shop.fbLoginPagesAt || Date.now() - shop.fbLoginPagesAt.getTime() > LOGIN_PAGES_MS) return [];
   const ids = shop.fbLoginPages.map((p) => p.id);
-  const elsewhere = await PagebotShop.find({ fbPageId: { $in: ids }, _id: { $ne: shopId } }).select("fbPageId");
+  // A Page whose other shop already lost access (dead token) can be picked: connecting takes it over
+  const elsewhere = await PagebotShop.find({ fbPageId: { $in: ids }, _id: { $ne: shopId }, fbTokenError: { $exists: false } }).select("fbPageId");
   const taken = new Set(elsewhere.map((s) => s.fbPageId));
   return shop.fbLoginPages.map((p) => ({
     id: p.id,
@@ -989,10 +1043,14 @@ function playgroundLimit(req: ShopRequest, res: Response, next: NextFunction): v
   next();
 }
 
+/** The playground's photos come as base64; index.ts leaves this body unread so it is read only here. */
+export const PLAYGROUND_BODY_LIMIT = "15mb";
+
 shops.post(
   "/:shopId/playground",
   loadShop,
   playgroundLimit,
+  express.json({ limit: PLAYGROUND_BODY_LIMIT }),
   asyncHandler(async (req: ShopRequest, res) => {
     const body = parse(playgroundBody, req.body, res);
     if (!body) return;

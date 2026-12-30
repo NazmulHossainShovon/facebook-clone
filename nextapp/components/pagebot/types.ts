@@ -15,6 +15,9 @@ export type Shop = {
   /** Facebook rejected the Page token: the owner must reconnect. */
   fbTokenError?: string;
   fbTokenErrorAt?: string;
+  /** Another shop took this shop's Page over after the token here stopped working. */
+  fbPageLostAt?: string;
+  fbPageLostReason?: string;
 };
 
 export type Product = {

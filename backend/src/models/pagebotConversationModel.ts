@@ -7,6 +7,11 @@ export interface IPagebotConversation extends Document {
   shopId: mongoose.Types.ObjectId;
   /** Page-scoped user ID Facebook gives the customer. */
   psid: string;
+  /**
+   * The Facebook Page the chat came in on. A customer id (psid) only works on its own Page, so after
+   * "Switch Page" older chats can't be answered. Missing on chats saved before this was added.
+   */
+  pageId?: string;
   customerName?: string;
   /** Human takeover: the bot stays quiet in this thread until the owner turns it back on. */
   botPaused: boolean;
@@ -51,6 +56,7 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
   {
     shopId: { type: Schema.Types.ObjectId, required: true, index: true },
     psid: { type: String, required: true },
+    pageId: { type: String },
     customerName: { type: String },
     botPaused: { type: Boolean, default: false },
     needsHuman: { type: Boolean, default: false },

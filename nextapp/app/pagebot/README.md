@@ -21,7 +21,7 @@ This file is the running record of the product: what it does, how it works, how 
 * **Ads and product links**: A customer who opens the chat from a click-to-Messenger ad or from a product's m.me link (Products → "Copy Messenger link") is understood: "eta koto?" is about that ad's or link's product (see "Ads and m.me links").
 * **Customer files kept**: photos, videos, voice messages, files and the photos of ads and shared posts are copied to our own private storage in the background, because Facebook's links expire. The Inbox shows them through short-lived private links; copies are deleted after 90 days (videos after 30) (see "Customer files").
 * **Survives restarts**: Chats a backend restart left unanswered are answered when the server starts (see "After a restart").
-* **Dead Page token warning**: When Facebook stops accepting the Page token, the dashboard shows "Page needs reconnecting" (see "When the Page token stops working").
+* **Dead Page token warning**: When Facebook stops accepting the Page token, the dashboard shows "Page needs reconnecting" (see "When the Page token stops working"). Messages are still saved for 7 days, and someone who manages the Page can connect it to another shop (see "Backend fixes, group E").
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
 * **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered; or cancelled; or **returned** when the customer refused the parcel).
 * **Fake order guards**: at most 2 pending orders per chat (a third goes to the owner), a "returned" status that puts the stock back, and a phone history badge on every order ("new customer", or "⚠️ 2 other orders · 1 returned") so the owner can spot fake cash-on-delivery orders (see "Fake order guards").
@@ -453,6 +453,27 @@ Problems found by a fresh review of the conversation and order code. Tests: "gro
    * The per-item limit counts all lines of one product together.
    * A location, contact card or other item the bot can't open is saved as "[customer sent a location that the bot cannot open]", so the bot answers instead of staying silent.
    * An edit that arrives while the bot is answering gets the edit note, so it is answered too.
+
+### Backend fixes, group E (2026-12-31)
+
+Problems from the same review, in the API, the webhook and the background jobs. Tests: "group E" in `pagebot.test.ts`.
+
+1. **Big request bodies only for the playground, after login.** Before, every `/api/pagebot/shops/...` request could send 15 MB of JSON, read before the login check: an easy way to fill the server's memory. Now every JSON body is limited to the default 100 kb (`index.ts`), except the playground's (base64 photos). That one is left unread by `index.ts` and read in its route (`PLAYGROUND_BODY_LIMIT`), only after login, the shop owner check and the rate limit.
+2. **A Page held by a shop that lost access can be taken over.** A Page belongs to one shop, so if someone who later lost their Page role (a former employee) had connected it, the real owner got "already connected to another shop" forever.
+   * `connectPage` now lets the new connector (who just proved they manage the Page with a working token) take it, if the other shop's access is gone (`pageAccessIsDead`): Facebook already refused its token, the token can't be read, or Facebook refuses it now (code 190).
+   * If the other shop's access still works, it stays refused (`PAGE_IN_ANOTHER_SHOP`).
+   * The old shop keeps its chats and orders and shows "This shop no longer has its Facebook Page" with the reason (`fbPageLostReason`). The login Page picker lets such a Page be picked.
+   * While a shop's token is dead, customer messages are still saved, but only for 7 days (`DEAD_TOKEN_KEEP_MS`). After that the Page may be someone else's.
+3. **Deleting a shop leaves nothing behind.**
+   * The shop lets go of its Page first, so webhook events that arrive during the delete find no shop.
+   * A `PagebotShopDeletion` record is kept, and an hourly sweep (`sweepDeletedShops`, started by `startShopSweep`) deletes anything a running bot turn still saved for that shop. It also deletes the stored files again if storage was down at delete time.
+   * The record goes once a sweep finds storage working and the delete is an hour old.
+4. **Smaller ones.**
+   * The webhook skips odd bodies (no entry list, a null event, no sender) instead of crashing, and a failed event is logged (it stays recorded and is replayed).
+   * `FB_APP_SECRET` is trimmed for webhooks and Facebook callbacks too, as the login code already did, so a stray newline in the setting no longer rejects every webhook.
+   * Conversations remember their Page (`pageId`). After "Switch Page", chats from the old Page can't get owner replies or order notices (`OTHER_PAGE_CHAT`, as a clear error), and the bot doesn't re-answer them after a restart. Chats saved before this get the Page when their next message comes in.
+   * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
+   * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
 ### Why the AI does not retype the order on "confirm"
 

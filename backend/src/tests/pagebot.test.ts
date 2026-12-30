@@ -78,6 +78,11 @@ import { DEMO_SHOP_NAME } from "../services/pagebot/demoShop";
 import { EDIT_ANSWER_WINDOW_MS, answerConversation, runAiTurn, HANDOFF_FALLBACK, REVIEW_TTL_MS, NO_ANSWER_REASON } from "../services/pagebot/botEngine";
 import { CHANGE_DROPPED, NOT_CONFIRMED_YET, NOT_PLACED_YET, lateMessagesLast, sendOwnerReply, withoutFalseClaims } from "../services/pagebot/botEngine";
 import { cancelOrder, stockFor } from "../services/pagebot/orderService";
+import { DEAD_TOKEN_KEEP_MS, OTHER_PAGE_CHAT } from "../services/pagebot/botEngine";
+import { PAGE_IN_ANOTHER_SHOP } from "../routers/pagebotRouter";
+import { SWEEP_AFTER_MS, sweepDeletedShops } from "../services/pagebot/shopCleanup";
+import { PagebotShopDeletion } from "../models/pagebotShopDeletionModel";
+import { mapLimit } from "../services/pagebot/catalogSheets";
 
 const mockedGraph = graph as jest.Mocked<typeof graph>;
 const mockedAi = ai as jest.Mocked<typeof ai>;
@@ -1816,7 +1821,8 @@ describe("Connect with Facebook", () => {
 
   beforeAll(async () => {
     shopId = String((await PagebotShop.create({ ownerId: owner._id, name: "Login Shop" }))._id);
-    await PagebotShop.create({ ownerId: stranger._id, name: "Someone Else", fbPageId: "5550002" });
+    // A shop whose Page access still works (a shop whose token died would give the Page up: group E)
+    await PagebotShop.create({ ownerId: stranger._id, name: "Someone Else", fbPageId: "5550002", fbPageAccessTokenEnc: encryptToken("their-token") });
   });
   beforeEach(() => {
     process.env.FB_APP_ID = "1931914158180350";
@@ -2763,7 +2769,7 @@ describe("group B batch 1: security", () => {
         request(app).post(`/api/pagebot/shops/${shop._id}/facebook`).set(auth()).send({ pageId: "6161616161", pageAccessToken: "x".repeat(30) });
       const results = await Promise.all([connect(a), connect(b)]);
       expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-      expect(results.find((r) => r.status === 409)!.body.message).toMatch(/already connected/);
+      expect(results.find((r) => r.status === 409)!.body.message).toMatch(/connected to another PageBot shop/);
       expect(await PagebotShop.countDocuments({ fbPageId: "6161616161" })).toBe(1);
       mockedGraph.getPageInfo.mockReset();
     });
@@ -3345,3 +3351,141 @@ describe("group D: bot and order edge cases", () => {
 });
 
 type ChatTurnLike = { role: "customer" | "bot" | "owner"; text: string };
+
+describe("group E: backend API edge cases", () => {
+  const auth = () => ({ Authorization: `Bearer ${generateToken(owner)}` });
+  const signedPost = (body: string) =>
+    request(app).post("/api/pagebot/webhook").set("Content-Type", "application/json").set("X-Hub-Signature-256", sign(body)).send(body);
+  afterEach(() => {
+    mockedGraph.getPageInfo.mockReset();
+    mockedGraph.subscribePageToApp.mockReset();
+    mockedAi.generateReply.mockReset();
+    jest.restoreAllMocks();
+  });
+
+  it("E1: big bodies are read only by the playground, after login", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Body Shop" });
+    const big = JSON.stringify({ name: "x".repeat(300_000), price: 1 });
+    // Any other shop route: the 100 kb limit applies before anything else
+    const product = await request(app).post(`/api/pagebot/shops/${shop._id}/products`).set("Content-Type", "application/json").send(big);
+    expect(product.status).toBe(413);
+    // The playground without login: refused before the body is read
+    const anon = await request(app).post(`/api/pagebot/shops/${shop._id}/playground`).set("Content-Type", "application/json").send(big);
+    expect(anon.status).toBe(401);
+    // ...and with login a body over 100 kb is still accepted there (the route checks its shape)
+    const owned = await request(app).post(`/api/pagebot/shops/${shop._id}/playground`).set(auth()).set("Content-Type", "application/json").send(big);
+    expect(owned.status).not.toBe(413);
+  });
+
+  it("E2: a shop whose Page access died gives the Page up to someone who manages it now", async () => {
+    const old = await PagebotShop.create({ ownerId: stranger._id, name: "Old Shop", fbPageId: "7070707070", fbPageName: "Boutique", fbPageAccessTokenEnc: encryptToken("old-token") });
+    const mine = await PagebotShop.create({ ownerId: owner._id, name: "New Shop" });
+    mockedGraph.subscribePageToApp.mockResolvedValue(undefined);
+    const connect = () =>
+      request(app).post(`/api/pagebot/shops/${mine._id}/facebook`).set(auth()).send({ pageId: "7070707070", pageAccessToken: "new-token-".padEnd(30, "x") });
+
+    // The old shop's token still works: refused
+    mockedGraph.getPageInfo.mockImplementation(async (id: string) => ({ id, name: "Boutique" }));
+    const refused = await connect();
+    expect(refused.status).toBe(409);
+    expect(refused.body.message).toBe(PAGE_IN_ANOTHER_SHOP);
+
+    // Facebook now refuses the old shop's token (code 190): the Page moves
+    mockedGraph.getPageInfo.mockImplementation(async (id: string, token: string) => {
+      if (token === "old-token") throw Object.assign(new Error("Error validating access token"), { code: 190 });
+      return { id, name: "Boutique" };
+    });
+    const moved = await connect();
+    expect(moved.status).toBe(200);
+    expect(moved.body.fbPageId).toBe("7070707070");
+    const before = (await PagebotShop.findById(old._id))!;
+    expect(before.fbPageId).toBeUndefined();
+    expect(before.fbPageLostReason).toMatch(/connected to another PageBot shop/);
+    expect(before.fbPageLostAt).toBeTruthy();
+  });
+
+  it("E2: customer messages stop being saved 7 days after a shop's token died", async () => {
+    const PAGE = "7171717171";
+    const shop = await PagebotShop.create({
+      ownerId: owner._id,
+      name: "Dead Token Shop",
+      fbPageId: PAGE,
+      fbPageAccessTokenEnc: encryptToken("tok"),
+      fbTokenError: "Error validating access token",
+      fbTokenErrorAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
+    });
+    const send = (text: string) => enqueueMessagingEvent(PAGE, { sender: { id: "dt-1" }, recipient: { id: PAGE }, message: { mid: `dt_${++midCounter}`, text } } as any);
+    await send("2 days dead: kept");
+    expect(await PagebotMessage.exists({ shopId: shop._id, text: "2 days dead: kept" })).toBeTruthy();
+    await PagebotShop.updateOne({ _id: shop._id }, { fbTokenErrorAt: new Date(Date.now() - DEAD_TOKEN_KEEP_MS - 60_000) });
+    await send("8 days dead: not kept");
+    expect(await PagebotMessage.exists({ shopId: shop._id, text: "8 days dead: not kept" })).toBeNull();
+  });
+
+  it("E3: deleting a shop lets go of its Page first, and the sweep removes what came in meanwhile", async () => {
+    const wipe = jest.spyOn(s3, "deleteObjectsWithPrefix").mockRejectedValueOnce(new Error("storage down")).mockResolvedValue(0);
+    mockedGraph.unsubscribePageFromApp.mockResolvedValue(undefined);
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Doomed Shop", fbPageId: "7272727272", fbPageAccessTokenEnc: encryptToken("tok") });
+    const res = await request(app).delete(`/api/pagebot/shops/${shop._id}`).set(auth());
+    expect(res.status).toBe(204);
+    expect(await PagebotShop.exists({ fbPageId: "7272727272" })).toBeNull();
+    const record = (await PagebotShopDeletion.findOne({ shopId: shop._id }))!;
+    expect(record.failedSweeps).toBe(1); // storage was down: the files are deleted again later
+
+    // A bot turn that was already running saves a message for the deleted shop
+    await PagebotMessage.create({ shopId: shop._id, conversationId: new mongoose.Types.ObjectId(), role: "bot", text: "late reply" });
+    await sweepDeletedShops(Date.now());
+    expect(await PagebotMessage.exists({ shopId: shop._id })).toBeNull();
+    expect(await PagebotShopDeletion.exists({ shopId: shop._id })).toBeTruthy(); // too recent to stop sweeping
+    await sweepDeletedShops(Date.now() + SWEEP_AFTER_MS + 1000);
+    expect(await PagebotShopDeletion.exists({ shopId: shop._id })).toBeNull();
+    // Delete (failed), first sweep, last sweep; other deleted shops from earlier tests are swept too
+    expect(wipe.mock.calls.filter((c) => String(c[0]).includes(String(shop._id)))).toHaveLength(3);
+  });
+
+  it("E4: odd webhook bodies are answered without crashing", async () => {
+    for (const body of [
+      { object: "page", entry: "not a list" },
+      { object: "page", entry: [null, { id: "1", messaging: "nope" }] },
+      { object: "page", entry: [{ id: "1", messaging: [null, { message: { mid: "x", text: "no sender" } }, 5] }] },
+    ]) {
+      const res = await signedPost(JSON.stringify(body));
+      expect(res.status).toBe(200);
+    }
+    expect(await PagebotWebhookEvent.countDocuments({ "event.message.mid": "x" })).toBe(0);
+  });
+
+  it("E4: a stray newline in the app secret setting doesn't break the webhook", async () => {
+    const saved = process.env.FB_APP_SECRET;
+    process.env.FB_APP_SECRET = `${APP_SECRET}\n`;
+    try {
+      const res = await signedPost(JSON.stringify({ object: "page", entry: [] }));
+      expect(res.status).toBe(200);
+    } finally {
+      process.env.FB_APP_SECRET = saved;
+    }
+  });
+
+  it("E4: chats from a Page the shop switched away from can't be answered from here", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Switched Shop", fbPageId: "7373737373", fbPageAccessTokenEnc: encryptToken("tok") });
+    const oldChat = await PagebotConversation.create({ shopId: shop._id, psid: "old-psid", pageId: "1111111111" });
+    const res = await request(app).post(`/api/pagebot/shops/${shop._id}/conversations/${oldChat._id}/reply`).set(auth()).send({ text: "hello" });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe(OTHER_PAGE_CHAT);
+    expect(mockedGraph.sendText.mock.calls.some((c) => c[0] === "old-psid")).toBe(false);
+  });
+
+  it("E4: photos are decoded a few at a time, in order", async () => {
+    let running = 0;
+    let most = 0;
+    const out = await mapLimit([1, 2, 3, 4, 5, 6, 7, 8, 9], 4, async (n) => {
+      running++;
+      most = Math.max(most, running);
+      await new Promise((r) => setTimeout(r, 5));
+      running--;
+      return n * 2;
+    });
+    expect(out).toEqual([2, 4, 6, 8, 10, 12, 14, 16, 18]);
+    expect(most).toBe(4);
+  });
+});

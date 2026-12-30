@@ -225,10 +225,15 @@ export async function removeExpiredMedia(now = Date.now()): Promise<number> {
 }
 
 /** Deletes every stored file of a shop (when the shop is deleted or the demo shop replaced). */
-export async function deleteShopMedia(shopId: mongoose.Types.ObjectId | string): Promise<void> {
-  await deleteObjectsWithPrefix(shopMediaPrefix(shopId), privateBucket).catch((error) =>
-    console.warn(`[pagebot] could not delete a shop's stored media: ${error?.message}`)
-  );
+/** Deletes all of a shop's stored customer files. False when storage refused (the caller retries later). */
+export async function deleteShopMedia(shopId: mongoose.Types.ObjectId | string): Promise<boolean> {
+  try {
+    await deleteObjectsWithPrefix(shopMediaPrefix(shopId), privateBucket);
+    return true;
+  } catch (error: any) {
+    console.warn(`[pagebot] could not delete a shop's stored media: ${error?.message}`);
+    return false;
+  }
 }
 
 // --- hourly job ---------------------------------------------------------------------------------

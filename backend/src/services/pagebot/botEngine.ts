@@ -781,7 +781,7 @@ const quote = (text: string) => (text.length > EDIT_QUOTE ? `${text.slice(0, EDI
  */
 async function saveMessageEdit(pageId: string, psid: string, edit: NonNullable<FbMessagingEvent["message_edit"]>): Promise<boolean> {
   const shop = await PagebotShop.findOne({ fbPageId: pageId });
-  if (!shop || !edit?.mid) return false;
+  if (!shop || !edit?.mid || tokenDeadTooLong(shop)) return false;
   const original = await PagebotMessage.findOne({ shopId: shop._id, mid: edit.mid });
   if (!original || original.role !== "customer") return false; // unknown, or an edit of a Page message
   const newText = (edit.text || "").trim();
@@ -831,10 +831,15 @@ async function saveMessageEdit(pageId: string, psid: string, edit: NonNullable<F
 
 async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: string) {
   let conversation = await PagebotConversation.findOne({ shopId: shop._id, psid });
+  if (conversation && !conversation.pageId && shop.fbPageId) {
+    // A chat saved before pageId existed: its new message came in on the shop's Page, so it is that Page's
+    await PagebotConversation.updateOne({ _id: conversation._id }, { pageId: shop.fbPageId });
+    conversation.pageId = shop.fbPageId;
+  }
   if (!conversation) {
     const customerName = await getCustomerName(psid, token);
     try {
-      conversation = await PagebotConversation.create({ shopId: shop._id, psid, customerName });
+      conversation = await PagebotConversation.create({ shopId: shop._id, psid, customerName, pageId: shop.fbPageId });
     } catch (error: any) {
       if (error?.code !== 11000) throw error;
       conversation = await PagebotConversation.findOne({ shopId: shop._id, psid });
@@ -903,6 +908,15 @@ function ownerTookOver(conversation: IPagebotConversation) {
   return { botPaused: true, autoResumeAt, pendingOrder: null, takenOverAt: new Date() };
 }
 
+/**
+ * While a shop's Page token doesn't work, customer messages are still saved, so the owner sees them
+ * after reconnecting. After this long they are not: the Page may be someone else's by now.
+ */
+export const DEAD_TOKEN_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+function tokenDeadTooLong(shop: IPagebotShop): boolean {
+  return Boolean(shop.fbTokenError && shop.fbTokenErrorAt && Date.now() - shop.fbTokenErrorAt.getTime() > DEAD_TOKEN_KEEP_MS);
+}
+
 /** Our Meta app's id (FB_APP_ID): Facebook puts it on the echoes of messages this app sent. */
 function sentByUs(appId: number | string | undefined): boolean {
   const ours = process.env.FB_APP_ID?.trim();
@@ -913,6 +927,7 @@ function sentByUs(appId: number | string | undefined): boolean {
 async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent): Promise<boolean> {
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
   if (!shop || !shop.fbPageAccessTokenEnc) return false;
+  if (tokenDeadTooLong(shop)) return false;
   // Unreadable: the message is still saved (the Graph lookups below just come back empty), the bot won't answer
   const token = (await pageToken(shop)) ?? "";
 
@@ -1047,7 +1062,13 @@ export async function resumeUnansweredChats(): Promise<number> {
   }).select("_id fbPageId");
   let answered = 0;
   for (const shop of shops) {
-    const chats = await PagebotConversation.find({ shopId: shop._id, botPaused: { $ne: true }, lastMessageAt: { $gte: since } }).select("_id psid");
+    const chats = await PagebotConversation.find({
+      shopId: shop._id,
+      botPaused: { $ne: true },
+      lastMessageAt: { $gte: since },
+      // Chats from a Page the shop switched away from can't be answered any more
+      $or: [{ pageId: shop.fbPageId }, { pageId: { $exists: false } }],
+    }).select("_id psid");
     for (const chat of chats) {
       if (!(await waitsForReply(chat._id))) continue;
       await inChain(`${shop.fbPageId}:${chat.psid}`, () => answerConversation(shop.fbPageId!, chat.psid));
@@ -1324,6 +1345,7 @@ export async function notifyOrderStatus(
   if (shop.fbTokenError) return record(false, "Facebook no longer accepts this shop's Page token. Reconnect the Page on the shop page.");
   const conversation = await PagebotConversation.findOne({ _id: order.conversationId, shopId });
   if (!conversation) return record(false, "The chat for this order was not found");
+  if (fromAnotherPage(conversation, shop)) return record(false, OTHER_PAGE_CHAT);
   const lastFromCustomer = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" })
     .sort({ createdAt: -1 })
     .select("createdAt");
@@ -1546,6 +1568,12 @@ function replyNote(target: IPagebotMessage | undefined): string {
   return `[replying to ${who}${parts.length ? `: ${parts.join(" ")}` : ""}]`;
 }
 
+export const OTHER_PAGE_CHAT =
+  "This chat came in on another Facebook Page this shop was connected to before, so it can't be answered from here. Reply from that Page's inbox, or call the customer.";
+/** The chat came in on a Page the shop has switched away from (its customer id doesn't work on the new Page). */
+const fromAnotherPage = (conversation: IPagebotConversation, shop: IPagebotShop) =>
+  Boolean(conversation.pageId && shop.fbPageId && conversation.pageId !== shop.fbPageId);
+
 /** Saves (or takes over the echo of) one part of an owner reply. */
 async function saveOwnerMessage(shopId: mongoose.Types.ObjectId, conversationId: mongoose.Types.ObjectId, text: string, mid?: string) {
   if (!mid) return PagebotMessage.create({ shopId, conversationId, role: "owner", text });
@@ -1569,6 +1597,7 @@ export async function sendOwnerReply(shopId: string, conversationId: string, tex
   if (!shop?.fbPageAccessTokenEnc) throw new Error("This shop has no connected Facebook Page");
   const conversation = await PagebotConversation.findOne({ _id: conversationId, shopId: shop._id });
   if (!conversation) throw new Error("Conversation not found");
+  if (fromAnotherPage(conversation, shop)) throw new Error(OTHER_PAGE_CHAT);
   const token = await pageToken(shop);
   if (token === undefined) throw new Error(UNREADABLE_TOKEN_MESSAGE);
   let mids: string[];

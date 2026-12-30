@@ -187,8 +187,15 @@ export default function ShopSettings() {
             Page&apos;s access token
             {shop.fbTokenErrorAt ? ` on ${new Date(shop.fbTokenErrorAt).toLocaleString()}` : ""}. This happens when the
             Page admin changes their Facebook password, loses their role on the Page, or removes the app. Customer
-            messages are still saved in the Inbox. Click “Connect with Facebook” below to connect it again.
+            messages are still saved in the Inbox for 7 days. Someone who manages the Page can also connect it to
+            another PageBot shop now. Click “Connect with Facebook” below to connect it again.
             <span className="mt-1 block text-xs text-red-600">{shop.fbTokenError}</span>
+          </div>
+        ) : null}
+        {!shop.fbPageId && shop.fbPageLostReason ? (
+          <div className="mb-3 rounded bg-amber-50 p-3 text-sm text-amber-800 [overflow-wrap:anywhere]">
+            <strong>This shop no longer has its Facebook Page.</strong> {shop.fbPageLostReason}
+            {shop.fbPageLostAt ? ` (${new Date(shop.fbPageLostAt).toLocaleString()})` : ""} Your chats and orders are still here.
           </div>
         ) : null}
         {shop.fbPageId && !shop.fbTokenError ? (

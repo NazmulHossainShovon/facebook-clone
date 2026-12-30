@@ -32,6 +32,7 @@ import passport from "./config/passport";
 import { isAuth } from "./utils";
 import { replayWebhookEvents, resumeUnansweredChats } from "./services/pagebot/botEngine";
 import { startMediaJobs } from "./services/pagebot/mediaStore";
+import { startShopSweep } from "./services/pagebot/shopCleanup";
 
 export const userSocketMap = new Map<string, string>();
 
@@ -106,12 +107,15 @@ app.use(
 
 // Use raw body parser specifically for Paddle webhooks before the JSON parser
 app.use("/paddle/webhook", express.raw({ type: "application/json" }));
-// PageBot: Facebook signs the raw webhook body, so keep it raw. The dashboard playground sends
-// photos as base64, so its JSON may be bigger than the default 100kb.
+// PageBot: Facebook signs the raw webhook body, so keep it raw.
 app.use("/api/pagebot/webhook", express.raw({ type: "*/*", limit: "5mb" }));
-app.use("/api/pagebot/shops", express.json({ limit: "15mb" }));
 
-app.use(express.json());
+// Every JSON body is limited to the default 100kb, except the PageBot playground's (photos as
+// base64, up to 15 MB): that one is read inside its route, only after login, the shop owner check
+// and the rate limit (pagebotRouter.ts), so no one can make the server read big bodies unasked.
+const PAGEBOT_PLAYGROUND = /^\/api\/pagebot\/shops\/[^/]+\/playground\/?$/;
+const json = express.json();
+app.use((req, res, next) => (PAGEBOT_PLAYGROUND.test(req.path) ? next() : json(req, res, next)));
 app.use(express.urlencoded({ extended: true }));
 
 // Initialize passport
@@ -174,6 +178,10 @@ if (process.env.NODE_ENV !== "test") {
   // Local storage starts empty: create the bucket on first run
   ensureBucket()
     .catch((error) => console.error("Object storage is not reachable; uploads will fail:", error.message))
-    // PageBot: keep copies of customer files (copy missed ones, delete ones past the keep period), hourly
-    .finally(startMediaJobs);
+    // PageBot: keep copies of customer files (copy missed ones, delete ones past the keep period), and
+    // sweep what deleted shops left behind, hourly
+    .finally(() => {
+      startMediaJobs();
+      startShopSweep();
+    });
 }

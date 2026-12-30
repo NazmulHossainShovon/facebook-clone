@@ -6,6 +6,7 @@ import os from "os";
 import path from "path";
 import sharp from "sharp";
 import { Transform } from "stream";
+import { mapLimit } from "./catalogSheets";
 import { pipeline } from "stream/promises";
 
 /**
@@ -161,7 +162,8 @@ async function framesFromFile(input: string, dir: string): Promise<Buffer[]> {
   ]);
   const files = (await fs.readdir(dir)).filter((f) => f.startsWith("frame")).sort();
   const buffers = await Promise.all(files.map((f) => fs.readFile(path.join(dir, f))));
-  const infos = await Promise.all(buffers.map(analyse));
+  // Up to 120 frames: analysed a few at a time so a long video doesn't spike memory and CPU
+  const infos = await mapLimit(buffers, 8, analyse);
   return pickKeyFrames(infos).map((i) => buffers[i]);
 }
 
