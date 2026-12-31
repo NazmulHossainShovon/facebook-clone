@@ -42,15 +42,19 @@ export function showLink(options: LinkOptions): Promise<boolean> {
 
 /** Put once in the PageBot layout. */
 export function DialogHost() {
+  // The last question stays set after it is answered, so its text is still there while the box slides away
   const [request, setRequest] = useState<Request | null>(null);
+  const [open, setOpen] = useState(false);
   const linkInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    show = (next) =>
+    show = (next) => {
       setRequest((current) => {
-        current?.resolve(false); // a second question replaces the first, which counts as "no"
+        current?.resolve(false); // a second question replaces the first, which counts as "no" (no-op if answered)
         return next;
       });
+      setOpen(true);
+    };
     return () => {
       show = null;
     };
@@ -58,16 +62,16 @@ export function DialogHost() {
 
   const close = (ok: boolean) => {
     request?.resolve(ok);
-    setRequest(null);
+    setOpen(false);
   };
 
   return (
-    <DialogPrimitive.Root open={Boolean(request)} onOpenChange={(open) => (open ? undefined : close(false))}>
+    <DialogPrimitive.Root open={open} onOpenChange={(open) => (open ? undefined : close(false))}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-[60] bg-black/50" />
+        <DialogPrimitive.Overlay className="pb-overlay fixed inset-0 z-[60] bg-black/50" />
         <DialogPrimitive.Content
           role="alertdialog"
-          className="fixed inset-x-0 bottom-0 z-[60] max-h-[85dvh] overflow-y-auto rounded-t-2xl bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-xl focus:outline-none sm:inset-x-auto sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-full sm:max-w-md sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl"
+          className="pb-dialog fixed inset-x-0 bottom-0 z-[60] max-h-[85dvh] overflow-y-auto rounded-t-2xl bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-xl focus:outline-none sm:inset-x-auto sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-full sm:max-w-md sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl"
           onOpenAutoFocus={(e) => {
             if (request?.kind === "link") {
               e.preventDefault();

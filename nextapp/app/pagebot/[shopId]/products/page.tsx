@@ -4,7 +4,7 @@
 // stock − / +, on sale on/off, the Messenger link. Adding and editing open a sheet over the list.
 
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link2, Minus, MoreHorizontal, Pencil, Plus, Search, Trash2, X } from "lucide-react";
 import apiClient from "../../../lib/api-client";
 import { useLive } from "components/pagebot/live/ShopLive";
@@ -73,6 +73,9 @@ export default function Products() {
   const [fbPageId, setFbPageId] = useState<string | undefined>();
   // The sheet: closed, a new product ("new"), or the product being edited
   const [editing, setEditing] = useState<Product | "new" | null>(null);
+  // The editor keeps showing the last product while it slides away (it isn't cleared the moment it closes)
+  const editorProduct = useRef<Product | null>(null);
+  if (editing !== null) editorProduct.current = editing === "new" ? null : editing;
   // Products being saved from the list (stock − / +, on sale): their buttons wait
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -247,7 +250,7 @@ export default function Products() {
           const saving = busy.has(p._id);
           const perVariant = Boolean(p.variantStock?.length);
           return (
-            <li key={p._id} className={`rounded-xl border border-gray-200 bg-white p-3 shadow-sm ${p.active ? "" : "bg-gray-50"}`}>
+            <li key={p._id} className={`pb-appear rounded-xl border border-gray-200 bg-white p-3 shadow-sm ${p.active ? "" : "bg-gray-50"}`}>
               <div className="flex gap-3">
                 <button type="button" onClick={() => setEditing(p)} className="flex-none" aria-label={t("Edit {name}", { name: p.name })}>
                   {p.imageUrls[0] ? (
@@ -273,7 +276,7 @@ export default function Products() {
                         <MoreHorizontal className="h-5 w-5" aria-hidden />
                       </button>
                       {menuFor === p._id ? (
-                        <div role="menu" className="absolute right-0 top-full z-30 mt-1 w-60 rounded-xl border border-gray-200 bg-white p-1 shadow-lg">
+                        <div role="menu" data-state="open" className="pb-menu absolute right-0 top-full z-30 mt-1 w-60 rounded-xl border border-gray-200 bg-white p-1 shadow-lg">
                           <button role="menuitem" className="flex min-h-11 w-full items-center gap-2 rounded-lg px-3 text-left hover:bg-gray-50" onClick={() => { setMenuFor(null); setEditing(p); }}>
                             <Pencil className="h-4 w-4" aria-hidden /> {t("Edit")}
                           </button>
@@ -340,7 +343,7 @@ export default function Products() {
       <ProductEditor
         shopId={shopId}
         open={editing !== null}
-        product={editing === "new" ? null : editing}
+        product={editorProduct.current}
         onClose={() => setEditing(null)}
         onSaved={() => void load()}
       />

@@ -137,7 +137,7 @@ function Section({ title, count, href, icon: Icon, children }: { title: string; 
 
 function Row({ href, title, sub, right }: { href: string; title: string; sub?: string; right?: React.ReactNode }) {
   return (
-    <Link href={href} className="flex min-h-14 items-center gap-3 rounded-lg px-2 py-2 hover:bg-gray-50">
+    <Link href={href} className="pb-appear flex min-h-14 items-center gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-gray-50">
       <div className="min-w-0 flex-1">
         <div className="truncate font-medium text-gray-900">{title}</div>
         {sub ? <div className="truncate text-sm text-gray-600">{sub}</div> : null}

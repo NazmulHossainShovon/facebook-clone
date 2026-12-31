@@ -7,10 +7,11 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import React, { useContext, useEffect, useState } from "react";
+import React, { useContext, useEffect, useRef, useState } from "react";
 import { FlaskConical, Home, Inbox, Languages, LayoutGrid, LogOut, MessageSquareText, Package, Settings, ShoppingBag, Store as StoreIcon } from "lucide-react";
 import apiClient from "../../app/lib/api-client";
 import { useShopLive } from "./live/ShopLive";
+import { usePresence } from "./ui/motion";
 import { Store } from "../../app/lib/store";
 import { handleLogout } from "../../utils/logout";
 import type { Shop, ShopSummary } from "./types";
@@ -43,9 +44,15 @@ function sectionsOf(shopId: string, t: T, counts?: ShopSummary["counts"]): Secti
 /** A small red number, capped at 99+. */
 function Count({ n, className = "" }: { n?: number; className?: string }) {
   const t = useT();
+  // A small bump when the number goes up (a new chat or order), not when the page first draws it
+  const previous = useRef(n);
+  const grew = n !== undefined && previous.current !== undefined && n > previous.current;
+  useEffect(() => {
+    previous.current = n;
+  }, [n]);
   if (!n) return null;
   return (
-    <span className={`min-w-5 rounded-full bg-red-600 px-1.5 text-center text-xs font-semibold leading-5 text-white ${className}`}>
+    <span key={n} className={`min-w-5 rounded-full bg-red-600 px-1.5 text-center text-xs font-semibold leading-5 text-white ${grew ? "pb-bump" : ""} ${className}`}>
       {n > 99 ? "99+" : n}
       <span className="sr-only"> {t("waiting")}</span>
     </span>
@@ -83,6 +90,7 @@ export default function PagebotSidebar() {
   const shopId = segment === "facebook-callback" ? undefined : segment;
   const [shop, setShop] = useState<Shop | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
+  const accountMenu = usePresence(accountOpen);
   // Menu counts come from the live summary (refreshed on every message or order, and on a timer)
   const counts = useShopLive().summary?.counts;
   useEffect(() => setAccountOpen(false), [pathname]);
@@ -206,10 +214,10 @@ export default function PagebotSidebar() {
             ☰
           </span>
         </button>
-        {accountOpen ? (
+        {accountMenu.mounted ? (
           <>
-            <button type="button" aria-label={t("Close menu")} className="fixed inset-0 top-14 z-40 bg-black/30" onClick={() => setAccountOpen(false)} />
-            <div id="pagebot-account" className="absolute right-2 top-14 z-50 w-56 space-y-1 rounded-xl border border-gray-200 bg-white p-2 shadow-lg">
+            <button type="button" aria-label={t("Close menu")} data-state={accountMenu.state} className="pb-overlay fixed inset-0 top-14 z-40 bg-black/30 data-[state=closed]:pointer-events-none" onClick={() => setAccountOpen(false)} />
+            <div id="pagebot-account" data-state={accountMenu.state} className="pb-menu absolute right-2 top-14 z-50 w-56 space-y-1 rounded-xl border border-gray-200 bg-white p-2 shadow-lg">
               {accountLinks}
             </div>
           </>

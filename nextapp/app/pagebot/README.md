@@ -475,6 +475,20 @@ Problems from the same review, in the API, the webhook and the background jobs. 
    * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
    * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
+### Dashboard polish: smooth animations (2026-12-31)
+
+Nothing opens, closes or appears in a blink any more. All in `components/pagebot/ui/motion.css` (plus `usePresence()` in `motion.ts` for hand-made menus); 150–300 ms, and none at all on devices set to reduce motion.
+
+* **Open and close both animate.** Exit animations are why `usePresence()` exists: a hand-made menu stays a moment longer to fade out, and can't be tapped while it does.
+  * Yes/no questions slide up from the bottom on phones and pop in the middle on laptops. The question's text stays while it closes (it used to be cleared first).
+  * The product editor slides up on phones and in from the right on laptops. It keeps showing the product while it slides away.
+  * The phone account menu, the Orders "More" menu and the product "⋯" menu grow from their button; dim backdrops fade.
+  * The Settings save bar slides up when something changes and back down after Save or Undo. "Developer details" opens smoothly (in browsers that can animate height).
+  * Toasts rise in and fade out.
+* **Things appear gently:** each page fades in, as do new list rows (chats, orders, products, Home rows), chat bubbles, notices, the open chat when you switch, and the customer panel. Live updates make a new chat or order slide in instead of popping up.
+* **Small feedback:** buttons press in slightly; a menu badge bumps when its number goes up.
+* Checked in the browser: open and close on the sheet, the question, the phone menu, the More menu and the save bar (removed after about 0.2 s), and the page and row fade-ins.
+
 ### Dashboard redesign, phase 5: live updates, alerts, Bangla (2026-12-31)
 
 Decisions: Bangla with a switch, Bangla first; server push for live updates; alerts while a tab is open (no web push yet).

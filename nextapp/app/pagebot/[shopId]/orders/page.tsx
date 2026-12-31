@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { MessageCircle, MoreHorizontal, Phone, Search, X } from "lucide-react";
 import apiClient from "../../../lib/api-client";
 import { useLive, useShopLive } from "components/pagebot/live/ShopLive";
+import { usePresence } from "components/pagebot/ui/motion";
 import { Order, OrderCounts, OrderStatus, OrderTab, PhoneHistory, errorMessage, inputClass, secondaryButton, timeAgo } from "components/pagebot/types";
 import { PAGE_SIZES, cursorOf, mergeById, refreshPage } from "components/pagebot/paging";
 import { askConfirm } from "components/pagebot/ui/dialogs";
@@ -170,6 +171,7 @@ function PhoneBadge({ history }: { history?: PhoneHistory }) {
 function MoreMenu({ items, disabled }: { items: { label: string; danger?: boolean; onClick: () => void }[]; disabled: boolean }) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const menu = usePresence(open);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -189,8 +191,8 @@ function MoreMenu({ items, disabled }: { items: { label: string; danger?: boolea
       <Button variant="secondary" aria-label={t("More actions")} aria-expanded={open} onClick={() => setOpen((o) => !o)} disabled={disabled} className="!px-3">
         <MoreHorizontal className="h-5 w-5" aria-hidden />
       </Button>
-      {open ? (
-        <div role="menu" className="absolute bottom-full right-0 z-30 mb-2 w-56 rounded-xl border border-gray-200 bg-white p-1 shadow-lg">
+      {menu.mounted ? (
+        <div role="menu" data-state={menu.state} className="pb-menu-up absolute bottom-full right-0 z-30 mb-2 w-56 rounded-xl border border-gray-200 bg-white p-1 shadow-lg">
           {items.map((item) => (
             <button
               key={item.label}
@@ -427,7 +429,7 @@ export default function Orders() {
           const rest = moves.filter((s) => s !== next);
           const saving = busy.has(o._id);
           return (
-            <li key={o._id} className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+            <li key={o._id} className="pb-appear rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-base font-semibold">#{o.code}</span>

@@ -5,7 +5,7 @@
 
 import { useEffect, useState } from "react";
 
-type Toast = { id: number; text: string; kind: "ok" | "error" };
+type Toast = { id: number; text: string; kind: "ok" | "error"; leaving?: boolean };
 let push: ((toast: Toast) => void) | null = null;
 let nextId = 1;
 
@@ -15,6 +15,8 @@ export function toast(text: string, kind: Toast["kind"] = "ok"): void {
 }
 
 const SHOW_MS = 4000;
+/** How long it fades before it is removed (motion.css .pb-toast[data-leaving]). */
+const LEAVE_MS = 200;
 
 /** Put once in the PageBot layout. */
 export function ToastHost() {
@@ -23,6 +25,7 @@ export function ToastHost() {
   useEffect(() => {
     push = (t) => {
       setToasts((list) => [...list.slice(-2), t]);
+      setTimeout(() => setToasts((list) => list.map((x) => (x.id === t.id ? { ...x, leaving: true } : x))), SHOW_MS - LEAVE_MS);
       setTimeout(() => setToasts((list) => list.filter((x) => x.id !== t.id)), SHOW_MS);
     };
     return () => {
@@ -40,7 +43,8 @@ export function ToastHost() {
         <div
           key={t.id}
           role="status"
-          className={`pointer-events-auto max-w-md rounded-xl px-4 py-3 text-base shadow-lg ${
+          data-leaving={t.leaving ? "" : undefined}
+          className={`pb-toast pointer-events-auto max-w-md rounded-xl px-4 py-3 text-base shadow-lg ${
             t.kind === "ok" ? "bg-gray-900 text-white" : "bg-red-700 text-white"
           }`}
         >

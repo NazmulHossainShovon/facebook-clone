@@ -565,9 +565,9 @@ export default function Inbox() {
             {conversations.map((c) => {
               const status = chatStatus(c);
               return (
-                <li key={c._id}>
+                <li key={c._id} className="pb-appear">
                   <button
-                    className={`flex w-full gap-3 border-b border-gray-200 px-3 py-3 text-left hover:bg-gray-50 ${c._id === selectedId ? "bg-blue-50" : ""}`}
+                    className={`flex w-full gap-3 border-b border-gray-200 px-3 py-3 text-left transition-colors hover:bg-gray-50 ${c._id === selectedId ? "bg-blue-50" : ""}`}
                     onClick={() => openChat(c._id)}
                   >
                     <span aria-hidden className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-gray-200 text-base font-semibold text-gray-700">
@@ -608,7 +608,7 @@ export default function Inbox() {
         </div>
 
         {/* The open chat */}
-        <div className={`min-w-0 flex-1 flex-col md:flex ${selectedId ? "flex" : "hidden"}`}>
+        <div className={`min-w-0 flex-1 flex-col md:flex ${selectedId ? "pb-fade flex" : "hidden"}`}>
           {!selected ? (
             <div className="m-auto p-6 text-center text-sm text-gray-500">
               {selectedId ? t("Loading…") : (
@@ -619,7 +619,8 @@ export default function Inbox() {
               )}
             </div>
           ) : (
-            <>
+            // Switching chats fades the new one in
+            <div key={selected._id} className="pb-fade flex min-h-0 flex-1 flex-col">
               <div className="flex items-center gap-1 border-b border-gray-200 px-1 py-1 md:px-3">
                 <button type="button" aria-label={t("Back to chats")} className="flex h-11 w-11 flex-none items-center justify-center rounded-full hover:bg-gray-100 md:hidden" onClick={() => openChat(null)}>
                   <ArrowLeft className="h-5 w-5" aria-hidden />
@@ -639,20 +640,20 @@ export default function Inbox() {
 
               {/* Why the bot is off, or why the chat needs the owner */}
               {selected.aiFailed ? (
-                <div className="border-b border-gray-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+                <div className="pb-appear border-b border-gray-200 bg-red-50 px-3 py-2 text-sm text-red-800">
                   {t("The AI couldn't answer the last message (often the Gemini quota ran out). The customer was told the team will reply. Please answer them; the bot tries again on their next message.")}
                 </div>
               ) : selected.needsHuman ? (
-                <div className="border-b border-gray-200 bg-red-50 px-3 py-2 text-sm text-red-800 [overflow-wrap:anywhere]">
+                <div className="pb-appear border-b border-gray-200 bg-red-50 px-3 py-2 text-sm text-red-800 [overflow-wrap:anywhere]">
                   {selected.handoffReason ? t("The bot passed this chat to you: {reason}", { reason: selected.handoffReason }) : t("The bot passed this chat to you.")}
                 </div>
               ) : null}
               {selected.botStoppedOffTopic ? (
-                <div className="border-b border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-700">
+                <div className="pb-appear border-b border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-700">
                   {t("The bot stopped after 3 off-topic messages in a row. Turn it back on if this is a real customer.")}
                 </div>
               ) : selected.botPaused && selected.autoResumeAt ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-yellow-50 px-3 py-2 text-sm text-yellow-900">
+                <div className="pb-appear flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-yellow-50 px-3 py-2 text-sm text-yellow-900">
                   <span>
                     {t("Paused because you replied. The bot takes over again if the customer writes after {time}.", { time: new Date(selected.autoResumeAt).toLocaleString() })}
                   </span>
@@ -663,7 +664,7 @@ export default function Inbox() {
               ) : null}
 
               <div className="flex min-h-0 flex-1">
-                <div className={`min-w-0 flex-1 flex-col ${showCustomer ? "hidden lg:flex" : "flex"}`}>
+                <div className={`pb-fade min-w-0 flex-1 flex-col ${showCustomer ? "hidden lg:flex" : "flex"}`}>
                   <div className="flex flex-1 flex-col gap-2 overflow-y-auto bg-gray-50 p-3">
                     {olderMessages ? (
                       <button className={`${secondaryButton} self-center`} onClick={loadOlderMessages} disabled={loadingMore}>
@@ -678,16 +679,16 @@ export default function Inbox() {
                       return (
                         <div key={m._id} className="contents">
                           {newDay ? (
-                            <div className="my-1 self-center rounded-full bg-gray-200 px-3 py-0.5 text-xs text-gray-600">{dayLabel(at)}</div>
+                            <div className="pb-fade my-1 self-center rounded-full bg-gray-200 px-3 py-0.5 text-xs text-gray-600">{dayLabel(at)}</div>
                           ) : null}
                           {m.editOf ? (
                             // The customer edited a message the bot had already answered: shown as a note, not a bubble
-                            <div className="max-w-full self-center rounded bg-amber-50 px-3 py-1 text-center text-xs text-amber-800 [overflow-wrap:anywhere]">
+                            <div className="pb-appear max-w-full self-center rounded bg-amber-50 px-3 py-1 text-center text-xs text-amber-800 [overflow-wrap:anywhere]">
                               ✏️ {m.text.replace(/^\[edited an earlier message: /, t("Customer edited an earlier message: ")).replace(/\]$/, "")}
                             </div>
                           ) : (
                             <div
-                              className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-base [overflow-wrap:anywhere] md:max-w-[70%] md:text-sm ${roleStyle[m.role]} ${
+                              className={`pb-appear max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-base [overflow-wrap:anywhere] md:max-w-[70%] md:text-sm ${roleStyle[m.role]} ${
                                 m.notDelivered ? "border-2 border-dashed border-red-400 opacity-80" : ""
                               }`}
                             >
@@ -737,11 +738,11 @@ export default function Inbox() {
                 </div>
 
                 {/* Customer and their orders: beside the chat on wide screens, in its place on phones */}
-                <aside className={`w-full flex-none overflow-y-auto border-l border-gray-200 lg:block lg:w-72 ${showCustomer ? "block" : "hidden"}`} aria-label={t("Customer")}>
+                <aside className={`w-full flex-none overflow-y-auto border-l border-gray-200 lg:block lg:w-72 ${showCustomer ? "pb-fade block" : "hidden"}`} aria-label={t("Customer")}>
                   <CustomerPanel shopId={shopId} conversationId={selected._id} customerName={nameOf(selected)} refreshKey={newestId} />
                 </aside>
               </div>
-            </>
+            </div>
           )}
         </div>
       </div>

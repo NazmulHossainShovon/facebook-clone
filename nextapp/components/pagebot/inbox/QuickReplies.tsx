@@ -69,7 +69,7 @@ export default function QuickReplies({ shopId, current, onPick }: { shopId: stri
 
   if (editing) {
     return (
-      <div className="max-h-64 space-y-2 overflow-y-auto border-t border-gray-200 bg-gray-50 p-3">
+      <div className="pb-appear max-h-64 space-y-2 overflow-y-auto border-t border-gray-200 bg-gray-50 p-3">
         <div className="flex items-center justify-between">
           <span className="text-sm font-semibold">{t("Saved replies")}</span>
           <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>

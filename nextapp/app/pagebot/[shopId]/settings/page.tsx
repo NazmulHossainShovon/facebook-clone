@@ -14,6 +14,7 @@ import { askConfirm } from "components/pagebot/ui/dialogs";
 import { toast } from "components/pagebot/ui/toast";
 import { Button, Card, Notice, PageHeader, Skeleton } from "components/pagebot/ui/primitives";
 import AlertsCard from "components/pagebot/live/AlertsCard";
+import { usePresence } from "components/pagebot/ui/motion";
 import { useLang, useT } from "components/pagebot/i18n";
 import { bn } from "components/pagebot/i18n/bn";
 
@@ -122,6 +123,7 @@ export default function ShopSettings() {
   const before = shop ? fieldsOf(shop) : null;
   const changed = now && before ? (Object.keys(now) as (keyof typeof now)[]).filter((k) => JSON.stringify(now[k]) !== JSON.stringify(before[k])) : [];
   const unsaved = changed.length > 0;
+  const saveBar = usePresence(unsaved);
   useEffect(() => setUnsaved("shop-settings", unsaved), [unsaved]);
 
   if (!form || !shop || !now || !before) {
@@ -445,8 +447,8 @@ export default function ShopSettings() {
           </fieldset>
 
           {/* Stays on screen while something is unsaved: above the phone's tab bar, at the bottom on laptops */}
-          {unsaved ? (
-            <div className="sticky bottom-20 z-20 flex items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-3 shadow-lg md:bottom-4">
+          {saveBar.mounted ? (
+            <div data-state={saveBar.state} className="pb-bar sticky bottom-20 z-20 flex items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-3 shadow-lg md:bottom-4">
               <span className="text-sm text-gray-700">{t("You have unsaved changes.")}</span>
               <div className="flex gap-2">
                 <Button type="button" variant="secondary" disabled={saving} onClick={() => setForm({ ...shop })}>
@@ -507,7 +509,7 @@ export default function ShopSettings() {
             </div>
           )}
 
-          <details className="group rounded-lg bg-gray-50 text-sm">
+          <details className="pb-details group rounded-lg bg-gray-50 text-sm">
             <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between px-3 text-gray-600">
               {t("Developer details")}
               <ChevronDown className="h-4 w-4 transition-transform group-open:rotate-180" aria-hidden />

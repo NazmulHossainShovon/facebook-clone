@@ -16,7 +16,7 @@ const variants: Record<Variant, string> = {
 /** Class names for a button (also usable on a <label> or <a>). */
 export function buttonClass(variant: Variant = "primary", size: "md" | "sm" = "md"): string {
   const sizing = size === "md" ? "min-h-11 px-4 text-base" : "min-h-9 px-3 text-sm";
-  return `inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${sizing} ${variants[variant]}`;
+  return `inline-flex items-center justify-center gap-2 rounded-lg font-medium transition duration-150 active:scale-[0.97] disabled:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${sizing} ${variants[variant]}`;
 }
 
 export function Button({
@@ -43,7 +43,7 @@ const tones: Record<Tone, string> = {
 /** A message on the page: errors to act on, warnings, explanations. */
 export function Notice({ tone = "info", className = "", children }: { tone?: Tone; className?: string; children: React.ReactNode }) {
   return (
-    <div role={tone === "error" ? "alert" : undefined} className={`rounded-lg border p-3 text-sm md:text-base [overflow-wrap:anywhere] ${tones[tone]} ${className}`}>
+    <div role={tone === "error" ? "alert" : undefined} className={`pb-appear rounded-lg border p-3 text-sm md:text-base [overflow-wrap:anywhere] ${tones[tone]} ${className}`}>
       {children}
     </div>
   );
@@ -64,7 +64,7 @@ export function PageHeader({ title, description, actions }: { title: string; des
 /** What an empty list shows: what goes here, and the first thing to do. */
 export function EmptyState({ icon, title, body, action }: { icon?: string; title: string; body?: React.ReactNode; action?: React.ReactNode }) {
   return (
-    <div className="flex flex-col items-center rounded-xl border border-dashed border-gray-300 px-4 py-10 text-center">
+    <div className="pb-fade flex flex-col items-center rounded-xl border border-dashed border-gray-300 px-4 py-10 text-center">
       {icon ? <div className="mb-2 text-4xl" aria-hidden>{icon}</div> : null}
       <div className="text-base font-semibold text-gray-900">{title}</div>
       {body ? <p className="mt-1 max-w-sm text-sm text-gray-600">{body}</p> : null}

@@ -285,9 +285,9 @@ export default function ProductEditor({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={(o) => (o ? undefined : void close())}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/40" />
+        <DialogPrimitive.Overlay className="pb-overlay fixed inset-0 z-50 bg-black/40" />
         <DialogPrimitive.Content
-          className="fixed inset-0 z-50 flex flex-col bg-white shadow-xl focus:outline-none md:inset-y-0 md:left-auto md:right-0 md:w-full md:max-w-xl"
+          className="pb-sheet fixed inset-0 z-50 flex flex-col bg-white shadow-xl focus:outline-none md:inset-y-0 md:left-auto md:right-0 md:w-full md:max-w-xl"
           onPointerDownOutside={(e) => {
             // A tap outside asks (via close) instead of losing the form silently
             e.preventDefault();
