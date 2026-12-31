@@ -7,11 +7,13 @@ import { FormEvent, useEffect, useState } from "react";
 import apiClient from "../lib/api-client";
 import { Shop, errorMessage, inputClass, primaryButton, secondaryButton } from "components/pagebot/types";
 import { askConfirm } from "components/pagebot/ui/dialogs";
+import { useT } from "components/pagebot/i18n";
 
 const DEMO_SHOP_NAME = "Nilachol Fashion (Demo)";
 
 export default function PagebotShops() {
   const router = useRouter();
+  const t = useT();
   const [shops, setShops] = useState<Shop[]>([]);
   const [loading, setLoading] = useState(true);
   const [name, setName] = useState("");
@@ -55,9 +57,9 @@ export default function PagebotShops() {
     if (
       shops.some((s) => s.name === DEMO_SHOP_NAME) &&
       !(await askConfirm({
-        title: "Reset the demo shop?",
-        body: "This replaces your existing demo shop, with its test orders and chats.",
-        confirmLabel: "Reset demo shop",
+        title: t("Reset the demo shop?"),
+        body: t("This replaces your existing demo shop, with its test orders and chats."),
+        confirmLabel: t("Reset demo shop"),
         danger: true,
       }))
     ) {
@@ -78,38 +80,39 @@ export default function PagebotShops() {
 
   return (
     <div className="max-w-3xl">
-      <h1 className="mb-1 text-2xl font-bold">Your shops</h1>
+      <h1 className="mb-1 text-2xl font-bold">{t("Your shops")}</h1>
       <p className="mb-6 text-sm text-gray-600">
-        Each shop is one Facebook Page. Add your products and business details, connect the Page, and the AI answers
-        customers on Messenger and takes orders.
+        {t(
+          "Each shop is one Facebook Page. Add your products and business details, connect the Page, and the AI answers customers on Messenger and takes orders."
+        )}
       </p>
 
       <form onSubmit={create} className="mb-6 flex gap-2">
         <input
           className={inputClass}
-          placeholder="Shop name, e.g. Nusrat's Fashion House"
+          placeholder={t("Shop name, e.g. Nusrat's Fashion House")}
           value={name}
           onChange={(e) => setName(e.target.value)}
         />
         <button className={primaryButton} disabled={creating || !name.trim()}>
-          {creating ? "Creating…" : "Create shop"}
+          {creating ? t("Creating…") : t("Create shop")}
         </button>
       </form>
 
       <div className="mb-6 rounded border border-dashed p-4 text-sm text-gray-700">
         <div className="mb-2">
-          Just want to try the AI? Create <strong>{DEMO_SHOP_NAME}</strong>, a small fictional clothing shop with 8 products,
-          delivery charges and policies, and chat with it in the Test Playground.
+          {t("Just want to try the AI? Create")} <strong>{DEMO_SHOP_NAME}</strong>
+          {t(", a small fictional clothing shop with 8 products, delivery charges and policies, and chat with it in the Test Playground.")}
         </div>
         <button className={secondaryButton} onClick={createDemo} disabled={creatingDemo}>
-          {creatingDemo ? "Creating…" : shops.some((s) => s.name === DEMO_SHOP_NAME) ? "Reset demo shop" : "Create demo shop"}
+          {creatingDemo ? t("Creating…") : shops.some((s) => s.name === DEMO_SHOP_NAME) ? t("Reset demo shop") : t("Create demo shop")}
         </button>
       </div>
 
       {error ? <div className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
       {loading ? <Skeleton rows={2} className="h-16" /> : null}
       {!loading && !shops.length ? (
-        <div className="rounded border p-4 text-sm text-gray-600">No shops yet. Create one above to get started.</div>
+        <div className="rounded border p-4 text-sm text-gray-600">{t("No shops yet. Create one above to get started.")}</div>
       ) : null}
 
       <ul className="space-y-2">
@@ -119,14 +122,13 @@ export default function PagebotShops() {
               <div className="font-semibold text-blue-700 [overflow-wrap:anywhere]">{shop.name}</div>
               <div className="mt-1 text-xs text-gray-600 [overflow-wrap:anywhere]">
                 {shop.fbTokenError ? (
-                  <span className="font-semibold text-red-700">⚠️ Facebook Page needs reconnecting</span>
+                  <span className="font-semibold text-red-700">{t("⚠️ Facebook Page needs reconnecting")}</span>
                 ) : shop.fbPageName ? (
-                  `Connected to “${shop.fbPageName}”`
+                  t("Connected to “{page}”", { page: shop.fbPageName })
                 ) : (
-                  "Facebook Page not connected"
+                  t("Facebook Page not connected")
                 )}{" "}
-                · Bot{" "}
-                {shop.botEnabled ? "on" : "off"}
+                · {shop.botEnabled ? t("Bot on") : t("Bot off")}
               </div>
             </Link>
           </li>

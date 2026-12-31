@@ -475,6 +475,36 @@ Problems from the same review, in the API, the webhook and the background jobs. 
    * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
    * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
+### Dashboard redesign, phase 5: live updates, alerts, Bangla (2026-12-31)
+
+Decisions: Bangla with a switch, Bangla first; server push for live updates; alerts while a tab is open (no web push yet).
+
+* **Live updates.** The dashboard keeps one connection per browser tab to `GET /shops/:shopId/events` (server-sent events).
+  * Events carry ids only, never message text: `message` (a new or edited message), `conversation` (a chat now needs the owner, or its bot was paused or resumed) and `order` (taken by the bot, or its status changed).
+  * Each screen reloads what it shows: the Inbox list and the open chat, Orders, Home, Products (orders change stock), and the menu counts.
+  * Checked live: a pause made outside the page showed in the Inbox after 0.47 s, and the resume after 0.36 s.
+  * The timed refresh stays as the fallback and slows down while live: Inbox every 30 s instead of 5 s, Orders 60 s instead of 15 s, Home and the menu 2 min instead of 30 s.
+  * If the connection drops it reconnects, waiting longer each time up to a minute, and catches up on what it missed.
+  * Backend (`services/pagebot/liveEvents.ts`): Mongoose hooks on messages, orders and chats publish to an in-process bus, so every place that writes is covered without a call at each one. Chat updates count only when they change `needsHuman`, `aiFailed` or `botPaused`; the bot's own bookkeeping isn't news.
+  * The stream is read with `fetch`, not `EventSource`, so the login goes in the Authorization header and never in the address. At most 20 open connections per shop; a heartbeat every 25 s keeps proxies from closing a quiet stream.
+  * Limit: with several API instances, a dashboard only hears its own instance. The others fall back to the timed refresh (still correct, just slower); Redis pub/sub would fix it.
+* **Alerts** (`components/pagebot/live/`). When a chat newly needs the owner or a new Messenger order arrives, while PageBot is open in a tab (even in the background):
+  * A short chime, made in the browser (no sound file).
+  * A desktop/phone notification, only when the owner isn't looking at that tab. Tapping it opens the chat or the order.
+  * The tab title shows what waits, e.g. "(2) PageBot".
+  * What is "new" is worked out from the live summary, so alerts also work on the timed fallback. Nothing alerts for what was already waiting when the page opened.
+  * Settings → "Alerts on this device": sound on/off, notifications (asks the browser's permission), "Try an alert", and whether live updates are connected. Stored per device.
+  * Some phone browsers only allow notifications from a service worker; there the sound and the title still work. Alerts with the dashboard closed would need web push (later).
+* **Bangla / English** (`components/pagebot/i18n/`). Every dashboard screen is in both languages.
+  * New owners start in Bangla. A "বাংলা / English" switch sits in the account menu (laptop sidebar and the phone ☰ menu); the choice is kept per device.
+  * `useT()` gives `t("English text", { vars })`; the English text is the key, so anything not yet translated shows in English rather than as a broken key. `tNow()` does the same for plain functions (time ago, the leave-page question).
+  * Dictionaries live in `i18n/bn/`, one file per area (common, shell, home, settings, inbox, orders, products, playground).
+  * Numbers stay in English digits, the way prices, phone numbers and order codes are usually typed. Dates use Bangla month and day names (`bn-BD-u-nu-latn`).
+  * Not translated: customer and shop data (names, messages, products), server error text, and the saved tone texts the AI reads.
+  * The topic headings in "About your shop" go in in the language on screen. The "already written" check accepts either language.
+  * Checked: every screen scanned in Bangla showed no leftover English apart from data and the switch label; switching to English and reloading kept English.
+* **Tests:** "live updates (dashboard phase 5)" in `pagebot.test.ts`: the hooks publish the right events (bookkeeping updates don't), and the stream reaches the owner only, with ids and no message text.
+
 ### Dashboard redesign, phase 4: Products and Settings (2026-12-31)
 
 * **Products**

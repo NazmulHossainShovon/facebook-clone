@@ -7,6 +7,7 @@
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "./primitives";
+import { tNow } from "../i18n";
 
 type ConfirmOptions = {
   title: string;
@@ -87,7 +88,7 @@ export function DialogHost() {
                   ref={linkInput}
                   readOnly
                   value={request.link}
-                  aria-label="Link"
+                  aria-label={tNow("Link")}
                   onFocus={(e) => e.target.select()}
                   className="mt-4 w-full rounded-lg border border-gray-300 bg-gray-50 px-3 py-3 text-base"
                 />
@@ -97,14 +98,14 @@ export function DialogHost() {
                   <>
                     {/* Focus starts on the safe choice: pressing Enter by habit never confirms */}
                     <Button variant="secondary" onClick={() => close(false)} autoFocus>
-                      {request.cancelLabel || "Cancel"}
+                      {request.cancelLabel || tNow("Cancel")}
                     </Button>
                     <Button variant={request.danger ? "danger" : "primary"} onClick={() => close(true)}>
-                      {request.confirmLabel || "OK"}
+                      {request.confirmLabel || tNow("OK")}
                     </Button>
                   </>
                 ) : (
-                  <Button onClick={() => close(true)}>Done</Button>
+                  <Button onClick={() => close(true)}>{tNow("Done")}</Button>
                 )}
               </div>
             </>

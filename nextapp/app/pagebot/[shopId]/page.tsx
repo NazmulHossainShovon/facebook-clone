@@ -8,9 +8,11 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { Check, ChevronRight, FlaskConical, MessageCircle, Package, ShoppingBag } from "lucide-react";
 import apiClient from "../../lib/api-client";
+import { useLive, useShopLive } from "components/pagebot/live/ShopLive";
 import { Shop, ShopSummary, errorMessage, timeAgo } from "components/pagebot/types";
 import { Button, Card, EmptyState, Notice, Skeleton, buttonClass } from "components/pagebot/ui/primitives";
 import { toast } from "components/pagebot/ui/toast";
+import { useLang, useT } from "components/pagebot/i18n";
 
 const REFRESH_MS = 30000;
 
@@ -58,14 +60,15 @@ function setupSteps(summary: ShopSummary, base: string): Step[] {
 }
 
 function Checklist({ steps }: { steps: Step[] }) {
+  const t = useT();
   const done = steps.filter((s) => s.done).length;
   const next = steps.find((s) => !s.done);
   return (
     <Card>
       <div className="flex items-baseline justify-between gap-2">
-        <h2 className="text-lg font-semibold">Get your shop ready</h2>
+        <h2 className="text-lg font-semibold">{t("Get your shop ready")}</h2>
         <span className="text-sm text-gray-600">
-          {done} of {steps.length} done
+          {t("{done} of {total} done", { done, total: steps.length })}
         </span>
       </div>
       <div className="mt-2 h-2 overflow-hidden rounded-full bg-gray-100" role="progressbar" aria-valuemin={0} aria-valuemax={steps.length} aria-valuenow={done}>
@@ -84,14 +87,14 @@ function Checklist({ steps }: { steps: Step[] }) {
             </span>
             <div className="min-w-0 flex-1">
               <div className={`font-medium ${step.done ? "text-gray-500 line-through" : "text-gray-900"}`}>
-                {step.title}
-                <span className="sr-only">{step.done ? " (done)" : ""}</span>
+                {t(step.title)}
+                <span className="sr-only">{step.done ? ` ${t("(done)")}` : ""}</span>
               </div>
               {step === next ? (
                 <>
-                  <p className="mt-0.5 text-sm text-gray-600">{step.body}</p>
+                  <p className="mt-0.5 text-sm text-gray-600">{t(step.body)}</p>
                   <Link href={step.href} className={`${buttonClass("primary", "sm")} mt-2`}>
-                    {step.action}
+                    {t(step.action)}
                   </Link>
                 </>
               ) : null}
@@ -114,6 +117,7 @@ function Stat({ label, value }: { label: string; value: string }) {
 
 /** A Home card: a heading with a count and a "See all" link, then a short list. */
 function Section({ title, count, href, icon: Icon, children }: { title: string; count?: number; href: string; icon: typeof MessageCircle; children: React.ReactNode }) {
+  const t = useT();
   return (
     <Card className="!p-0">
       <div className="flex items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
@@ -123,7 +127,7 @@ function Section({ title, count, href, icon: Icon, children }: { title: string; 
           {count ? <span className="rounded-full bg-red-100 px-2 py-0.5 text-sm font-semibold text-red-700">{count}</span> : null}
         </h2>
         <Link href={href} className="flex min-h-9 items-center gap-0.5 rounded-lg px-2 text-sm font-medium text-blue-700 hover:bg-blue-50">
-          See all <ChevronRight className="h-4 w-4" aria-hidden />
+          {t("See all")} <ChevronRight className="h-4 w-4" aria-hidden />
         </Link>
       </div>
       <div className="p-2">{children}</div>
@@ -144,6 +148,8 @@ function Row({ href, title, sub, right }: { href: string; title: string; sub?: s
 }
 
 export default function Home() {
+  const t = useT();
+  const { lang } = useLang();
   const { shopId } = useParams<{ shopId: string }>();
   const base = `/pagebot/${shopId}`;
   const [shop, setShop] = useState<Shop | null>(null);
@@ -165,18 +171,21 @@ export default function Home() {
     }
   }, [shopId]);
 
+  // Live: any message or order may change what Home shows. The timer is the fallback (slower while live).
+  const { connected } = useShopLive();
+  useLive(["message", "conversation", "order"], () => void load(), 800);
   useEffect(() => {
     void load();
     const refresh = () => {
       if (!document.hidden) void load();
     };
-    const timer = setInterval(refresh, REFRESH_MS);
+    const timer = setInterval(refresh, connected ? REFRESH_MS * 4 : REFRESH_MS);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [load]);
+  }, [load, connected]);
 
   const turnBotOn = async () => {
     setTurningOn(true);
@@ -184,7 +193,7 @@ export default function Home() {
       const res = await apiClient.patch(`/api/pagebot/shops/${shopId}`, { botEnabled: true, previous: { botEnabled: false } });
       setShop(res.data);
       window.dispatchEvent(new CustomEvent("pagebot:shop-updated", { detail: res.data }));
-      toast("The bot is on");
+      toast(t("The bot is on"));
       void load();
     } catch (e) {
       setError(errorMessage(e));
@@ -209,18 +218,18 @@ export default function Home() {
       <div>
         <h1 className="text-2xl font-bold text-gray-900 [overflow-wrap:anywhere]">{shop.name}</h1>
         <p className="mt-1 text-sm text-gray-600 md:text-base">
-          {new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}
+          {new Date().toLocaleDateString(lang === "bn" ? "bn-BD-u-nu-latn" : undefined, { weekday: "long", day: "numeric", month: "long" })}
         </p>
       </div>
 
-      {error ? <Notice tone="warning">Couldn&apos;t refresh ({error}). Trying again…</Notice> : null}
+      {error ? <Notice tone="warning">{t("Couldn't refresh ({error}). Trying again…", { error })}</Notice> : null}
 
       {/* Problems that stop the bot come first */}
       {shop.fbTokenError ? (
         <Notice tone="error">
-          <strong>The bot can&apos;t reply on “{shop.fbPageName}”.</strong> Facebook stopped accepting the Page&apos;s access.{" "}
+          <strong>{t("The bot can't reply on “{page}”.", { page: shop.fbPageName ?? "" })}</strong> {t("Facebook stopped accepting the Page's access.")}{" "}
           <Link href={`${base}/settings`} className="font-semibold underline">
-            Reconnect the Page
+            {t("Reconnect the Page")}
           </Link>
         </Notice>
       ) : null}
@@ -228,10 +237,10 @@ export default function Home() {
         <Notice tone="warning">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
-              <strong>The bot is off.</strong> Customer messages wait for you in the Inbox.
+              <strong>{t("The bot is off.")}</strong> {t("Customer messages wait for you in the Inbox.")}
             </span>
             <Button size="sm" onClick={turnBotOn} disabled={turningOn}>
-              {turningOn ? "Turning on…" : "Turn bot on"}
+              {turningOn ? t("Turning on…") : t("Turn bot on")}
             </Button>
           </div>
         </Notice>
@@ -240,20 +249,20 @@ export default function Home() {
       {!ready ? <Checklist steps={steps} /> : null}
 
       <div className="grid grid-cols-3 gap-3">
-        <Stat label="Orders today" value={String(summary.today.orders)} />
-        <Stat label="Sales today" value={`৳${summary.today.sales.toLocaleString("en-IN")}`} />
-        <Stat label="Chats today" value={String(summary.today.chats)} />
+        <Stat label={t("Orders today")} value={String(summary.today.orders)} />
+        <Stat label={t("Sales today")} value={`৳${summary.today.sales.toLocaleString("en-IN")}`} />
+        <Stat label={t("Chats today")} value={String(summary.today.chats)} />
       </div>
 
       <div className="grid gap-4 md:grid-cols-2 md:gap-6">
-        <Section title="Needs your reply" count={summary.counts.needsYou} href={`${base}/inbox?view=needs_you`} icon={MessageCircle}>
+        <Section title={t("Needs your reply")} count={summary.counts.needsYou} href={`${base}/inbox?view=needs_you`} icon={MessageCircle}>
           {summary.needsYou.length ? (
             summary.needsYou.map((c) => (
               <Row
                 key={c._id}
                 href={`${base}/inbox?c=${c._id}`}
-                title={c.customerName || `Customer ${c.psid.slice(-4)}`}
-                sub={c.aiFailed ? "The AI couldn't answer: please reply" : c.handoffReason || c.lastMessagePreview}
+                title={c.customerName || t("Customer {id}", { id: c.psid.slice(-4) })}
+                sub={c.aiFailed ? t("The AI couldn't answer: please reply") : c.handoffReason || c.lastMessagePreview}
                 right={<span className="text-gray-500">{timeAgo(c.lastMessageAt)}</span>}
               />
             ))
@@ -262,18 +271,18 @@ export default function Home() {
               <div className="mb-1 text-2xl" aria-hidden>
                 🎉
               </div>
-              All caught up. The bot is handling the chats.
+              {t("All caught up. The bot is handling the chats.")}
             </div>
           )}
         </Section>
 
-        <Section title="New orders to confirm" count={summary.counts.pendingOrders} href={`${base}/orders?status=pending`} icon={ShoppingBag}>
+        <Section title={t("New orders to confirm")} count={summary.counts.pendingOrders} href={`${base}/orders?status=pending`} icon={ShoppingBag}>
           {summary.pendingOrders.length ? (
             summary.pendingOrders.map((o) => (
               <Row
                 key={o._id}
                 href={`${base}/orders?q=${encodeURIComponent(o.code)}`}
-                title={`#${o.code} · ${o.customerName || "Customer"}`}
+                title={`#${o.code} · ${o.customerName || t("Customer")}`}
                 sub={o.items.map((i) => `${i.name} × ${i.quantity}`).join(", ")}
                 right={
                   <>
@@ -284,13 +293,13 @@ export default function Home() {
               />
             ))
           ) : (
-            <div className="px-2 py-6 text-center text-sm text-gray-600">No orders waiting. New ones from Messenger show up here.</div>
+            <div className="px-2 py-6 text-center text-sm text-gray-600">{t("No orders waiting. New ones from Messenger show up here.")}</div>
           )}
         </Section>
       </div>
 
       {stockItems.length ? (
-        <Section title="Stock to refill" count={stock.outCount + stock.lowCount} href={`${base}/products?filter=${stock.outCount ? "out" : "low"}`} icon={Package}>
+        <Section title={t("Stock to refill")} count={stock.outCount + stock.lowCount} href={`${base}/products?filter=${stock.outCount ? "out" : "low"}`} icon={Package}>
           {stockItems.map((p) => (
             <Row
               key={p._id}
@@ -298,16 +307,16 @@ export default function Home() {
               title={p.name}
               right={
                 p.stock > 0 ? (
-                  <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-800">{p.stock} left</span>
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-800">{t("{n} left", { n: p.stock })}</span>
                 ) : (
-                  <span className="rounded-full bg-red-100 px-2 py-0.5 font-medium text-red-700">Sold out</span>
+                  <span className="rounded-full bg-red-100 px-2 py-0.5 font-medium text-red-700">{t("Sold out")}</span>
                 )
               }
             />
           ))}
         </Section>
       ) : summary.setup.products === 0 ? null : (
-        <EmptyState icon="📦" title="Stock looks fine" body="No product is sold out or running low." />
+        <EmptyState icon="📦" title={t("Stock looks fine")} body={t("No product is sold out or running low.")} />
       )}
 
       {ready ? (
@@ -315,12 +324,12 @@ export default function Home() {
           <div className="flex items-center gap-3">
             <FlaskConical className="h-6 w-6 text-gray-500" aria-hidden />
             <div>
-              <div className="font-medium">Changed a price or a policy?</div>
-              <div className="text-sm text-gray-600">Try the bot as a customer to see how it answers now.</div>
+              <div className="font-medium">{t("Changed a price or a policy?")}</div>
+              <div className="text-sm text-gray-600">{t("Try the bot as a customer to see how it answers now.")}</div>
             </div>
           </div>
           <Link href={`${base}/playground`} className={buttonClass("secondary")}>
-            Test the bot
+            {t("Test the bot")}
           </Link>
         </Card>
       ) : null}

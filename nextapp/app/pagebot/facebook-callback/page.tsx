@@ -8,14 +8,17 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
 import apiClient from "../../lib/api-client";
 import { errorMessage, primaryButton, secondaryButton } from "components/pagebot/types";
+import { useT } from "components/pagebot/i18n";
 
 type LoginPage = { id: string; name: string; pictureUrl?: string; canMessage: boolean; inAnotherShop: boolean };
 
 function FacebookCallback() {
   const params = useSearchParams();
   const router = useRouter();
+  const t = useT();
   const [shopId, setShopId] = useState<string | null>(null);
   const [pages, setPages] = useState<LoginPage[] | null>(null);
+  // English here, translated where shown: this runs before the saved language is loaded
   const [error, setError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState<string | null>(null);
   // A code works once: don't send it twice (React runs effects twice in development)
@@ -84,26 +87,27 @@ function FacebookCallback() {
 
   return (
     <div className="max-w-xl space-y-4">
-      <h1 className="text-2xl font-bold">Connect a Facebook Page</h1>
-      {error ? <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
-      {!pages && !error ? <p className="text-sm text-gray-500">Getting your Pages from Facebook…</p> : null}
+      <h1 className="text-2xl font-bold">{t("Connect a Facebook Page")}</h1>
+      {error ? <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{t(error)}</div> : null}
+      {!pages && !error ? <p className="text-sm text-gray-500">{t("Getting your Pages from Facebook…")}</p> : null}
 
       {pages && pages.length === 0 ? (
         <div className="rounded bg-yellow-50 p-3 text-sm text-yellow-800">
-          Facebook didn&apos;t share any Page. Click “Connect with Facebook” again and, in the Facebook window, choose
-          your Page and allow everything PageBot asks for.
+          {t(
+            "Facebook didn't share any Page. Click “Connect with Facebook” again and, in the Facebook window, choose your Page and allow everything PageBot asks for."
+          )}
         </div>
       ) : null}
 
       {pages && pages.length > 0 ? (
         <>
-          <p className="text-sm text-gray-600">Choose the Page PageBot should answer on:</p>
+          <p className="text-sm text-gray-600">{t("Choose the Page PageBot should answer on:")}</p>
           <ul className="space-y-2">
             {pages.map((page) => {
               const blocked = !page.canMessage
-                ? "Your role on this Page can't send messages"
+                ? t("Your role on this Page can't send messages")
                 : page.inAnotherShop
-                  ? "Already connected to another shop"
+                  ? t("Already connected to another shop")
                   : "";
               return (
                 <li key={page.id} className="flex items-center justify-between gap-3 rounded border p-3">
@@ -116,7 +120,7 @@ function FacebookCallback() {
                     )}
                     <div>
                       <div className="font-medium [overflow-wrap:anywhere]">{page.name}</div>
-                      <div className="text-xs text-gray-500">{blocked || `ID ${page.id}`}</div>
+                      <div className="text-xs text-gray-500">{blocked || t("ID {id}", { id: page.id })}</div>
                     </div>
                   </div>
                   <button
@@ -125,7 +129,7 @@ function FacebookCallback() {
                     disabled={Boolean(blocked) || connecting !== null}
                     onClick={() => connect(page)}
                   >
-                    {connecting === page.id ? "Connecting…" : "Connect"}
+                    {connecting === page.id ? t("Connecting…") : t("Connect")}
                   </button>
                 </li>
               );
@@ -135,15 +139,16 @@ function FacebookCallback() {
       ) : null}
 
       <Link href={back} className={`${secondaryButton} inline-block`}>
-        Back to the shop
+        {t("Back to the shop")}
       </Link>
     </div>
   );
 }
 
 export default function FacebookCallbackPage() {
+  const t = useT();
   return (
-    <Suspense fallback={<p className="text-sm text-gray-500">Loading…</p>}>
+    <Suspense fallback={<p className="text-sm text-gray-500">{t("Loading…")}</p>}>
       <FacebookCallback />
     </Suspense>
   );

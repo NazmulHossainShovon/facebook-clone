@@ -1,3 +1,4 @@
+import { tNow } from "./i18n";
 export type Shop = {
   _id: string;
   name: string;
@@ -147,9 +148,9 @@ export type ShopSummary = {
 /** "just now", "5 min ago", "3 h ago", "2 days ago". */
 export function timeAgo(date: string | Date, now = Date.now()): string {
   const seconds = Math.max(0, (now - new Date(date).getTime()) / 1000);
-  if (seconds < 60) return "just now";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
+  if (seconds < 60) return tNow("just now");
+  if (seconds < 3600) return tNow("{n} min ago", { n: Math.floor(seconds / 60) });
+  if (seconds < 86400) return tNow("{n} h ago", { n: Math.floor(seconds / 3600) });
   const days = Math.floor(seconds / 86400);
-  return days === 1 ? "yesterday" : `${days} days ago`;
+  return days === 1 ? tNow("yesterday") : tNow("{n} days ago", { n: days });
 }

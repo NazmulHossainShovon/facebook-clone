@@ -1,3 +1,4 @@
+import { publish } from "../services/pagebot/liveEvents";
 import mongoose, { Document, Schema } from "mongoose";
 
 export const PAGEBOT_ORDER_STATUSES = [
@@ -94,5 +95,17 @@ const pagebotOrderSchema = new Schema<IPagebotOrder>(
 pagebotOrderSchema.index({ shopId: 1, createdAt: -1 });
 pagebotOrderSchema.index({ shopId: 1, code: 1 }, { unique: true });
 pagebotOrderSchema.index({ shopId: 1, phone: 1 }); // phone history on the Orders page
+
+// Live updates for open dashboards: an order taken by the bot, or its status changed
+pagebotOrderSchema.pre("save", function () {
+  // After saving, isNew is already false: remember it for the hook below
+  this.$locals.wasNew = this.isNew;
+});
+pagebotOrderSchema.post("save", function (doc) {
+  publish(doc.shopId, { type: "order", orderId: String(doc._id), status: doc.status, created: Boolean(doc.$locals.wasNew) });
+});
+pagebotOrderSchema.post("findOneAndUpdate", function (doc: IPagebotOrder | null) {
+  if (doc) publish(doc.shopId, { type: "order", orderId: String(doc._id), status: doc.status, created: false });
+});
 
 export const PagebotOrder = mongoose.model<IPagebotOrder>("PagebotOrder", pagebotOrderSchema);

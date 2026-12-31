@@ -80,6 +80,7 @@ import { CHANGE_DROPPED, NOT_CONFIRMED_YET, NOT_PLACED_YET, lateMessagesLast, se
 import { cancelOrder, stockFor } from "../services/pagebot/orderService";
 import { DEAD_TOKEN_KEEP_MS, OTHER_PAGE_CHAT } from "../services/pagebot/botEngine";
 import { MAX_QUICK_REPLIES, PAGE_IN_ANOTHER_SHOP } from "../routers/pagebotRouter";
+import { LiveEvent, listenerCount, subscribe } from "../services/pagebot/liveEvents";
 import { SWEEP_AFTER_MS, sweepDeletedShops } from "../services/pagebot/shopCleanup";
 import { PagebotShopDeletion } from "../models/pagebotShopDeletionModel";
 import { mapLimit } from "../services/pagebot/catalogSheets";
@@ -3686,5 +3687,74 @@ describe("Inbox and Orders filters (dashboard phase 3)", () => {
     expect(stale.body.shop.quickReplies).toHaveLength(2);
     expect((await patch({ quickReplies: Array.from({ length: MAX_QUICK_REPLIES + 1 }, (_, i) => `r${i}`) })).status).toBe(400);
     expect((await patch({ quickReplies: [""] })).status).toBe(400);
+  });
+});
+
+describe("live updates (dashboard phase 5)", () => {
+  const auth = () => ({ Authorization: `Bearer ${generateToken(owner)}` });
+  const item = { productId: new mongoose.Types.ObjectId(), name: "Cap", quantity: 1, unitPrice: 100 };
+
+  it("publishes new messages, orders and chats that now need the owner", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Live Shop" });
+    const events: LiveEvent[] = [];
+    const stop = subscribe(String(shop._id), (e) => events.push(e));
+    const chat = await PagebotConversation.create({ shopId: shop._id, psid: "live-1" });
+    await PagebotMessage.create({ shopId: shop._id, conversationId: chat._id, role: "customer", text: "hi" });
+    const order = await PagebotOrder.create({ shopId: shop._id, code: "LV1", status: "pending", items: [item], subtotal: 100, deliveryCharge: 60, total: 160 });
+    order.status = "confirmed";
+    await order.save();
+    await PagebotOrder.findOneAndUpdate({ _id: order._id }, { status: "shipped" }, { new: true });
+    await PagebotConversation.updateOne({ _id: chat._id }, { needsHuman: true });
+    await PagebotConversation.updateOne({ _id: chat._id }, { answeredUpTo: new Date() }); // bookkeeping: not news
+    await new Promise((r) => setTimeout(r, 50)); // the updateOne hook looks the chat up first
+    stop();
+
+    expect(events).toEqual([
+      { type: "message", conversationId: String(chat._id), role: "customer" },
+      { type: "order", orderId: String(order._id), status: "pending", created: true },
+      { type: "order", orderId: String(order._id), status: "confirmed", created: false },
+      { type: "order", orderId: String(order._id), status: "shipped", created: false },
+      { type: "conversation", conversationId: String(chat._id) },
+    ]);
+  });
+
+  it("streams a shop's events to its owner only", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Stream Shop" });
+    const server = app.listen(0);
+    try {
+      const port = (server.address() as import("net").AddressInfo).port;
+      const url = `http://127.0.0.1:${port}/api/pagebot/shops/${shop._id}/events`;
+      // Someone else's login: the shop isn't found
+      const stranger = await PagebotShop.create({ ownerId: new mongoose.Types.ObjectId(), name: "Not Yours" });
+      const refused = await fetch(`http://127.0.0.1:${port}/api/pagebot/shops/${stranger._id}/events`, { headers: auth() });
+      expect(refused.status).toBe(404);
+
+      const controller = new AbortController();
+      const res = await fetch(url, { headers: auth(), signal: controller.signal });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/event-stream");
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      const readUntil = async (needle: string) => {
+        while (!text.includes(needle)) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          text += decoder.decode(value);
+        }
+      };
+      await readUntil("retry:");
+      expect(listenerCount(String(shop._id))).toBe(1);
+      const chat = await PagebotConversation.create({ shopId: shop._id, psid: "stream-1" });
+      await PagebotMessage.create({ shopId: shop._id, conversationId: chat._id, role: "customer", text: "secret words" });
+      await readUntil("event: message");
+      expect(text).toContain(`"conversationId":"${chat._id}"`);
+      expect(text).not.toContain("secret words"); // ids only, never the message
+      controller.abort();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(listenerCount(String(shop._id))).toBe(0);
+    } finally {
+      server.close();
+    }
   });
 });

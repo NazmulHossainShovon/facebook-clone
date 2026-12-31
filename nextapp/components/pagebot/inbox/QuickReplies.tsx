@@ -10,11 +10,13 @@ import { errorMessage, inputClass } from "../types";
 import { Button } from "../ui/primitives";
 import { toast } from "../ui/toast";
 import { askConfirm } from "../ui/dialogs";
+import { useT } from "../i18n";
 
 /** Keep in step with the server's MAX_QUICK_REPLIES. */
 const MAX_REPLIES = 30;
 
 export default function QuickReplies({ shopId, current, onPick }: { shopId: string; current: string; onPick: (text: string) => void }) {
+  const t = useT();
   const [replies, setReplies] = useState<string[]>([]);
   const [editing, setEditing] = useState(false);
   const [newReply, setNewReply] = useState("");
@@ -49,12 +51,12 @@ export default function QuickReplies({ shopId, current, onPick }: { shopId: stri
     const text = newReply.trim();
     if (!text) return;
     if (replies.includes(text)) {
-      setError("That reply is already saved.");
+      setError(t("That reply is already saved."));
       return;
     }
     if (await save([...replies, text])) {
       setNewReply("");
-      toast("Reply saved");
+      toast(t("Reply saved"));
     }
   };
 
@@ -69,9 +71,9 @@ export default function QuickReplies({ shopId, current, onPick }: { shopId: stri
     return (
       <div className="max-h-64 space-y-2 overflow-y-auto border-t border-gray-200 bg-gray-50 p-3">
         <div className="flex items-center justify-between">
-          <span className="text-sm font-semibold">Saved replies</span>
+          <span className="text-sm font-semibold">{t("Saved replies")}</span>
           <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>
-            Done
+            {t("Done")}
           </Button>
         </div>
         {error ? <div className="text-sm text-red-700">{error}</div> : null}
@@ -81,10 +83,10 @@ export default function QuickReplies({ shopId, current, onPick }: { shopId: stri
               <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{r}</span>
               <button
                 type="button"
-                aria-label={`Delete saved reply: ${r.slice(0, 40)}`}
+                aria-label={t("Delete saved reply: {text}", { text: r.slice(0, 40) })}
                 disabled={saving}
                 onClick={async () => {
-                  if (await askConfirm({ title: "Delete this saved reply?", body: r.length > 120 ? `${r.slice(0, 120)}…` : r, confirmLabel: "Delete", danger: true }))
+                  if (await askConfirm({ title: t("Delete this saved reply?"), body: r.length > 120 ? `${r.slice(0, 120)}…` : r, confirmLabel: t("Delete"), danger: true }))
                     await save(replies.filter((x) => x !== r));
                 }}
                 className="flex h-8 w-8 flex-none items-center justify-center rounded-full text-gray-500 hover:bg-gray-100 hover:text-red-700"
@@ -100,24 +102,24 @@ export default function QuickReplies({ shopId, current, onPick }: { shopId: stri
               className={`${inputClass} min-h-11 resize-y`}
               rows={1}
               maxLength={1000}
-              placeholder="A reply you send often"
-              aria-label="New saved reply"
+              placeholder={t("A reply you send often")}
+              aria-label={t("New saved reply")}
               value={newReply}
               onChange={(e) => setNewReply(e.target.value)}
             />
             <Button onClick={add} disabled={saving || !newReply.trim()}>
-              Save
+              {t("Save")}
             </Button>
           </div>
         ) : (
-          <p className="text-sm text-gray-600">That&apos;s the most ({MAX_REPLIES}). Delete one to add another.</p>
+          <p className="text-sm text-gray-600">{t("That's the most ({max}). Delete one to add another.", { max: MAX_REPLIES })}</p>
         )}
       </div>
     );
   }
 
   return (
-    <div className="flex gap-2 overflow-x-auto border-t border-gray-200 px-2 pt-2 md:px-3" aria-label="Saved replies">
+    <div className="flex gap-2 overflow-x-auto border-t border-gray-200 px-2 pt-2 md:px-3" aria-label={t("Saved replies")}>
       {replies.map((r) => (
         <button
           key={r}
@@ -135,7 +137,7 @@ export default function QuickReplies({ shopId, current, onPick }: { shopId: stri
         className="flex min-h-9 flex-none items-center gap-1 rounded-full border border-dashed border-gray-300 px-3 text-sm text-gray-600 hover:bg-gray-50"
       >
         <Plus className="h-4 w-4" aria-hidden />
-        {replies.length ? "Edit" : "Save a reply"}
+        {replies.length ? t("Edit") : t("Save a reply")}
       </button>
     </div>
   );

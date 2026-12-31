@@ -39,6 +39,7 @@ import { cancelOrder, OWNER_CANCELLABLE, returnOrder, withPhoneHistory } from ".
 import { createDemoShop, DemoShopConnectedError } from "../services/pagebot/demoShop";
 import { deleteShopData } from "../services/pagebot/shopCleanup";
 import { shopSummary } from "../services/pagebot/shopSummary";
+import { LiveEvent, listenerCount, subscribe } from "../services/pagebot/liveEvents";
 import {
   INBOX_VIEWS,
   InboxView,
@@ -375,6 +376,41 @@ shops.get(
   asyncHandler(async (req: ShopRequest, res) => {
     res.json(await shopSummary(req.shop!));
   })
+);
+
+/** Most live connections one shop may hold (tabs and devices of its owner). */
+export const MAX_LIVE_CONNECTIONS = 20;
+/** A comment line this often keeps proxies (and phones on mobile data) from closing a quiet stream. */
+export const LIVE_HEARTBEAT_MS = 25_000;
+
+// Live updates (server-sent events): "message", "conversation" and "order" events with ids only, for the
+// dashboard to reload what it shows. Read with fetch (not EventSource) so the login travels in the
+// Authorization header, never in the address.
+shops.get(
+  "/:shopId/events",
+  loadShop,
+  (req: ShopRequest, res) => {
+    const shopId = String(req.shop!._id);
+    if (listenerCount(shopId) >= MAX_LIVE_CONNECTIONS) {
+      res.status(429).json({ message: "Too many open dashboards for this shop. Close some tabs." });
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no", // nginx: send each event at once
+    });
+    res.write("retry: 5000\n\n");
+    const send = (event: LiveEvent) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    const unsubscribe = subscribe(shopId, send);
+    const heartbeat = setInterval(() => res.write(": still here\n\n"), LIVE_HEARTBEAT_MS);
+    heartbeat.unref();
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  }
 );
 
 shops.patch(

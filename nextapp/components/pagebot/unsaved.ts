@@ -2,6 +2,7 @@
 // Closing or reloading the tab asks too (the browser's own "Leave site?" question).
 
 import { askConfirm } from "./ui/dialogs";
+import { tNow } from "./i18n";
 
 const pending = new Set<string>();
 
@@ -19,10 +20,10 @@ export function hasUnsaved(): boolean {
 export async function okToLeave(): Promise<boolean> {
   if (!hasUnsaved()) return true;
   return askConfirm({
-    title: "Leave without saving?",
-    body: "You have unsaved changes on this page. They will be lost.",
-    confirmLabel: "Leave",
-    cancelLabel: "Stay",
+    title: tNow("Leave without saving?"),
+    body: tNow("You have unsaved changes on this page. They will be lost."),
+    confirmLabel: tNow("Leave"),
+    cancelLabel: tNow("Stay"),
     danger: true,
   });
 }

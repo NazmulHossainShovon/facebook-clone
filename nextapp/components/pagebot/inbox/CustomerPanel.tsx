@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { Phone } from "lucide-react";
 import apiClient from "../../../app/lib/api-client";
 import { Order, OrderStatus, errorMessage, timeAgo } from "../types";
+import { useT } from "../i18n";
 
 const statusStyle: Record<OrderStatus, string> = {
   pending: "bg-yellow-100 text-yellow-800",
@@ -38,6 +39,7 @@ export default function CustomerPanel({
   /** Changes when a new message arrives: the bot may have just taken an order. */
   refreshKey?: string;
 }) {
+  const t = useT();
   const [orders, setOrders] = useState<Order[] | null>(null);
   const [error, setError] = useState("");
   const shown = useRef(conversationId);
@@ -74,17 +76,17 @@ export default function CustomerPanel({
               {latest.phone}
             </a>
             <div className="[overflow-wrap:anywhere]">
-              {latest.address} · {latest.deliveryArea === "outside_dhaka" ? "Outside Dhaka" : "Inside Dhaka"}
+              {latest.address} · {latest.deliveryArea === "outside_dhaka" ? t("Outside Dhaka") : t("Inside Dhaka")}
             </div>
           </div>
         ) : null}
       </div>
 
       <div>
-        <h3 className="mb-2 text-sm font-semibold text-gray-900">Orders from this chat</h3>
+        <h3 className="mb-2 text-sm font-semibold text-gray-900">{t("Orders from this chat")}</h3>
         {error ? <div className="text-sm text-red-700">{error}</div> : null}
-        {!orders && !error ? <div className="h-16 animate-pulse rounded-lg bg-gray-100" aria-label="Loading" /> : null}
-        {orders && !orders.length ? <p className="text-sm text-gray-600">No orders yet.</p> : null}
+        {!orders && !error ? <div className="h-16 animate-pulse rounded-lg bg-gray-100" aria-label={t("Loading")} /> : null}
+        {orders && !orders.length ? <p className="text-sm text-gray-600">{t("No orders yet.")}</p> : null}
         <ul className="space-y-2">
           {orders?.map((o) => (
             <li key={o._id}>
@@ -94,7 +96,7 @@ export default function CustomerPanel({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono font-semibold">#{o.code}</span>
-                  <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${statusStyle[o.status]}`}>{statusName[o.status]}</span>
+                  <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${statusStyle[o.status]}`}>{t(statusName[o.status])}</span>
                 </div>
                 <div className="mt-1 truncate text-gray-700">
                   {o.items.map((i) => `${i.name} × ${i.quantity}`).join(", ")}

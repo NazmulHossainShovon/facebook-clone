@@ -7,11 +7,13 @@ import { useParams } from "next/navigation";
 import { FormEvent, KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Search, Send, UserRound, X } from "lucide-react";
 import apiClient from "../../../lib/api-client";
+import { useLive, useShopLive } from "components/pagebot/live/ShopLive";
 import { Conversation, InboxCounts, InboxView, Message, errorMessage, inputClass, secondaryButton, timeAgo } from "components/pagebot/types";
 import { PAGE_SIZES, cursorOf, mergeById, refreshPage } from "components/pagebot/paging";
 import { Button } from "components/pagebot/ui/primitives";
 import CustomerPanel from "components/pagebot/inbox/CustomerPanel";
 import QuickReplies from "components/pagebot/inbox/QuickReplies";
+import { tNow, useT } from "components/pagebot/i18n";
 
 const POLL_MS = 5000;
 
@@ -81,11 +83,12 @@ const MEDIA_TYPES = ["image", "video", "audio", "file"];
 const typeName: Record<string, string> = { image: "Photo", video: "Video", audio: "Voice message", file: "File" };
 
 function Attachment({ a }: { a: Message["attachments"][number] }) {
+  const t = useT();
   if (a.removed && MEDIA_TYPES.includes(a.type)) {
     // Our copy was deleted after the keep period, and Facebook's own link has expired by then
     return (
       <span className="mt-1 block rounded border border-dashed border-gray-400 px-2 py-1 text-xs italic opacity-80">
-        {typeName[a.type]} no longer stored (older than {a.type === "video" ? "30" : "90"} days)
+        {t("{type} no longer stored (older than {days} days)", { type: t(typeName[a.type]), days: a.type === "video" ? "30" : "90" })}
       </span>
     );
   }
@@ -96,7 +99,7 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
   if (a.type === "video") return <video src={a.url} controls className="mt-1 max-h-48 max-w-full rounded" />;
   if (a.type === "audio") return <audio src={a.url} controls className="mt-1 max-w-full" />;
   if (a.type === "link" && !a.title) {
-    return <span className="mt-1 block text-xs text-gray-500">Opened from a link marked “{a.ref}”</span>;
+    return <span className="mt-1 block text-xs text-gray-500">{t("Opened from a link marked “{ref}”", { ref: a.ref ?? "" })}</span>;
   }
   if (a.title || a.imageUrl) {
     // A post the customer shared into the chat
@@ -107,7 +110,7 @@ function Attachment({ a }: { a: Message["attachments"][number] }) {
           <img src={a.imageUrl} alt="" className="mb-1 max-h-40 rounded" />
         )}
         <span className="block text-xs text-gray-500">
-          {a.type === "ad" ? "Came from the shop's ad" : a.type === "link" ? "Opened from the shop's link" : `Shared ${a.type}`}
+          {a.type === "ad" ? t("Came from the shop's ad") : a.type === "link" ? t("Opened from the shop's link") : t("Shared {type}", { type: a.type })}
         </span>
         {a.title && <span className="block">{a.title}</span>}
       </a>
@@ -127,14 +130,14 @@ const VIEWS: { view: InboxView; label: string }[] = [
   { view: "paused", label: "Paused" },
 ];
 
-const nameOf = (c: Conversation) => c.customerName || `Customer ${c.psid.slice(-4)}`;
+const nameOf = (c: Conversation) => c.customerName || tNow("Customer {id}", { id: c.psid.slice(-4) });
 
 /** One status line for a chat: who is answering it now. */
 function chatStatus(c: Conversation): { text: string; style: string } | null {
-  if (c.aiFailed) return { text: "AI error: needs you", style: "bg-red-100 text-red-700" };
-  if (c.needsHuman) return { text: "Needs you", style: "bg-red-100 text-red-700" };
-  if (c.botStoppedOffTopic) return { text: "Bot stopped: off-topic", style: "bg-gray-200 text-gray-700" };
-  if (c.botPaused) return { text: "Bot paused", style: "bg-yellow-100 text-yellow-800" };
+  if (c.aiFailed) return { text: tNow("AI error: needs you"), style: "bg-red-100 text-red-700" };
+  if (c.needsHuman) return { text: tNow("Needs you"), style: "bg-red-100 text-red-700" };
+  if (c.botStoppedOffTopic) return { text: tNow("Bot stopped: off-topic"), style: "bg-gray-200 text-gray-700" };
+  if (c.botPaused) return { text: tNow("Bot paused"), style: "bg-yellow-100 text-yellow-800" };
   return null;
 }
 
@@ -142,13 +145,14 @@ function chatStatus(c: Conversation): { text: string; style: string } | null {
 function dayLabel(date: Date, now = new Date()): string {
   const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const diff = Math.round((day(now) - day(date)) / 86400000);
-  if (diff === 0) return "Today";
-  if (diff === 1) return "Yesterday";
+  if (diff === 0) return tNow("Today");
+  if (diff === 1) return tNow("Yesterday");
   return date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" });
 }
 
 /** The bot on or off for this chat, as a switch. */
 function BotSwitch({ on, disabled, onChange }: { on: boolean; disabled: boolean; onChange: (on: boolean) => void }) {
+  const t = useT();
   return (
     <button
       type="button"
@@ -158,8 +162,8 @@ function BotSwitch({ on, disabled, onChange }: { on: boolean; disabled: boolean;
       onClick={() => onChange(!on)}
       className="flex min-h-11 flex-none items-center gap-2 rounded-full px-2 text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
     >
-      <span className="hidden sm:inline">Bot replies</span>
-      <span className="sm:hidden">Bot</span>
+      <span className="hidden sm:inline">{t("Bot replies")}</span>
+      <span className="sm:hidden">{t("Bot")}</span>
       <span className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${on ? "bg-green-600" : "bg-gray-300"}`}>
         <span className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${on ? "translate-x-5" : "translate-x-0.5"}`} />
       </span>
@@ -168,6 +172,7 @@ function BotSwitch({ on, disabled, onChange }: { on: boolean; disabled: boolean;
 }
 
 export default function Inbox() {
+  const t = useT();
   const { shopId } = useParams<{ shopId: string }>();
   const [view, setView] = useState<InboxView>("all");
   const [query, setQuery] = useState("");
@@ -195,6 +200,7 @@ export default function Inbox() {
   // A refresh still on its way isn't started again (slow mobile data)
   const loadingChats = useRef(false);
   const loadingChat = useRef(false);
+  const chatsAgain = useRef(false);
   // Counts the owner's pause/resume clicks: a list refresh that started before one is thrown away, so it
   // can't flip the switch back for a few seconds
   const chatChanges = useRef(0);
@@ -222,8 +228,12 @@ export default function Inbox() {
     [view, search]
   );
 
-  const loadConversations = useCallback(async () => {
-    if (loadingChats.current) return;
+  const loadConversations = useCallback(async (): Promise<void> => {
+    if (loadingChats.current) {
+      // A live event while a refresh is on its way: refresh once more after it, so nothing new is missed
+      chatsAgain.current = true;
+      return;
+    }
     loadingChats.current = true;
     const startedAt = chatChanges.current;
     const key = `${view}|${search}`;
@@ -245,8 +255,14 @@ export default function Inbox() {
       refreshFailed(e);
     } finally {
       loadingChats.current = false;
+      if (chatsAgain.current) {
+        chatsAgain.current = false;
+        void loadConversationsRef.current();
+      }
     }
   }, [shopId, refreshFailed, listParams, view, search]);
+  const loadConversationsRef = useRef(loadConversations);
+  loadConversationsRef.current = loadConversations;
 
   const loadMessages = useCallback(
     async (id: string, force = false) => {
@@ -276,7 +292,7 @@ export default function Inbox() {
         const res = await apiClient.get(`/api/pagebot/shops/${shopId}/conversations/${id}`);
         if (selectedRef.current === id) setOpenConversation(res.data);
       } catch (e: any) {
-        if (selectedRef.current === id) setError(e?.response?.status === 404 ? "That chat wasn't found." : errorMessage(e));
+        if (selectedRef.current === id) setError(e?.response?.status === 404 ? tNow("That chat wasn't found.") : errorMessage(e));
       }
     },
     [shopId]
@@ -360,6 +376,15 @@ export default function Inbox() {
 
   // Simple polling: good enough for the MVP (a socket can replace it later). Not while the tab is hidden
   // (it catches up as soon as the owner comes back), and not after the shop was deleted or the login ended.
+  // Live: a new message or a chat that now needs the owner shows at once. The timer is the fallback,
+  // every 5 s without the live connection and every 30 s with it.
+  const { connected } = useShopLive();
+  // (A burst may mix chats, so the open chat reloads on any of them: one small request.)
+  useLive(["message", "conversation"], () => {
+    if (stopped) return;
+    loadConversations();
+    if (selectedRef.current) void loadMessages(selectedRef.current, true);
+  }, 250);
   useEffect(() => {
     if (stopped) return;
     const refresh = () => {
@@ -368,13 +393,13 @@ export default function Inbox() {
       if (selectedId) loadMessages(selectedId);
     };
     loadConversations();
-    const timer = setInterval(refresh, POLL_MS);
+    const timer = setInterval(refresh, connected ? POLL_MS * 6 : POLL_MS);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [loadConversations, loadMessages, selectedId, stopped]);
+  }, [loadConversations, loadMessages, selectedId, stopped, connected]);
 
   useEffect(() => {
     if (selectedId) loadMessages(selectedId, true);
@@ -438,7 +463,7 @@ export default function Inbox() {
         const latest = await loadMessages(id, true);
         const last = latest?.filter((m) => m.role === "owner").pop();
         if (last && last.text.trim() === text) sent();
-        else setError("The connection dropped, so it's not clear the reply was sent. Check the chat above before sending it again.");
+        else setError(t("The connection dropped, so it's not clear the reply was sent. Check the chat above before sending it again."));
       }
     } finally {
       setSending(false);
@@ -467,13 +492,13 @@ export default function Inbox() {
     // (1rem) and room for the bottom tab bar (6rem); laptops: just the page padding (2 × 2rem)
     <div className="flex h-[calc(100dvh-10.5rem)] min-h-[24rem] flex-col md:h-[calc(100dvh-4rem)]">
       <div className={`mb-3 flex items-baseline justify-between gap-2 ${selectedId ? "hidden md:flex" : ""}`}>
-        <h1 className="text-2xl font-bold">Inbox</h1>
-        <p className="hidden text-sm text-gray-600 lg:block">Replying here or on Facebook pauses the bot for that customer.</p>
+        <h1 className="text-2xl font-bold">{t("Inbox")}</h1>
+        <p className="hidden text-sm text-gray-600 lg:block">{t("Replying here or on Facebook pauses the bot for that customer.")}</p>
       </div>
       {error ? <div role="alert" className="mb-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
       {refreshError && !error ? (
         <div className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
-          {stopped ? `Stopped refreshing: ${refreshError}. Reload the page.` : `Couldn't refresh (${refreshError}). Trying again…`}
+          {stopped ? t("Stopped refreshing: {error}. Reload the page.", { error: refreshError }) : t("Couldn't refresh ({error}). Trying again…", { error: refreshError })}
         </div>
       ) : null}
 
@@ -486,18 +511,18 @@ export default function Inbox() {
               <input
                 type="search"
                 className={`${inputClass} !pl-9`}
-                placeholder="Search name or phone"
-                aria-label="Search chats"
+                placeholder={t("Search name or phone")}
+                aria-label={t("Search chats")}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
               {query ? (
-                <button type="button" aria-label="Clear search" onClick={() => setQuery("")} className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-gray-500 hover:bg-gray-100">
+                <button type="button" aria-label={t("Clear search")} onClick={() => setQuery("")} className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-gray-500 hover:bg-gray-100">
                   <X className="h-4 w-4" aria-hidden />
                 </button>
               ) : null}
             </div>
-            <div className="flex gap-1.5 overflow-x-auto" role="tablist" aria-label="Show chats">
+            <div className="flex gap-1.5 overflow-x-auto" role="tablist" aria-label={t("Show chats")}>
               {VIEWS.map(({ view: v, label }) => {
                 const n = counts?.[v];
                 const active = view === v;
@@ -511,7 +536,7 @@ export default function Inbox() {
                       active ? "bg-gray-900 text-white" : "bg-gray-100 text-gray-700 hover:bg-gray-200"
                     }`}
                   >
-                    {label}
+                    {t(label)}
                     {v === "needs_you" && n ? <span className="rounded-full bg-red-600 px-1.5 text-xs text-white">{n}</span> : null}
                   </button>
                 );
@@ -521,7 +546,7 @@ export default function Inbox() {
 
           <ul className="min-h-0 flex-1 overflow-y-auto">
             {!listLoaded ? (
-              <li className="space-y-2 p-3" aria-busy="true" aria-label="Loading">
+              <li className="space-y-2 p-3" aria-busy="true" aria-label={t("Loading")}>
                 {[0, 1, 2].map((i) => <div key={i} className="h-14 animate-pulse rounded-lg bg-gray-100" />)}
               </li>
             ) : null}
@@ -529,12 +554,12 @@ export default function Inbox() {
               <li className="p-6 text-center text-sm text-gray-600">
                 <div className="mb-1 text-3xl" aria-hidden>{search ? "🔍" : view === "needs_you" ? "🎉" : "💬"}</div>
                 {search
-                  ? `No chats match “${search}”.`
+                  ? t("No chats match “{q}”.", { q: search })
                   : view === "needs_you"
-                    ? "All caught up. Nothing needs you right now."
+                    ? t("All caught up. Nothing needs you right now.")
                     : view === "all"
-                      ? "No chats yet. When customers message your Facebook Page, they show up here."
-                      : "No chats here."}
+                      ? t("No chats yet. When customers message your Facebook Page, they show up here.")
+                      : t("No chats here.")}
               </li>
             ) : null}
             {conversations.map((c) => {
@@ -561,7 +586,7 @@ export default function Inbox() {
                           {status ? <span className={`rounded px-1.5 text-xs ${status.style}`}>{status.text}</span> : null}
                           {c.lastReferral ? (
                             <span className="max-w-full truncate rounded bg-blue-50 px-1.5 text-xs text-blue-700">
-                              {c.lastReferral.type === "ad" ? "From ad" : "From link"}
+                              {c.lastReferral.type === "ad" ? t("From ad") : t("From link")}
                               {c.lastReferral.title ? `: ${c.lastReferral.title}` : ""}
                             </span>
                           ) : null}
@@ -575,7 +600,7 @@ export default function Inbox() {
             {moreConversations ? (
               <li className="p-3">
                 <button className={`${secondaryButton} w-full`} onClick={loadMoreConversations} disabled={loadingMore}>
-                  {loadingMore ? "Loading…" : "Load older chats"}
+                  {loadingMore ? t("Loading…") : t("Load older chats")}
                 </button>
               </li>
             ) : null}
@@ -586,17 +611,17 @@ export default function Inbox() {
         <div className={`min-w-0 flex-1 flex-col md:flex ${selectedId ? "flex" : "hidden"}`}>
           {!selected ? (
             <div className="m-auto p-6 text-center text-sm text-gray-500">
-              {selectedId ? "Loading…" : (
+              {selectedId ? t("Loading…") : (
                 <>
                   <div className="mb-1 text-3xl" aria-hidden>💬</div>
-                  Pick a chat to read it and reply.
+                  {t("Pick a chat to read it and reply.")}
                 </>
               )}
             </div>
           ) : (
             <>
               <div className="flex items-center gap-1 border-b border-gray-200 px-1 py-1 md:px-3">
-                <button type="button" aria-label="Back to chats" className="flex h-11 w-11 flex-none items-center justify-center rounded-full hover:bg-gray-100 md:hidden" onClick={() => openChat(null)}>
+                <button type="button" aria-label={t("Back to chats")} className="flex h-11 w-11 flex-none items-center justify-center rounded-full hover:bg-gray-100 md:hidden" onClick={() => openChat(null)}>
                   <ArrowLeft className="h-5 w-5" aria-hidden />
                 </button>
                 <button
@@ -604,7 +629,7 @@ export default function Inbox() {
                   onClick={() => setShowCustomer((s) => !s)}
                   className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg px-1 text-left lg:pointer-events-none"
                   aria-expanded={showCustomer}
-                  aria-label={`${nameOf(selected)}: show customer and orders`}
+                  aria-label={t("{name}: show customer and orders", { name: nameOf(selected) })}
                 >
                   <span className="truncate text-base font-semibold">{nameOf(selected)}</span>
                   <UserRound className="h-4 w-4 flex-none text-gray-400 lg:hidden" aria-hidden />
@@ -615,24 +640,24 @@ export default function Inbox() {
               {/* Why the bot is off, or why the chat needs the owner */}
               {selected.aiFailed ? (
                 <div className="border-b border-gray-200 bg-red-50 px-3 py-2 text-sm text-red-800">
-                  The AI couldn&apos;t answer the last message (often the Gemini quota ran out). The customer was told the team will reply. Please answer them; the bot tries again on their next message.
+                  {t("The AI couldn't answer the last message (often the Gemini quota ran out). The customer was told the team will reply. Please answer them; the bot tries again on their next message.")}
                 </div>
               ) : selected.needsHuman ? (
                 <div className="border-b border-gray-200 bg-red-50 px-3 py-2 text-sm text-red-800 [overflow-wrap:anywhere]">
-                  The bot passed this chat to you{selected.handoffReason ? `: ${selected.handoffReason}` : "."}
+                  {selected.handoffReason ? t("The bot passed this chat to you: {reason}", { reason: selected.handoffReason }) : t("The bot passed this chat to you.")}
                 </div>
               ) : null}
               {selected.botStoppedOffTopic ? (
                 <div className="border-b border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-700">
-                  The bot stopped after 3 off-topic messages in a row. Turn it back on if this is a real customer.
+                  {t("The bot stopped after 3 off-topic messages in a row. Turn it back on if this is a real customer.")}
                 </div>
               ) : selected.botPaused && selected.autoResumeAt ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-yellow-50 px-3 py-2 text-sm text-yellow-900">
                   <span>
-                    Paused because you replied. The bot takes over again if the customer writes after {new Date(selected.autoResumeAt).toLocaleString()}.
+                    {t("Paused because you replied. The bot takes over again if the customer writes after {time}.", { time: new Date(selected.autoResumeAt).toLocaleString() })}
                   </span>
                   <Button variant="secondary" size="sm" onClick={() => void setPaused(true)} disabled={pausing}>
-                    Keep it off
+                    {t("Keep it off")}
                   </Button>
                 </div>
               ) : null}
@@ -642,7 +667,7 @@ export default function Inbox() {
                   <div className="flex flex-1 flex-col gap-2 overflow-y-auto bg-gray-50 p-3">
                     {olderMessages ? (
                       <button className={`${secondaryButton} self-center`} onClick={loadOlderMessages} disabled={loadingMore}>
-                        {loadingMore ? "Loading…" : "Load earlier messages"}
+                        {loadingMore ? t("Loading…") : t("Load earlier messages")}
                       </button>
                     ) : null}
                     {messages.map((m) => {
@@ -658,7 +683,7 @@ export default function Inbox() {
                           {m.editOf ? (
                             // The customer edited a message the bot had already answered: shown as a note, not a bubble
                             <div className="max-w-full self-center rounded bg-amber-50 px-3 py-1 text-center text-xs text-amber-800 [overflow-wrap:anywhere]">
-                              ✏️ {m.text.replace(/^\[edited an earlier message: /, "Customer edited an earlier message: ").replace(/\]$/, "")}
+                              ✏️ {m.text.replace(/^\[edited an earlier message: /, t("Customer edited an earlier message: ")).replace(/\]$/, "")}
                             </div>
                           ) : (
                             <div
@@ -668,20 +693,20 @@ export default function Inbox() {
                             >
                               {m.notDelivered ? (
                                 <div className="mb-1 rounded bg-red-100 px-1.5 py-0.5 text-xs font-medium text-red-700">
-                                  ⚠️ Not delivered: the customer never got this. {m.notDelivered}
+                                  {t("⚠️ Not delivered: the customer never got this.")} {m.notDelivered}
                                 </div>
                               ) : null}
                               {m.text}
                               {m.editedAt ? (
                                 <div className="mt-1 text-xs italic opacity-70">
-                                  ✏️ edited{m.originalText !== undefined ? ` · first said: “${m.originalText}”` : ""}
+                                  ✏️ {m.originalText !== undefined ? t("edited · first said: “{text}”", { text: m.originalText }) : t("edited")}
                                 </div>
                               ) : null}
                               {m.attachments.map((a, i) => (
                                 <Attachment key={i} a={a} />
                               ))}
                               <div className="mt-0.5 text-right text-xs opacity-70">
-                                {m.role === "customer" ? "" : `${roleLabel[m.role]} · `}
+                                {m.role === "customer" ? "" : `${t(roleLabel[m.role])} · `}
                                 {at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
                               </div>
                             </div>
@@ -701,18 +726,18 @@ export default function Inbox() {
                       value={reply}
                       onChange={(e) => typeReply(e.target.value)}
                       onKeyDown={replyKeyDown}
-                      placeholder="Reply as the shop…"
-                      aria-label="Reply to the customer"
+                      placeholder={t("Reply as the shop…")}
+                      aria-label={t("Reply to the customer")}
                     />
-                    <Button type="submit" disabled={sending || !reply.trim()} aria-label="Send" className="flex-none !px-3 sm:!px-4">
+                    <Button type="submit" disabled={sending || !reply.trim()} aria-label={t("Send")} className="flex-none !px-3 sm:!px-4">
                       <Send className="h-5 w-5 sm:hidden" aria-hidden />
-                      <span className="hidden sm:inline">{sending ? "Sending…" : "Send"}</span>
+                      <span className="hidden sm:inline">{sending ? t("Sending…") : t("Send")}</span>
                     </Button>
                   </form>
                 </div>
 
                 {/* Customer and their orders: beside the chat on wide screens, in its place on phones */}
-                <aside className={`w-full flex-none overflow-y-auto border-l border-gray-200 lg:block lg:w-72 ${showCustomer ? "block" : "hidden"}`} aria-label="Customer">
+                <aside className={`w-full flex-none overflow-y-auto border-l border-gray-200 lg:block lg:w-72 ${showCustomer ? "block" : "hidden"}`} aria-label={t("Customer")}>
                   <CustomerPanel shopId={shopId} conversationId={selected._id} customerName={nameOf(selected)} refreshKey={newestId} />
                 </aside>
               </div>

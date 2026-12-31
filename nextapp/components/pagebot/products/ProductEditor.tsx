@@ -18,6 +18,7 @@ import { MAX_PHOTO_BYTES, shrinkImage } from "../shrinkImage";
 import { askConfirm } from "../ui/dialogs";
 import { toast } from "../ui/toast";
 import { Button } from "../ui/primitives";
+import { tNow, useT } from "../i18n";
 
 type Draft = {
   name: string;
@@ -85,6 +86,7 @@ function ChipInput({ id, label, values, onChange, placeholder, suggestions = [] 
   placeholder: string;
   suggestions?: string[];
 }) {
+  const t = useT();
   const [text, setText] = useState("");
   const add = (raw: string) => {
     const fresh = raw.split(",").map((s) => s.trim()).filter((s) => s && !values.some((v) => v.toLowerCase() === s.toLowerCase()));
@@ -106,7 +108,7 @@ function ChipInput({ id, label, values, onChange, placeholder, suggestions = [] 
         {values.map((v) => (
           <span key={v} className="flex items-center gap-1 rounded-full bg-gray-100 py-0.5 pl-2.5 pr-1 text-sm">
             {v}
-            <button type="button" aria-label={`Remove ${v}`} onClick={() => onChange(values.filter((x) => x !== v))} className="flex h-6 w-6 items-center justify-center rounded-full text-gray-500 hover:bg-gray-200">
+            <button type="button" aria-label={t("Remove {value}", { value: v })} onClick={() => onChange(values.filter((x) => x !== v))} className="flex h-6 w-6 items-center justify-center rounded-full text-gray-500 hover:bg-gray-200">
               <X className="h-3.5 w-3.5" aria-hidden />
             </button>
           </span>
@@ -151,6 +153,7 @@ export default function ProductEditor({
   /** After a save or a stock clash: the list reloads. */
   onSaved: () => void;
 }) {
+  const t = useT();
   const {
     state: { userInfo },
   } = useContext(Store);
@@ -193,7 +196,7 @@ export default function ProductEditor({
   const close = async () => {
     if (
       dirty &&
-      !(await askConfirm({ title: "Discard your changes?", body: "The changes to this product will be lost.", confirmLabel: "Discard", cancelLabel: "Keep editing", danger: true }))
+      !(await askConfirm({ title: tNow("Discard your changes?"), body: tNow("The changes to this product will be lost."), confirmLabel: tNow("Discard"), cancelLabel: tNow("Keep editing"), danger: true }))
     )
       return;
     generation.current += 1;
@@ -216,12 +219,12 @@ export default function ProductEditor({
     setError("");
     try {
       const file = await shrinkImage(picked);
-      if (file.size > MAX_PHOTO_BYTES) throw new Error("This photo is too large (over 10 MB). Please pick a smaller one.");
+      if (file.size > MAX_PHOTO_BYTES) throw new Error(tNow("This photo is too large (over 10 MB). Please pick a smaller one."));
       const { imageUrl } = await uploadToS3(file, userInfo?.name || "pagebot", (percent) => setUploading(Math.round(percent)));
       if (generation.current !== startedIn) return; // the sheet was closed or opened for another product
       setDraft((d) => ({ ...d, imageUrls: [...d.imageUrls, imageUrl] }));
     } catch (err) {
-      if (generation.current === startedIn) setError(errorMessage(err, "Upload failed"));
+      if (generation.current === startedIn) setError(errorMessage(err, tNow("Upload failed")));
     } finally {
       if (generation.current === startedIn) setUploading(null);
     }
@@ -249,7 +252,7 @@ export default function ProductEditor({
         const stockChange = stockChanged ? { stock, variantStock: variants, expectedStock: loadedStock ?? undefined } : {};
         await apiClient.patch(`/api/pagebot/shops/${shopId}/products/${product._id}`, { ...body, ...stockChange });
       } else await apiClient.post(`/api/pagebot/shops/${shopId}/products`, { ...body, stock, variantStock: variants });
-      toast(product ? "Product saved" : "Product added");
+      toast(product ? tNow("Product saved") : tNow("Product added"));
       setBaseline(draft); // nothing unsaved now, so closing doesn't ask
       generation.current += 1;
       onSaved();
@@ -295,9 +298,9 @@ export default function ProductEditor({
         >
           <form onSubmit={save} className="flex min-h-0 flex-1 flex-col">
             <div className="flex items-center justify-between gap-2 border-b border-gray-200 px-4 py-3">
-              <DialogPrimitive.Title className="text-lg font-semibold">{product ? "Edit product" : "Add product"}</DialogPrimitive.Title>
-              <DialogPrimitive.Description className="sr-only">Name, price, sizes, colors, stock and photos the bot sells from.</DialogPrimitive.Description>
-              <button type="button" aria-label="Close" onClick={() => void close()} className="flex h-11 w-11 items-center justify-center rounded-full hover:bg-gray-100">
+              <DialogPrimitive.Title className="text-lg font-semibold">{product ? t("Edit product") : t("Add product")}</DialogPrimitive.Title>
+              <DialogPrimitive.Description className="sr-only">{t("Name, price, sizes, colors, stock and photos the bot sells from.")}</DialogPrimitive.Description>
+              <button type="button" aria-label={t("Close")} onClick={() => void close()} className="flex h-11 w-11 items-center justify-center rounded-full hover:bg-gray-100">
                 <X className="h-5 w-5" aria-hidden />
               </button>
             </div>
@@ -307,19 +310,19 @@ export default function ProductEditor({
 
               {/* Photos first: the bot uses them to recognise screenshots customers send */}
               <div>
-                <span className={labelClass}>Photos</span>
+                <span className={labelClass}>{t("Photos")}</span>
                 <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
                   {draft.imageUrls.map((url, i) => (
                     <div key={url} className="group relative aspect-square">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img src={url} alt="" className="h-full w-full rounded-lg border border-gray-200 object-cover" />
                       {i === 0 ? (
-                        <span className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 text-xs text-white">Cover</span>
+                        <span className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 text-xs text-white">{t("Cover")}</span>
                       ) : (
                         <button
                           type="button"
-                          aria-label="Make this the cover photo"
-                          title="Make cover"
+                          aria-label={t("Make this the cover photo")}
+                          title={t("Make cover")}
                           onClick={() => set({ imageUrls: [url, ...draft.imageUrls.filter((u) => u !== url)] })}
                           className="absolute bottom-1 left-1 flex h-8 w-8 items-center justify-center rounded-full bg-white/90 text-gray-700 shadow"
                         >
@@ -328,7 +331,7 @@ export default function ProductEditor({
                       )}
                       <button
                         type="button"
-                        aria-label="Remove this photo"
+                        aria-label={t("Remove this photo")}
                         onClick={() => set({ imageUrls: draft.imageUrls.filter((u) => u !== url) })}
                         className="absolute right-1 top-1 flex h-8 w-8 items-center justify-center rounded-full bg-white/90 text-gray-700 shadow hover:text-red-700"
                       >
@@ -338,7 +341,7 @@ export default function ProductEditor({
                   ))}
                   <label className={`flex aspect-square cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed border-gray-300 text-sm text-gray-600 hover:bg-gray-50 ${uploading !== null ? "pointer-events-none opacity-70" : ""}`}>
                     <ImagePlus className="h-6 w-6" aria-hidden />
-                    {uploading !== null ? `${uploading}%` : "Add photo"}
+                    {uploading !== null ? `${uploading}%` : t("Add photo")}
                     <input
                       type="file"
                       accept="image/*"
@@ -353,40 +356,40 @@ export default function ProductEditor({
                 </div>
                 {showUrl ? (
                   <div className="mt-2 flex gap-2">
-                    <input className={inputClass} value={imageUrlInput} onChange={(e) => setImageUrlInput(e.target.value)} placeholder="https://… image link" aria-label="Image link" />
-                    <Button type="button" variant="secondary" onClick={addImageUrl}>Add</Button>
+                    <input className={inputClass} value={imageUrlInput} onChange={(e) => setImageUrlInput(e.target.value)} placeholder={t("https://… image link")} aria-label={t("Image link")} />
+                    <Button type="button" variant="secondary" onClick={addImageUrl}>{t("Add")}</Button>
                   </div>
                 ) : (
                   <button type="button" onClick={() => setShowUrl(true)} className="mt-1 min-h-9 text-sm text-blue-700 hover:underline">
-                    Or add a photo by its link
+                    {t("Or add a photo by its link")}
                   </button>
                 )}
               </div>
 
               <div className="grid gap-4 sm:grid-cols-3">
                 <div className="sm:col-span-2">
-                  <label htmlFor="product-name" className={labelClass}>Name</label>
-                  <input id="product-name" className={inputClass} value={draft.name} onChange={(e) => set({ name: e.target.value })} placeholder="Red cotton kurti" />
+                  <label htmlFor="product-name" className={labelClass}>{t("Name")}</label>
+                  <input id="product-name" className={inputClass} value={draft.name} onChange={(e) => set({ name: e.target.value })} placeholder={t("Red cotton kurti")} />
                 </div>
                 <div>
-                  <label htmlFor="product-price" className={labelClass}>Price (৳)</label>
+                  <label htmlFor="product-price" className={labelClass}>{t("Price (৳)")}</label>
                   <input id="product-price" className={inputClass} type="number" inputMode="numeric" min={0} value={draft.price} onChange={(e) => set({ price: e.target.value })} />
                 </div>
               </div>
 
               <div>
-                <label htmlFor="product-description" className={labelClass}>Description</label>
-                <textarea id="product-description" className={`${inputClass} h-24`} value={draft.description} onChange={(e) => set({ description: e.target.value })} placeholder="Fabric, measurements, what makes it special" />
-                <p className="mt-1 text-sm text-gray-500">The bot answers questions from this, so add what customers usually ask.</p>
+                <label htmlFor="product-description" className={labelClass}>{t("Description")}</label>
+                <textarea id="product-description" className={`${inputClass} h-24`} value={draft.description} onChange={(e) => set({ description: e.target.value })} placeholder={t("Fabric, measurements, what makes it special")} />
+                <p className="mt-1 text-sm text-gray-500">{t("The bot answers questions from this, so add what customers usually ask.")}</p>
               </div>
 
-              <ChipInput id="product-sizes" label="Sizes" values={draft.sizes} onChange={(sizes) => set({ sizes })} placeholder="Type a size, press Enter" suggestions={SIZE_SUGGESTIONS} />
-              <ChipInput id="product-colors" label="Colors" values={draft.colors} onChange={(colors) => set({ colors })} placeholder="Type a color, press Enter" />
+              <ChipInput id="product-sizes" label={t("Sizes")} values={draft.sizes} onChange={(sizes) => set({ sizes })} placeholder={t("Type a size, press Enter")} suggestions={SIZE_SUGGESTIONS} />
+              <ChipInput id="product-colors" label={t("Colors")} values={draft.colors} onChange={(colors) => set({ colors })} placeholder={t("Type a color, press Enter")} />
 
               <fieldset className="space-y-3 rounded-xl border border-gray-200 p-3">
-                <legend className="px-1 text-sm font-medium text-gray-800">Stock</legend>
+                <legend className="px-1 text-sm font-medium text-gray-800">{t("Stock")}</legend>
                 {hasVariants ? (
-                  <div className="flex gap-1 rounded-lg bg-gray-100 p-1" role="radiogroup" aria-label="How stock is counted">
+                  <div className="flex gap-1 rounded-lg bg-gray-100 p-1" role="radiogroup" aria-label={t("How stock is counted")}>
                     {[
                       { value: false, label: "One number" },
                       { value: true, label: "Per size / color" },
@@ -399,14 +402,14 @@ export default function ProductEditor({
                         onClick={() => set({ perVariant: o.value })}
                         className={`min-h-9 flex-1 rounded-md text-sm font-medium ${draft.perVariant === o.value ? "bg-white shadow-sm" : "text-gray-600"}`}
                       >
-                        {o.label}
+                        {t(o.label)}
                       </button>
                     ))}
                   </div>
                 ) : null}
                 {draft.perVariant && hasVariants ? (
                   <>
-                    <p className="text-sm text-gray-600">The bot won&apos;t sell a size or color that is sold out. {total} in total.</p>
+                    <p className="text-sm text-gray-600">{t("The bot won't sell a size or color that is sold out. {n} in total.", { n: total })}</p>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                       {combos(draft).map(({ size, color }) => {
                         const key = variantKey(size, color);
@@ -419,7 +422,7 @@ export default function ProductEditor({
                               type="number"
                               inputMode="numeric"
                               min={0}
-                              aria-label={`Stock for ${label}`}
+                              aria-label={t("Stock for {label}", { label })}
                               value={draft.variantStock[key] ?? ""}
                               placeholder="0"
                               onChange={(e) => set({ variantStock: { ...draft.variantStock, [key]: e.target.value } })}
@@ -431,7 +434,7 @@ export default function ProductEditor({
                   </>
                 ) : (
                   <div className="flex items-center gap-2">
-                    <label htmlFor="product-stock" className="text-sm text-gray-700">Pieces in stock</label>
+                    <label htmlFor="product-stock" className="text-sm text-gray-700">{t("Pieces in stock")}</label>
                     <input id="product-stock" className={`${inputClass} !w-28`} type="number" inputMode="numeric" min={0} value={draft.stock} onChange={(e) => set({ stock: e.target.value })} />
                   </div>
                 )}
@@ -440,18 +443,18 @@ export default function ProductEditor({
               <label className="flex items-start gap-3 rounded-xl border border-gray-200 p-3">
                 <input type="checkbox" className="mt-1 h-5 w-5" checked={draft.active} onChange={(e) => set({ active: e.target.checked })} />
                 <span>
-                  <span className="block text-base font-medium md:text-sm">On sale</span>
-                  <span className="block text-sm text-gray-600">Turn off to stop the bot selling it for a while, without deleting it.</span>
+                  <span className="block text-base font-medium md:text-sm">{t("On sale")}</span>
+                  <span className="block text-sm text-gray-600">{t("Turn off to stop the bot selling it for a while, without deleting it.")}</span>
                 </span>
               </label>
             </div>
 
             <div className="flex gap-2 border-t border-gray-200 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
               <Button type="submit" disabled={!canSave} className="flex-1">
-                {saving ? "Saving…" : uploading !== null ? "Wait for the photo…" : product ? "Save changes" : "Add product"}
+                {saving ? t("Saving…") : uploading !== null ? t("Wait for the photo…") : product ? t("Save changes") : t("Add product")}
               </Button>
               <Button type="button" variant="secondary" onClick={() => void close()}>
-                Cancel
+                {t("Cancel")}
               </Button>
             </div>
           </form>

@@ -13,6 +13,9 @@ import { leaveWithoutWarning, setUnsaved, warnOnTabClose } from "components/page
 import { askConfirm } from "components/pagebot/ui/dialogs";
 import { toast } from "components/pagebot/ui/toast";
 import { Button, Card, Notice, PageHeader, Skeleton } from "components/pagebot/ui/primitives";
+import AlertsCard from "components/pagebot/live/AlertsCard";
+import { useLang, useT } from "components/pagebot/i18n";
+import { bn } from "components/pagebot/i18n/bn";
 
 function announce(shop: Shop) {
   window.dispatchEvent(new CustomEvent("pagebot:shop-updated", { detail: shop }));
@@ -21,7 +24,8 @@ function announce(shop: Shop) {
 /** Keep in step with the server's MIN_BUSINESS_INFO (Home's setup checklist). */
 const MIN_BUSINESS_INFO = 40;
 
-/** Topics customers ask about; a tap adds the heading to Business information for the owner to fill in. */
+/** Topics customers ask about; a tap adds the heading to Business information for the owner to fill in.
+ *  The heading goes in in the language on screen, and counts as written in either English or Bangla. */
 const INFO_TOPICS: { label: string; heading: string; hint: string }[] = [
   { label: "Payment", heading: "Payment:", hint: "cash on delivery, bKash number, advance outside Dhaka" },
   { label: "Exchange & refund", heading: "Exchange & refund:", hint: "how many days, who pays delivery" },
@@ -30,12 +34,20 @@ const INFO_TOPICS: { label: string; heading: string; hint: string }[] = [
   { label: "Shop location", heading: "Location:", hint: "online only, or the showroom address" },
 ];
 
-/** Ready-made ways to talk; "Your own" keeps whatever the owner wrote. */
+/** Ready-made ways to talk; "Your own" keeps whatever the owner wrote. The saved tone stays English (the AI reads
+ *  it fine), only the button label is translated. */
 const TONES = [
   { label: "Warm, says 'apu'", tone: "Warm and polite, like a helpful shop assistant. Call women customers 'apu'. Keep replies short." },
   { label: "Friendly and casual", tone: "Friendly and casual, like chatting with a regular customer. Use simple words and keep replies short." },
   { label: "Formal", tone: "Polite and formal. Address customers respectfully and keep replies short and clear." },
 ];
+
+/** A hint in the empty Business information box (translated; the English is the key). */
+const INFO_EXAMPLE = `Write everything a customer might ask about, for example:
+Payment:
+- Cash on delivery. Outside Dhaka, ৳120 delivery charge in advance by bKash 017XXXXXXXX.
+Exchange & refund:
+- Exchange within 3 days if the size doesn't fit. No refunds.`;
 
 /** The fields saved with the Save button, as the server stores them. */
 const fieldsOf = (f: Shop) => ({
@@ -64,6 +76,9 @@ function Section({ id, title, description, children }: { id: string; title: stri
 }
 
 export default function ShopSettings() {
+  const t = useT();
+  const { lang } = useLang();
+  const locale = lang === "bn" ? "bn-BD-u-nu-latn" : undefined;
   const { shopId } = useParams<{ shopId: string }>();
   const router = useRouter();
   const [shop, setShop] = useState<Shop | null>(null);
@@ -138,7 +153,7 @@ export default function ShopSettings() {
         setForm((f) => (f ? { ...f, botEnabled: fresh.botEnabled } : f));
         announce(fresh);
       }
-      setError(`Not saved: ${errorMessage(err)}`);
+      setError(t("Not saved: {error}", { error: errorMessage(err) }));
       return false;
     } finally {
       setSaving(false);
@@ -147,7 +162,7 @@ export default function ShopSettings() {
 
   const save = async (e?: FormEvent) => {
     e?.preventDefault();
-    if (await saveForm()) toast("Settings saved");
+    if (await saveForm()) toast(t("Settings saved"));
   };
 
   // The bot switch saves at once (a switch that waits for Save looks broken), without touching unsaved typing
@@ -155,9 +170,9 @@ export default function ShopSettings() {
     if (
       !on &&
       !(await askConfirm({
-        title: "Turn the bot off?",
-        body: "It stops answering customers on Messenger. Their messages still arrive here in the Inbox, for you to answer.",
-        confirmLabel: "Turn off",
+        title: t("Turn the bot off?"),
+        body: t("It stops answering customers on Messenger. Their messages still arrive here in the Inbox, for you to answer."),
+        confirmLabel: t("Turn off"),
         danger: true,
       }))
     )
@@ -169,7 +184,7 @@ export default function ShopSettings() {
       setShop(res.data);
       setForm((f) => (f ? { ...f, botEnabled: res.data.botEnabled } : f));
       announce(res.data);
-      toast(on ? "The bot is answering customers" : "The bot is off");
+      toast(on ? t("The bot is answering customers") : t("The bot is off"));
     } catch (err: any) {
       const fresh: Shop | undefined = err?.response?.status === 409 ? err.response.data?.shop : undefined;
       if (fresh) {
@@ -193,7 +208,7 @@ export default function ShopSettings() {
       setForm({ ...form, fbPageId: res.data.fbPageId, fbPageName: res.data.fbPageName });
       announce(res.data);
       setPageToken("");
-      toast(`Connected to “${res.data.fbPageName}”`);
+      toast(t("Connected to “{page}”", { page: res.data.fbPageName }));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -223,16 +238,16 @@ export default function ShopSettings() {
 
   const facebookButton = (label: string, variant: "primary" | "secondary" = "primary") => (
     <Button type="button" variant={variant} onClick={connectWithFacebook} disabled={openingFacebook}>
-      {openingFacebook ? "Opening Facebook…" : label}
+      {openingFacebook ? t("Opening Facebook…") : label}
     </Button>
   );
 
   const disconnect = async () => {
     if (
       !(await askConfirm({
-        title: "Disconnect this Facebook Page?",
-        body: "The bot stops answering on it. Chats and orders stay here, and you can connect it again later.",
-        confirmLabel: "Disconnect",
+        title: t("Disconnect this Facebook Page?"),
+        body: t("The bot stops answering on it. Chats and orders stay here, and you can connect it again later."),
+        confirmLabel: t("Disconnect"),
         danger: true,
       }))
     )
@@ -241,7 +256,7 @@ export default function ShopSettings() {
       const res = await apiClient.delete(`/api/pagebot/shops/${shopId}/facebook`);
       setShop(res.data);
       announce(res.data);
-      toast("Facebook Page disconnected");
+      toast(t("Facebook Page disconnected"));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -250,9 +265,9 @@ export default function ShopSettings() {
   const removeShop = async () => {
     if (
       !(await askConfirm({
-        title: `Delete “${shop.name}”?`,
-        body: "All its products, chats and orders are deleted, and the bot stops answering on its Page. This can't be undone.",
-        confirmLabel: "Delete shop",
+        title: t("Delete “{name}”?", { name: shop.name }),
+        body: t("All its products, chats and orders are deleted, and the bot stops answering on its Page. This can't be undone."),
+        confirmLabel: t("Delete shop"),
         danger: true,
       }))
     )
@@ -281,13 +296,16 @@ export default function ShopSettings() {
 
   const webhookUrl = `${process.env.NEXT_PUBLIC_API_URL || "https://YOUR-PUBLIC-BACKEND"}/api/pagebot/webhook`;
   const infoLength = form.businessInfo.trim().length;
-  const missingTopics = INFO_TOPICS.filter((t) => !form.businessInfo.toLowerCase().includes(t.heading.slice(0, -1).toLowerCase()));
-  const toneChoice = TONES.find((t) => t.tone === form.tone.trim());
+  const infoLower = form.businessInfo.toLowerCase();
+  const missingTopics = INFO_TOPICS.filter(
+    (topic) => ![topic.heading, bn[topic.heading] ?? topic.heading].some((h) => infoLower.includes(h.slice(0, -1).toLowerCase())),
+  );
+  const toneChoice = TONES.find((choice) => choice.tone === form.tone.trim());
   const pageWorking = Boolean(shop.fbPageId && !shop.fbTokenError);
 
   return (
     <div className="mx-auto max-w-3xl pb-4">
-      <PageHeader title="Settings" description="Everything the bot knows about your shop comes from here and Products." />
+      <PageHeader title={t("Settings")} description={t("Everything the bot knows about your shop comes from here and Products.")} />
 
       {error ? <Notice tone="error" className="mb-4">{error}</Notice> : null}
 
@@ -296,20 +314,20 @@ export default function ShopSettings() {
         <Card className="p-4 md:p-5">
           <div className="flex items-center justify-between gap-4">
             <div className="min-w-0">
-              <h2 className="text-lg font-semibold">Bot answers customers</h2>
+              <h2 className="text-lg font-semibold">{t("Bot answers customers")}</h2>
               <p className="mt-0.5 text-sm text-gray-600">
                 {shop.botEnabled
                   ? pageWorking
-                    ? `On: it answers Messenger chats on “${shop.fbPageName}”.`
-                    : "On, but no working Facebook Page is connected yet (see below)."
-                  : "Off: customers' messages wait in the Inbox for you."}
+                    ? t("On: it answers Messenger chats on “{page}”.", { page: shop.fbPageName ?? "" })
+                    : t("On, but no working Facebook Page is connected yet (see below).")
+                  : t("Off: customers' messages wait in the Inbox for you.")}
               </p>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={shop.botEnabled}
-              aria-label="Bot answers customers"
+              aria-label={t("Bot answers customers")}
               disabled={switching}
               onClick={() => void setBot(!shop.botEnabled)}
               className={`relative inline-flex h-8 w-14 flex-none items-center rounded-full transition-colors disabled:opacity-50 ${shop.botEnabled ? "bg-green-600" : "bg-gray-300"}`}
@@ -323,46 +341,42 @@ export default function ShopSettings() {
         <form onSubmit={save} className="space-y-4">
           {/* Locked while saving, so typing on a slow connection isn't overwritten when the save comes back */}
           <fieldset disabled={saving} className="space-y-4">
-            <Section id="details" title="About your shop" description="The bot only states facts written here or in Products. Anything else goes to you.">
+            <Section id="details" title={t("About your shop")} description={t("The bot only states facts written here or in Products. Anything else goes to you.")}>
               <div>
-                <label htmlFor="shop-name" className={labelClass}>Shop name</label>
+                <label htmlFor="shop-name" className={labelClass}>{t("Shop name")}</label>
                 <input id="shop-name" className={inputClass} value={form.name} onChange={(e) => update("name", e.target.value)} />
               </div>
               <div>
-                <label htmlFor="shop-info" className={labelClass}>Business information</label>
+                <label htmlFor="shop-info" className={labelClass}>{t("Business information")}</label>
                 <textarea
                   id="shop-info"
                   className={`${inputClass} h-64`}
                   value={form.businessInfo}
                   onChange={(e) => update("businessInfo", e.target.value)}
-                  placeholder={`Write everything a customer might ask about, for example:
-Payment:
-- Cash on delivery. Outside Dhaka, ৳120 delivery charge in advance by bKash 017XXXXXXXX.
-Exchange & refund:
-- Exchange within 3 days if the size doesn't fit. No refunds.`}
+                  placeholder={t(INFO_EXAMPLE)}
                 />
                 <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-sm">
                   {infoLength < MIN_BUSINESS_INFO ? (
-                    <span className="text-amber-700">Write a little more: the bot needs at least a few lines ({infoLength}/{MIN_BUSINESS_INFO}).</span>
+                    <span className="text-amber-700">{t("Write a little more: the bot needs at least a few lines ({n}/{min}).", { n: infoLength, min: MIN_BUSINESS_INFO })}</span>
                   ) : (
                     <span className="flex items-center gap-1 text-green-700">
-                      <CheckCircle2 className="h-4 w-4" aria-hidden /> Good start
+                      <CheckCircle2 className="h-4 w-4" aria-hidden /> {t("Good start")}
                     </span>
                   )}
                 </div>
                 {missingTopics.length ? (
                   <div className="mt-3">
-                    <p className="mb-1.5 text-sm text-gray-700">Customers often ask about these. Tap one to add it:</p>
+                    <p className="mb-1.5 text-sm text-gray-700">{t("Customers often ask about these. Tap one to add it:")}</p>
                     <div className="flex flex-wrap gap-2">
-                      {missingTopics.map((t) => (
+                      {missingTopics.map((topic) => (
                         <button
-                          key={t.label}
+                          key={topic.label}
                           type="button"
-                          title={t.hint}
-                          onClick={() => addTopic(t.heading)}
+                          title={t(topic.hint)}
+                          onClick={() => addTopic(t(topic.heading))}
                           className="min-h-9 rounded-full border border-dashed border-gray-300 px-3 text-sm text-gray-700 hover:bg-gray-50"
                         >
-                          + {t.label}
+                          + {t(topic.label)}
                         </button>
                       ))}
                     </div>
@@ -371,23 +385,23 @@ Exchange & refund:
               </div>
             </Section>
 
-            <Section id="delivery" title="Delivery and orders">
+            <Section id="delivery" title={t("Delivery and orders")}>
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="shop-inside" className={labelClass}>Delivery charge inside Dhaka (৳)</label>
+                  <label htmlFor="shop-inside" className={labelClass}>{t("Delivery charge inside Dhaka (৳)")}</label>
                   <input id="shop-inside" className={inputClass} type="number" inputMode="numeric" min={0} value={form.deliveryChargeInsideDhaka} onChange={(e) => update("deliveryChargeInsideDhaka", Number(e.target.value))} />
                 </div>
                 <div>
-                  <label htmlFor="shop-outside" className={labelClass}>Delivery charge outside Dhaka (৳)</label>
+                  <label htmlFor="shop-outside" className={labelClass}>{t("Delivery charge outside Dhaka (৳)")}</label>
                   <input id="shop-outside" className={inputClass} type="number" inputMode="numeric" min={0} value={form.deliveryChargeOutsideDhaka} onChange={(e) => update("deliveryChargeOutsideDhaka", Number(e.target.value))} />
                 </div>
               </div>
               <div>
-                <label htmlFor="shop-delivery-time" className={labelClass}>Delivery time</label>
-                <input id="shop-delivery-time" className={inputClass} value={form.deliveryTimeInfo} onChange={(e) => update("deliveryTimeInfo", e.target.value)} placeholder="Inside Dhaka 1–2 days, outside Dhaka 3–5 days" />
+                <label htmlFor="shop-delivery-time" className={labelClass}>{t("Delivery time")}</label>
+                <input id="shop-delivery-time" className={inputClass} value={form.deliveryTimeInfo} onChange={(e) => update("deliveryTimeInfo", e.target.value)} placeholder={t("Inside Dhaka 1–2 days, outside Dhaka 3–5 days")} />
               </div>
               <div>
-                <label htmlFor="shop-max-qty" className={labelClass}>Most pieces of one item per order</label>
+                <label htmlFor="shop-max-qty" className={labelClass}>{t("Most pieces of one item per order")}</label>
                 <input
                   id="shop-max-qty"
                   className={`${inputClass} !w-32`}
@@ -398,34 +412,34 @@ Exchange & refund:
                   value={form.maxQuantityPerItem ?? 10}
                   onChange={(e) => update("maxQuantityPerItem", e.target.value === "" ? undefined : Number(e.target.value))}
                 />
-                <p className="mt-1 text-sm text-gray-500">Bigger orders are passed to you instead of being placed by the bot, so one customer can&apos;t hold all your stock.</p>
+                <p className="mt-1 text-sm text-gray-500">{t("Bigger orders are passed to you instead of being placed by the bot, so one customer can't hold all your stock.")}</p>
               </div>
             </Section>
 
-            <Section id="tone" title="How the bot talks">
-              <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Ready-made styles">
-                {TONES.map((t) => {
-                  const picked = toneChoice?.tone === t.tone;
+            <Section id="tone" title={t("How the bot talks")}>
+              <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={t("Ready-made styles")}>
+                {TONES.map((choice) => {
+                  const picked = toneChoice?.tone === choice.tone;
                   return (
                     <button
-                      key={t.label}
+                      key={choice.label}
                       type="button"
                       role="radio"
                       aria-checked={picked}
-                      onClick={() => update("tone", t.tone)}
+                      onClick={() => update("tone", choice.tone)}
                       className={`min-h-10 rounded-full border px-4 text-sm font-medium ${picked ? "border-blue-600 bg-blue-50 text-blue-800" : "border-gray-300 bg-white text-gray-700 hover:bg-gray-50"}`}
                     >
-                      {t.label}
+                      {t(choice.label)}
                     </button>
                   );
                 })}
                 <span className={`flex min-h-10 items-center rounded-full border px-4 text-sm font-medium ${toneChoice ? "border-transparent text-gray-500" : "border-blue-600 bg-blue-50 text-blue-800"}`}>
-                  Your own
+                  {t("Your own")}
                 </span>
               </div>
               <div>
-                <label htmlFor="shop-tone" className={labelClass}>In your words</label>
-                <textarea id="shop-tone" className={`${inputClass} h-24`} value={form.tone} onChange={(e) => update("tone", e.target.value)} placeholder="Warm and polite. Call women customers 'apu'. Keep replies short." />
+                <label htmlFor="shop-tone" className={labelClass}>{t("In your words")}</label>
+                <textarea id="shop-tone" className={`${inputClass} h-24`} value={form.tone} onChange={(e) => update("tone", e.target.value)} placeholder={t("Warm and polite. Call women customers 'apu'. Keep replies short.")} />
               </div>
             </Section>
           </fieldset>
@@ -433,34 +447,39 @@ Exchange & refund:
           {/* Stays on screen while something is unsaved: above the phone's tab bar, at the bottom on laptops */}
           {unsaved ? (
             <div className="sticky bottom-20 z-20 flex items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-3 shadow-lg md:bottom-4">
-              <span className="text-sm text-gray-700">You have unsaved changes.</span>
+              <span className="text-sm text-gray-700">{t("You have unsaved changes.")}</span>
               <div className="flex gap-2">
                 <Button type="button" variant="secondary" disabled={saving} onClick={() => setForm({ ...shop })}>
-                  Undo
+                  {t("Undo")}
                 </Button>
                 <Button type="submit" disabled={saving}>
-                  {saving ? "Saving…" : "Save"}
+                  {saving ? t("Saving…") : t("Save")}
                 </Button>
               </div>
             </div>
           ) : null}
         </form>
 
+        <AlertsCard />
+
         {/* ---------------- Facebook connection ---------------- */}
-        <Section id="facebook" title="Facebook Page">
+        <Section id="facebook" title={t("Facebook Page")}>
           {shop.fbTokenError ? (
             <Notice tone="error">
-              <strong>The bot can&apos;t reply on “{shop.fbPageName}” any more.</strong> Facebook stopped accepting this Page&apos;s access
-              {shop.fbTokenErrorAt ? ` on ${new Date(shop.fbTokenErrorAt).toLocaleString()}` : ""}. This happens when the Page admin changes their
-              Facebook password, loses their role on the Page, or removes the app. Customer messages are still saved in the Inbox for 7 days.
-              Someone who manages the Page can also connect it to another PageBot shop now. Connect it again below.
+              <strong>{t("The bot can't reply on “{page}” any more.", { page: shop.fbPageName ?? "" })}</strong>{" "}
+              {shop.fbTokenErrorAt
+                ? t("Facebook stopped accepting this Page's access on {date}.", { date: new Date(shop.fbTokenErrorAt).toLocaleString(locale) })
+                : t("Facebook stopped accepting this Page's access.")}{" "}
+              {t(
+                "This happens when the Page admin changes their Facebook password, loses their role on the Page, or removes the app. Customer messages are still saved in the Inbox for 7 days. Someone who manages the Page can also connect it to another PageBot shop now. Connect it again below.",
+              )}
               <span className="mt-1 block text-xs opacity-80">{shop.fbTokenError}</span>
             </Notice>
           ) : null}
           {!shop.fbPageId && shop.fbPageLostReason ? (
             <Notice tone="warning">
-              <strong>This shop no longer has its Facebook Page.</strong> {shop.fbPageLostReason}
-              {shop.fbPageLostAt ? ` (${new Date(shop.fbPageLostAt).toLocaleString()})` : ""} Your chats and orders are still here.
+              <strong>{t("This shop no longer has its Facebook Page.")}</strong> {shop.fbPageLostReason}
+              {shop.fbPageLostAt ? ` (${new Date(shop.fbPageLostAt).toLocaleString(locale)})` : ""} {t("Your chats and orders are still here.")}
             </Notice>
           ) : null}
           {pageWorking ? (
@@ -469,47 +488,49 @@ Exchange & refund:
                 <CheckCircle2 className="h-6 w-6 flex-none text-green-600" aria-hidden />
                 <div className="min-w-0 [overflow-wrap:anywhere]">
                   <div className="font-medium">{shop.fbPageName}</div>
-                  <div className="text-sm text-gray-500">Connected{shop.fbConnectedAt ? ` on ${new Date(shop.fbConnectedAt).toLocaleDateString()}` : ""}</div>
+                  <div className="text-sm text-gray-500">
+                    {shop.fbConnectedAt ? t("Connected on {date}", { date: new Date(shop.fbConnectedAt).toLocaleDateString(locale) }) : t("Connected")}
+                  </div>
                 </div>
               </div>
               <div className="flex gap-2">
-                {facebookButton("Switch Page", "secondary")}
+                {facebookButton(t("Switch Page"), "secondary")}
                 <Button type="button" variant="secondary" onClick={disconnect}>
-                  Disconnect
+                  {t("Disconnect")}
                 </Button>
               </div>
             </div>
           ) : (
             <div className="space-y-3">
-              <p className="text-sm text-gray-600">Log in with the Facebook account that manages your Page, choose the Page, and the bot starts answering its Messenger chats.</p>
-              {facebookButton(shop.fbTokenError ? "Connect again with Facebook" : "Connect with Facebook")}
+              <p className="text-sm text-gray-600">{t("Log in with the Facebook account that manages your Page, choose the Page, and the bot starts answering its Messenger chats.")}</p>
+              {facebookButton(shop.fbTokenError ? t("Connect again with Facebook") : t("Connect with Facebook"))}
             </div>
           )}
 
           <details className="group rounded-lg bg-gray-50 text-sm">
             <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between px-3 text-gray-600">
-              Developer details
+              {t("Developer details")}
               <ChevronDown className="h-4 w-4 transition-transform group-open:rotate-180" aria-hidden />
             </summary>
             <div className="space-y-3 px-3 pb-3 text-gray-600">
               <p>
-                Webhook URL for the Meta app dashboard (must be public HTTPS, e.g. through a Cloudflare Tunnel or ngrok):
+                {t("Webhook URL for the Meta app dashboard (must be public HTTPS, e.g. through a Cloudflare Tunnel or ngrok):")}
                 <code className="mt-1 block break-all text-gray-800">{webhookUrl}</code>
               </p>
-              <p>Until the Meta app passes App Review, only people with a role on the app (admins, developers, testers) get AI replies. Other customers&apos; messages just land in the normal Page inbox.</p>
+              <p>{t("Until the Meta app passes App Review, only people with a role on the app (admins, developers, testers) get AI replies. Other customers' messages just land in the normal Page inbox.")}</p>
               {!pageWorking ? (
                 <form onSubmit={connect} className="space-y-3 border-t border-gray-200 pt-3">
-                  <p>For testing: paste the Page ID and a Page access token from your Meta app (see the README).</p>
+                  <p>{t("For testing: paste the Page ID and a Page access token from your Meta app (see the README).")}</p>
                   <div>
-                    <label htmlFor="page-id" className={labelClass}>Page ID</label>
-                    <input id="page-id" className={inputClass} value={pageId} onChange={(e) => setPageId(e.target.value)} placeholder="e.g. 102938475610293" />
+                    <label htmlFor="page-id" className={labelClass}>{t("Page ID")}</label>
+                    <input id="page-id" className={inputClass} value={pageId} onChange={(e) => setPageId(e.target.value)} placeholder={t("e.g. {id}", { id: "102938475610293" })} />
                   </div>
                   <div>
-                    <label htmlFor="page-token" className={labelClass}>Page access token</label>
+                    <label htmlFor="page-token" className={labelClass}>{t("Page access token")}</label>
                     <input id="page-token" className={inputClass} type="password" autoComplete="off" value={pageToken} onChange={(e) => setPageToken(e.target.value)} placeholder="EAAB…" />
                   </div>
                   <Button type="submit" variant="secondary" disabled={connecting || !pageId.trim() || !pageToken.trim()}>
-                    {connecting ? "Connecting…" : "Connect Page"}
+                    {connecting ? t("Connecting…") : t("Connect Page")}
                   </Button>
                 </form>
               ) : null}
@@ -521,11 +542,11 @@ Exchange & refund:
         <Card className="border-red-200 p-4 md:p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-semibold text-red-700">Delete this shop</h2>
-              <p className="mt-0.5 text-sm text-gray-600">Deletes its products, chats and orders. This can&apos;t be undone.</p>
+              <h2 className="text-lg font-semibold text-red-700">{t("Delete this shop")}</h2>
+              <p className="mt-0.5 text-sm text-gray-600">{t("Deletes its products, chats and orders. This can't be undone.")}</p>
             </div>
             <Button type="button" variant="danger" onClick={removeShop}>
-              Delete shop
+              {t("Delete shop")}
             </Button>
           </div>
         </Card>

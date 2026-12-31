@@ -8,9 +8,11 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MessageCircle, MoreHorizontal, Phone, Search, X } from "lucide-react";
 import apiClient from "../../../lib/api-client";
+import { useLive, useShopLive } from "components/pagebot/live/ShopLive";
 import { Order, OrderCounts, OrderStatus, OrderTab, PhoneHistory, errorMessage, inputClass, secondaryButton, timeAgo } from "components/pagebot/types";
 import { PAGE_SIZES, cursorOf, mergeById, refreshPage } from "components/pagebot/paging";
 import { askConfirm } from "components/pagebot/ui/dialogs";
+import { tNow, useT } from "components/pagebot/i18n";
 import { toast } from "components/pagebot/ui/toast";
 import { Button, EmptyState, Notice, PageHeader, Skeleton } from "components/pagebot/ui/primitives";
 
@@ -62,43 +64,101 @@ function nextStatuses(o: Order): OrderStatus[] {
   return [...forward, leftTheShop ? "returned" : "cancelled"];
 }
 
+// Whole sentences per status (English here, translated where shown), so the status word is translated too
+const markTitle: Record<OrderStatus, string> = {
+  pending: "Mark order #{code} pending?",
+  confirmed: "Mark order #{code} confirmed?",
+  shipped: "Mark order #{code} shipped?",
+  delivered: "Mark order #{code} delivered?",
+  returned: "Mark order #{code} returned?",
+  cancelled: "Mark order #{code} cancelled?",
+};
+const markedToast: Record<OrderStatus, string> = {
+  pending: "Order #{code} marked pending",
+  confirmed: "Order #{code} marked confirmed",
+  shipped: "Order #{code} marked shipped",
+  delivered: "Order #{code} marked delivered",
+  returned: "Order #{code} marked returned",
+  cancelled: "Order #{code} marked cancelled",
+};
+const toldText: Record<OrderStatus, string> = {
+  pending: "✓ Customer told on Messenger that the order is pending.",
+  confirmed: "✓ Customer told on Messenger that the order is confirmed.",
+  shipped: "✓ Customer told on Messenger that the order is shipped.",
+  delivered: "✓ Customer told on Messenger that the order is delivered.",
+  returned: "✓ Customer told on Messenger that the order is returned.",
+  cancelled: "✓ Customer told on Messenger that the order is cancelled.",
+};
+const notToldText: Record<OrderStatus, string> = {
+  pending: "Customer not told that the order is pending",
+  confirmed: "Customer not told that the order is confirmed",
+  shipped: "Customer not told that the order is shipped",
+  delivered: "Customer not told that the order is delivered",
+  returned: "Customer not told that the order is returned",
+  cancelled: "Customer not told that the order is cancelled",
+};
+const skipsText: Partial<Record<OrderStatus, string>> = {
+  confirmed: 'This skips "confirmed".',
+  shipped: 'This skips "shipped".',
+};
+const skipToText: Partial<Record<OrderStatus, string>> = {
+  confirmed: "Skip to confirmed",
+  shipped: "Skip to shipped",
+  delivered: "Skip to delivered",
+};
+const noTabOrders: Partial<Record<OrderTab, string>> = {
+  confirmed: "No confirmed orders",
+  shipped: "No shipped orders",
+  delivered: "No delivered orders",
+  closed: "No cancelled / returned orders",
+};
+
 /** The question asked before a status change. Every change asks: a mis-tap can't be taken back. */
 function confirmOf(o: Order, status: OrderStatus) {
   if (status === "cancelled")
-    return { title: `Cancel order #${o.code}?`, body: "Its stock goes back to the products. This can't be undone.", confirmLabel: "Cancel order", cancelLabel: "Keep order", danger: true };
+    return {
+      title: tNow("Cancel order #{code}?", { code: o.code }),
+      body: tNow("Its stock goes back to the products. This can't be undone."),
+      confirmLabel: tNow("Cancel order"),
+      cancelLabel: tNow("Keep order"),
+      danger: true,
+    };
   if (status === "returned")
     return {
-      title: `Mark order #${o.code} returned?`,
-      body: "Use this when the customer refused the parcel or sent it back. Its stock goes back to the products. This can't be undone.",
-      confirmLabel: "Mark returned",
+      title: tNow(markTitle.returned, { code: o.code }),
+      body: tNow("Use this when the customer refused the parcel or sent it back. Its stock goes back to the products. This can't be undone."),
+      confirmLabel: tNow("Mark returned"),
       danger: true,
     };
   const told = o.source === "messenger" && TOLD_TO_CUSTOMER.includes(status);
   const skipped = ORDER_PATH.indexOf(status) - ORDER_PATH.indexOf(o.status) > 1;
+  const skippedStep = ORDER_PATH[ORDER_PATH.indexOf(o.status) + 1];
+  const skipLine = skipsText[skippedStep] ? tNow(skipsText[skippedStep]!) : `This skips "${skippedStep}".`;
   return {
-    title: `Mark order #${o.code} ${status}?`,
-    body: `${skipped ? `This skips "${ORDER_PATH[ORDER_PATH.indexOf(o.status) + 1]}". ` : ""}${told ? "The customer gets a Messenger message about it right away. " : ""}This can't be undone.`,
-    confirmLabel: stepLabel[status] || `Mark ${status}`,
+    title: tNow(markTitle[status], { code: o.code }),
+    body: `${skipped ? `${skipLine} ` : ""}${told ? `${tNow("The customer gets a Messenger message about it right away.")} ` : ""}${tNow("This can't be undone.")}`,
+    confirmLabel: stepLabel[status] ? tNow(stepLabel[status]!) : `Mark ${status}`,
   };
 }
 
 /** Earlier orders from this phone number: a quick hint for spotting fake orders. */
 function PhoneBadge({ history }: { history?: PhoneHistory }) {
+  const t = useT();
   if (!history) return null;
   if (history.orders === 0) {
-    return <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-700">new customer</span>;
+    return <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-700">{t("new customer")}</span>;
   }
   const parts = [
-    `${history.orders} other order${history.orders === 1 ? "" : "s"}`,
-    history.delivered ? `${history.delivered} delivered` : "",
-    history.cancelled ? `${history.cancelled} cancelled` : "",
-    history.returned ? `${history.returned} returned` : "",
+    t(history.orders === 1 ? "{n} other order" : "{n} other orders", { n: history.orders }),
+    history.delivered ? t("{n} delivered", { n: history.delivered }) : "",
+    history.cancelled ? t("{n} cancelled", { n: history.cancelled }) : "",
+    history.returned ? t("{n} returned", { n: history.returned }) : "",
   ].filter(Boolean);
   const risky = history.returned > 0 || history.cancelled >= 2;
   return (
     <span
       className={`rounded-full px-2 py-0.5 text-xs ${risky ? "bg-red-100 text-red-800" : "bg-green-50 text-green-800"}`}
-      title="This shop's other orders from the same phone number"
+      title={t("This shop's other orders from the same phone number")}
     >
       {risky ? "⚠️ " : ""}
       {parts.join(" · ")}
@@ -108,6 +168,7 @@ function PhoneBadge({ history }: { history?: PhoneHistory }) {
 
 /** "More" menu with the rarer moves. Closes on a tap outside or Escape. */
 function MoreMenu({ items, disabled }: { items: { label: string; danger?: boolean; onClick: () => void }[]; disabled: boolean }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -125,7 +186,7 @@ function MoreMenu({ items, disabled }: { items: { label: string; danger?: boolea
   if (!items.length) return null;
   return (
     <div className="relative" ref={box}>
-      <Button variant="secondary" aria-label="More actions" aria-expanded={open} onClick={() => setOpen((o) => !o)} disabled={disabled} className="!px-3">
+      <Button variant="secondary" aria-label={t("More actions")} aria-expanded={open} onClick={() => setOpen((o) => !o)} disabled={disabled} className="!px-3">
         <MoreHorizontal className="h-5 w-5" aria-hidden />
       </Button>
       {open ? (
@@ -150,6 +211,7 @@ function MoreMenu({ items, disabled }: { items: { label: string; danger?: boolea
 }
 
 export default function Orders() {
+  const t = useT();
   const { shopId } = useParams<{ shopId: string }>();
   const base = `/pagebot/${shopId}`;
   const [tab, setTab] = useState<OrderTab>("pending");
@@ -226,6 +288,11 @@ export default function Orders() {
     setLoading(true);
   }, [tab, search]);
 
+  // Live: an order taken by the bot or changed elsewhere shows at once. The timer is the fallback.
+  const { connected } = useShopLive();
+  useLive(["order"], () => {
+    if (!stopped) void load();
+  });
   useEffect(() => {
     if (stopped) return;
     void load();
@@ -233,13 +300,13 @@ export default function Orders() {
     const refresh = () => {
       if (!document.hidden) void load();
     };
-    const timer = setInterval(refresh, REFRESH_MS);
+    const timer = setInterval(refresh, connected ? REFRESH_MS * 4 : REFRESH_MS);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [load, stopped]);
+  }, [load, stopped, connected]);
 
   const loadMore = async () => {
     const last = orders[orders.length - 1];
@@ -273,7 +340,7 @@ export default function Orders() {
       changes.current += 1;
       // It stays on screen with its new status until the next refresh, so the owner sees what happened
       setOrders((list) => list.map((o) => (o._id === order._id ? { ...res.data, phoneHistory: o.phoneHistory } : o)));
-      toast(`Order #${order.code} marked ${status}`);
+      toast(tNow(markedToast[status], { code: order.code }));
       void load();
     } catch (err: any) {
       setError(errorMessage(err));
@@ -292,34 +359,34 @@ export default function Orders() {
   };
 
   const emptyText =
-    search ? { title: `No orders match “${search}”${tab === "all" ? "" : " in this tab"}`, body: tab === "all" ? "Search by order number, phone number or customer name." : "Try the All tab to search every order." }
-    : tab === "pending" ? { title: "No new orders", body: "Orders the bot takes on Messenger show up here, ready for you to confirm." }
-    : tab === "all" ? { title: "No orders yet", body: "Orders the bot takes on Messenger show up here." }
-    : { title: `No ${TABS.find((t) => t.tab === tab)?.label.toLowerCase()} orders` };
+    search ? { title: t(tab === "all" ? "No orders match “{q}”" : "No orders match “{q}” in this tab", { q: search }), body: tab === "all" ? t("Search by order number, phone number or customer name.") : t("Try the All tab to search every order.") }
+    : tab === "pending" ? { title: t("No new orders"), body: t("Orders the bot takes on Messenger show up here, ready for you to confirm.") }
+    : tab === "all" ? { title: t("No orders yet"), body: t("Orders the bot takes on Messenger show up here.") }
+    : { title: noTabOrders[tab] ? t(noTabOrders[tab]!) : `No ${TABS.find((x) => x.tab === tab)?.label.toLowerCase()} orders` };
 
   return (
     <div className="mx-auto max-w-4xl">
-      <PageHeader title="Orders" description="Confirm new orders, then mark them shipped and delivered. The customer is told on Messenger at each step." />
+      <PageHeader title={t("Orders")} description={t("Confirm new orders, then mark them shipped and delivered. The customer is told on Messenger at each step.")} />
 
       {/* Tabs: scroll sideways on phones */}
-      <div className="-mx-4 mb-3 overflow-x-auto px-4 md:mx-0 md:px-0" role="tablist" aria-label="Order status">
+      <div className="-mx-4 mb-3 overflow-x-auto px-4 md:mx-0 md:px-0" role="tablist" aria-label={t("Order status")}>
         <div className="flex w-max gap-2">
-          {TABS.map(({ tab: t, label }) => {
-            const n = counts?.[t];
-            const active = tab === t;
+          {TABS.map(({ tab: tabKey, label }) => {
+            const n = counts?.[tabKey];
+            const active = tab === tabKey;
             return (
               <button
-                key={t}
+                key={tabKey}
                 role="tab"
                 aria-selected={active}
-                onClick={() => setTab(t)}
+                onClick={() => setTab(tabKey)}
                 className={`flex min-h-10 items-center gap-1.5 rounded-full border px-4 text-sm font-medium ${
                   active ? "border-blue-600 bg-blue-600 text-white" : "border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
                 }`}
               >
-                {label}
+                {t(label)}
                 {n ? (
-                  <span className={`rounded-full px-1.5 text-xs ${active ? "bg-white/25" : t === "pending" ? "bg-red-600 text-white" : "bg-gray-100"}`}>{n}</span>
+                  <span className={`rounded-full px-1.5 text-xs ${active ? "bg-white/25" : tabKey === "pending" ? "bg-red-600 text-white" : "bg-gray-100"}`}>{n}</span>
                 ) : null}
               </button>
             );
@@ -332,13 +399,13 @@ export default function Orders() {
         <input
           type="search"
           className={`${inputClass} !pl-10`}
-          placeholder="Search order number, phone or name"
-          aria-label="Search orders"
+          placeholder={t("Search order number, phone or name")}
+          aria-label={t("Search orders")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
         {query ? (
-          <button type="button" aria-label="Clear search" onClick={() => setQuery("")} className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-gray-500 hover:bg-gray-100">
+          <button type="button" aria-label={t("Clear search")} onClick={() => setQuery("")} className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-gray-500 hover:bg-gray-100">
             <X className="h-4 w-4" aria-hidden />
           </button>
         ) : null}
@@ -347,7 +414,7 @@ export default function Orders() {
       <div className="space-y-3">
         {error ? <Notice tone="error">{error}</Notice> : null}
         {refreshError && !error ? (
-          <Notice tone="warning">{stopped ? `Stopped refreshing: ${refreshError}. Reload the page.` : `Couldn't refresh (${refreshError}). Trying again…`}</Notice>
+          <Notice tone="warning">{stopped ? t("Stopped refreshing: {error}. Reload the page.", { error: refreshError }) : t("Couldn't refresh ({error}). Trying again…", { error: refreshError })}</Notice>
         ) : null}
         {loading ? <Skeleton rows={3} className="h-44" /> : null}
         {!loading && !orders.length ? <EmptyState icon="🛍️" {...emptyText} /> : null}
@@ -365,12 +432,12 @@ export default function Orders() {
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-base font-semibold">#{o.code}</span>
                   <span className={`rounded-full px-2.5 py-0.5 text-sm font-medium ${statusStyle[o.status]}`}>
-                    {o.status === "cancelled" && o.cancelledBy === "customer" ? "Cancelled by customer" : statusName[o.status]}
+                    {o.status === "cancelled" && o.cancelledBy === "customer" ? t("Cancelled by customer") : t(statusName[o.status])}
                   </span>
-                  {o.source === "playground" ? <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-600">test</span> : null}
+                  {o.source === "playground" ? <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-600">{t("test")}</span> : null}
                   {o.customerEditedAt ? (
-                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-800" title={`Changed by the customer in the chat on ${new Date(o.customerEditedAt).toLocaleString()}`}>
-                      changed by customer
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-800" title={t("Changed by the customer in the chat on {date}", { date: new Date(o.customerEditedAt).toLocaleString() })}>
+                      {t("changed by customer")}
                     </span>
                   ) : null}
                 </div>
@@ -387,9 +454,9 @@ export default function Orders() {
                     <PhoneBadge history={o.phoneHistory} />
                   </div>
                   <div className="text-sm text-gray-700 [overflow-wrap:anywhere]">
-                    {o.address} · {o.deliveryArea === "outside_dhaka" ? "Outside Dhaka" : "Inside Dhaka"}
+                    {o.address} · {o.deliveryArea === "outside_dhaka" ? t("Outside Dhaka") : t("Inside Dhaka")}
                   </div>
-                  {o.note ? <div className="text-sm italic text-gray-600 [overflow-wrap:anywhere]">Note: {o.note}</div> : null}
+                  {o.note ? <div className="text-sm italic text-gray-600 [overflow-wrap:anywhere]">{t("Note: {note}", { note: o.note })}</div> : null}
                 </div>
                 <div className="rounded-lg bg-gray-50 p-3 text-sm">
                   {o.items.map((i, idx) => (
@@ -402,11 +469,11 @@ export default function Orders() {
                     </div>
                   ))}
                   <div className="flex justify-between text-gray-600">
-                    <span>Delivery</span>
+                    <span>{t("Delivery")}</span>
                     <span>৳{o.deliveryCharge}</span>
                   </div>
                   <div className="mt-1 flex justify-between border-t border-gray-200 pt-1 text-base font-semibold">
-                    <span>Total</span>
+                    <span>{t("Total")}</span>
                     <span>৳{o.total.toLocaleString("en-IN")}</span>
                   </div>
                 </div>
@@ -414,10 +481,10 @@ export default function Orders() {
 
               {o.customerNotice && o.customerNotice.status === o.status ? (
                 o.customerNotice.sent ? (
-                  <div className="mt-3 text-sm text-green-700">✓ Customer told on Messenger that the order is {o.status}.</div>
+                  <div className="mt-3 text-sm text-green-700">{t(toldText[o.status])}</div>
                 ) : (
                   <Notice tone="warning" className="mt-3">
-                    {o.status === "pending" ? "⚠️ The customer didn't get the bot's message about this order. Please contact them" : `Customer not told that the order is ${o.status}`}
+                    {o.status === "pending" ? t("⚠️ The customer didn't get the bot's message about this order. Please contact them") : t(notToldText[o.status])}
                     : {o.customerNotice.reason}
                   </Notice>
                 )
@@ -427,23 +494,23 @@ export default function Orders() {
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 {next ? (
                   <Button onClick={() => setStatus(o, next)} disabled={saving} className="flex-1 sm:flex-none">
-                    {saving ? "Saving…" : stepLabel[next]}
+                    {saving ? t("Saving…") : t(stepLabel[next] ?? "")}
                   </Button>
                 ) : null}
-                <a href={`tel:${o.phone}`} className={`${secondaryButton} !px-3`} aria-label={`Call ${o.customerName || "the customer"}`}>
+                <a href={`tel:${o.phone}`} className={`${secondaryButton} !px-3`} aria-label={o.customerName ? t("Call {name}", { name: o.customerName }) : t("Call the customer")}>
                   <Phone className="h-5 w-5" aria-hidden />
-                  <span className="hidden sm:inline">Call</span>
+                  <span className="hidden sm:inline">{t("Call")}</span>
                 </a>
                 {o.conversationId ? (
-                  <Link href={`${base}/inbox?c=${o.conversationId}`} className={`${secondaryButton} !px-3`} aria-label="Open the chat">
+                  <Link href={`${base}/inbox?c=${o.conversationId}`} className={`${secondaryButton} !px-3`} aria-label={t("Open the chat")}>
                     <MessageCircle className="h-5 w-5" aria-hidden />
-                    <span className="hidden sm:inline">Chat</span>
+                    <span className="hidden sm:inline">{t("Chat")}</span>
                   </Link>
                 ) : null}
                 <MoreMenu
                   disabled={saving}
                   items={rest.map((s) => ({
-                    label: s === "cancelled" ? "Cancel order" : s === "returned" ? "Mark returned" : `Skip to ${statusName[s].toLowerCase()}`,
+                    label: s === "cancelled" ? t("Cancel order") : s === "returned" ? t("Mark returned") : skipToText[s] ? t(skipToText[s]!) : `Skip to ${statusName[s].toLowerCase()}`,
                     danger: s === "cancelled" || s === "returned",
                     onClick: () => void setStatus(o, s),
                   }))}
@@ -455,7 +522,7 @@ export default function Orders() {
       </ul>
       {more ? (
         <button className={`${secondaryButton} mt-4 w-full`} onClick={loadMore} disabled={loadingMore}>
-          {loadingMore ? "Loading…" : "Load older orders"}
+          {loadingMore ? t("Loading…") : t("Load older orders")}
         </button>
       ) : null}
     </div>

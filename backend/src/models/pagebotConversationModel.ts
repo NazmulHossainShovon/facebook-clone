@@ -1,5 +1,6 @@
 import mongoose, { Document, Schema } from "mongoose";
 import type { AiOrder } from "../services/pagebot/aiResponder";
+import { publish } from "../services/pagebot/liveEvents";
 
 /** One Messenger thread between a customer (PSID) and a shop's Page. */
 export interface IPagebotConversation extends Document {
@@ -80,6 +81,24 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
 );
 pagebotConversationSchema.index({ shopId: 1, psid: 1 }, { unique: true });
 pagebotConversationSchema.index({ shopId: 1, lastMessageAt: -1 });
+
+// Live updates: a chat that now needs the owner, or whose bot was paused or resumed. Only these flags:
+// the bot's own bookkeeping (locks, answered-up-to) changes a chat often and isn't news for the dashboard.
+const NEWS_FIELDS = ["needsHuman", "aiFailed", "botPaused"];
+function changesNews(update: unknown): boolean {
+  if (!update || typeof update !== "object") return false;
+  const u = update as Record<string, any>;
+  return NEWS_FIELDS.some((f) => f in u || (u.$set && f in u.$set));
+}
+pagebotConversationSchema.post("updateOne", async function () {
+  if (!changesNews(this.getUpdate())) return;
+  const filter = this.getFilter();
+  const chat = filter.shopId && filter._id ? filter : await PagebotConversation.findOne(filter).select("shopId").lean().catch(() => null);
+  if (chat?._id) publish(chat.shopId, { type: "conversation", conversationId: String(chat._id) });
+});
+pagebotConversationSchema.post("findOneAndUpdate", function (doc: IPagebotConversation | null) {
+  if (doc && changesNews(this.getUpdate())) publish(doc.shopId, { type: "conversation", conversationId: String(doc._id) });
+});
 
 export const PagebotConversation = mongoose.model<IPagebotConversation>(
   "PagebotConversation",
@@ -169,6 +188,14 @@ const pagebotMessageSchema = new Schema<IPagebotMessage>(
 pagebotMessageSchema.index({ conversationId: 1, createdAt: 1 });
 // For the jobs that copy customer files to storage and delete them after the keep period
 pagebotMessageSchema.index({ createdAt: 1 });
+
+// Live updates for open dashboards (services/pagebot/liveEvents.ts): a new or edited message
+pagebotMessageSchema.post("save", function (doc) {
+  publish(doc.shopId, { type: "message", conversationId: String(doc.conversationId), role: doc.role });
+});
+pagebotMessageSchema.post("findOneAndUpdate", function (doc: IPagebotMessage | null) {
+  if (doc) publish(doc.shopId, { type: "message", conversationId: String(doc.conversationId), role: doc.role });
+});
 
 export const PagebotMessage = mongoose.model<IPagebotMessage>(
   "PagebotMessage",

@@ -8,12 +8,14 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import React, { useContext, useEffect, useState } from "react";
-import { FlaskConical, Home, Inbox, LayoutGrid, LogOut, MessageSquareText, Package, Settings, ShoppingBag, Store as StoreIcon } from "lucide-react";
+import { FlaskConical, Home, Inbox, Languages, LayoutGrid, LogOut, MessageSquareText, Package, Settings, ShoppingBag, Store as StoreIcon } from "lucide-react";
 import apiClient from "../../app/lib/api-client";
+import { useShopLive } from "./live/ShopLive";
 import { Store } from "../../app/lib/store";
 import { handleLogout } from "../../utils/logout";
 import type { Shop, ShopSummary } from "./types";
 import { okToLeave } from "./unsaved";
+import { useLang, useT, type T } from "./i18n";
 
 type Section = {
   href: string;
@@ -26,43 +28,45 @@ type Section = {
   phoneTab: boolean;
 };
 
-function sectionsOf(shopId: string, counts?: ShopSummary["counts"]): Section[] {
+function sectionsOf(shopId: string, t: T, counts?: ShopSummary["counts"]): Section[] {
   const base = `/pagebot/${shopId}`;
   return [
-    { href: base, label: "Home", short: "Home", icon: Home, phoneTab: true },
-    { href: `${base}/inbox`, label: "Inbox", short: "Inbox", icon: Inbox, count: counts?.needsYou, phoneTab: true },
-    { href: `${base}/orders`, label: "Orders", short: "Orders", icon: ShoppingBag, count: counts?.pendingOrders, phoneTab: true },
-    { href: `${base}/products`, label: "Products", short: "Products", icon: Package, phoneTab: true },
-    { href: `${base}/playground`, label: "Test the bot", short: "Test", icon: FlaskConical, phoneTab: false },
-    { href: `${base}/settings`, label: "Settings & Facebook", short: "Settings", icon: Settings, phoneTab: true },
+    { href: base, label: t("Home"), short: t("Home"), icon: Home, phoneTab: true },
+    { href: `${base}/inbox`, label: t("Inbox"), short: t("Inbox"), icon: Inbox, count: counts?.needsYou, phoneTab: true },
+    { href: `${base}/orders`, label: t("Orders"), short: t("Orders"), icon: ShoppingBag, count: counts?.pendingOrders, phoneTab: true },
+    { href: `${base}/products`, label: t("Products"), short: t("Products"), icon: Package, phoneTab: true },
+    { href: `${base}/playground`, label: t("Test the bot"), short: t("Test"), icon: FlaskConical, phoneTab: false },
+    { href: `${base}/settings`, label: t("Settings & Facebook"), short: t("Settings"), icon: Settings, phoneTab: true },
   ];
 }
 
 /** A small red number, capped at 99+. */
 function Count({ n, className = "" }: { n?: number; className?: string }) {
+  const t = useT();
   if (!n) return null;
   return (
     <span className={`min-w-5 rounded-full bg-red-600 px-1.5 text-center text-xs font-semibold leading-5 text-white ${className}`}>
       {n > 99 ? "99+" : n}
-      <span className="sr-only"> waiting</span>
+      <span className="sr-only"> {t("waiting")}</span>
     </span>
   );
 }
 
 /** Page and bot status in a few words. */
 function ShopStatus({ shop }: { shop: Shop }) {
+  const t = useT();
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
       <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${shop.botEnabled ? "bg-green-100 text-green-800" : "bg-gray-200 text-gray-700"}`}>
         <span className={`h-2 w-2 rounded-full ${shop.botEnabled ? "bg-green-600" : "bg-gray-500"}`} aria-hidden />
-        Bot {shop.botEnabled ? "on" : "off"}
+        {shop.botEnabled ? t("Bot on") : t("Bot off")}
       </span>
       {shop.fbTokenError ? (
-        <span className="font-medium text-red-700">⚠️ Page needs reconnecting</span>
+        <span className="font-medium text-red-700">{t("⚠️ Page needs reconnecting")}</span>
       ) : shop.fbPageName ? (
         <span className="truncate text-gray-600">{shop.fbPageName}</span>
       ) : (
-        <span className="text-amber-700">No Page connected</span>
+        <span className="text-amber-700">{t("No Page connected")}</span>
       )}
     </div>
   );
@@ -71,13 +75,16 @@ function ShopStatus({ shop }: { shop: Shop }) {
 export default function PagebotSidebar() {
   const pathname = usePathname() || "/pagebot";
   const router = useRouter();
+  const t = useT();
+  const { lang, setLang } = useLang();
   const { dispatch } = useContext(Store);
   const segment = pathname.match(/^\/pagebot\/([^/]+)/)?.[1];
   // /pagebot/facebook-callback is where Facebook's login comes back to, not a shop
   const shopId = segment === "facebook-callback" ? undefined : segment;
   const [shop, setShop] = useState<Shop | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
-  const [counts, setCounts] = useState<ShopSummary["counts"]>();
+  // Menu counts come from the live summary (refreshed on every message or order, and on a timer)
+  const counts = useShopLive().summary?.counts;
   useEffect(() => setAccountOpen(false), [pathname]);
   useEffect(() => {
     if (!accountOpen) return;
@@ -101,28 +108,6 @@ export default function PagebotSidebar() {
     return () => window.removeEventListener("pagebot:shop-updated", onUpdate);
   }, [shopId]);
 
-  // Menu counts: on every page change, and every 30 s while the tab is shown
-  useEffect(() => {
-    if (!shopId) {
-      setCounts(undefined);
-      return;
-    }
-    const load = () => {
-      if (document.hidden) return;
-      apiClient
-        .get(`/api/pagebot/shops/${shopId}/summary`)
-        .then((res) => setCounts(res.data?.counts))
-        .catch(() => undefined);
-    };
-    load();
-    const timer = setInterval(load, 30000);
-    document.addEventListener("visibilitychange", load);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", load);
-    };
-  }, [shopId, pathname]);
-
   /** Links ask before leaving unsaved work on the current page. */
   const go = (href: string) => async (e: React.MouseEvent) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; // opening in a new tab leaves nothing
@@ -134,7 +119,7 @@ export default function PagebotSidebar() {
     if (await okToLeave()) handleLogout(dispatch, router);
   };
 
-  const sections = shopId ? sectionsOf(shopId, counts) : [];
+  const sections = shopId ? sectionsOf(shopId, t, counts) : [];
   // The logo goes to the shop's Home inside a shop, else to the shops list
   const homeHref = shopId ? `/pagebot/${shopId}` : "/pagebot";
   const active = (href: string) => pathname === href;
@@ -142,13 +127,22 @@ export default function PagebotSidebar() {
   const accountLinks = (
     <>
       <Link href="/pagebot?all=1" onClick={go("/pagebot?all=1")} className="flex min-h-11 items-center gap-3 rounded-lg px-3 text-base text-gray-700 hover:bg-gray-200 md:text-sm">
-        <StoreIcon className="h-5 w-5" aria-hidden /> All shops
+        <StoreIcon className="h-5 w-5" aria-hidden /> {t("All shops")}
       </Link>
       <Link href="/" onClick={go("/")} className="flex min-h-11 items-center gap-3 rounded-lg px-3 text-base text-gray-700 hover:bg-gray-200 md:text-sm">
-        <LayoutGrid className="h-5 w-5" aria-hidden /> All apps
+        <LayoutGrid className="h-5 w-5" aria-hidden /> {t("All apps")}
       </Link>
       <button type="button" onClick={logout} className="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-base text-gray-700 hover:bg-gray-200 md:text-sm">
-        <LogOut className="h-5 w-5" aria-hidden /> Log out
+        <LogOut className="h-5 w-5" aria-hidden /> {t("Log out")}
+      </button>
+      {/* Shows the other language, in that language, so it can be found by someone who can't read this one */}
+      <button
+        type="button"
+        onClick={() => setLang(lang === "bn" ? "en" : "bn")}
+        aria-label={`${t("Language")}: ${lang === "bn" ? "English" : "বাংলা"}`}
+        className="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-base text-gray-700 hover:bg-gray-200 md:text-sm"
+      >
+        <Languages className="h-5 w-5" aria-hidden /> {lang === "bn" ? "English" : "বাংলা"}
       </button>
     </>
   );
@@ -195,7 +189,7 @@ export default function PagebotSidebar() {
             <span className="block truncate text-base font-bold leading-tight text-gray-900">{shop?.name || "PageBot"}</span>
             {shop ? (
               <span className={`block text-xs leading-tight ${shop.fbTokenError ? "text-red-700" : shop.botEnabled ? "text-green-700" : "text-gray-500"}`}>
-                {shop.fbTokenError ? "⚠️ Page needs reconnecting" : `Bot ${shop.botEnabled ? "on" : "off"}`}
+                {shop.fbTokenError ? t("⚠️ Page needs reconnecting") : shop.botEnabled ? t("Bot on") : t("Bot off")}
               </span>
             ) : null}
           </span>
@@ -203,7 +197,7 @@ export default function PagebotSidebar() {
         <button
           type="button"
           className="flex h-11 w-11 flex-none items-center justify-center rounded-full text-gray-700 hover:bg-gray-100"
-          aria-label="Account menu"
+          aria-label={t("Account menu")}
           aria-expanded={accountOpen}
           aria-controls="pagebot-account"
           onClick={() => setAccountOpen((open) => !open)}
@@ -214,7 +208,7 @@ export default function PagebotSidebar() {
         </button>
         {accountOpen ? (
           <>
-            <button type="button" aria-label="Close menu" className="fixed inset-0 top-14 z-40 bg-black/30" onClick={() => setAccountOpen(false)} />
+            <button type="button" aria-label={t("Close menu")} className="fixed inset-0 top-14 z-40 bg-black/30" onClick={() => setAccountOpen(false)} />
             <div id="pagebot-account" className="absolute right-2 top-14 z-50 w-56 space-y-1 rounded-xl border border-gray-200 bg-white p-2 shadow-lg">
               {accountLinks}
             </div>

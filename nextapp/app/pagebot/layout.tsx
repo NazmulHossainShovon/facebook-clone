@@ -6,6 +6,8 @@ import PagebotSidebar from "components/pagebot/PagebotSidebar";
 import LoginExpiredGuard from "components/pagebot/LoginExpiredGuard";
 import { DialogHost } from "components/pagebot/ui/dialogs";
 import { ToastHost } from "components/pagebot/ui/toast";
+import { LanguageProvider } from "components/pagebot/i18n";
+import { ShopLiveProvider } from "components/pagebot/live/ShopLive";
 
 export const metadata = { title: "PageBot" };
 
@@ -16,6 +18,8 @@ export default function PagebotLayout({ children }: { children: React.ReactNode 
   return (
     <ProtectedRoute>
       <LoginExpiredGuard />
+      <LanguageProvider>
+      <ShopLiveProvider>
       <div
         className={`${bangla.variable} min-h-dvh bg-gray-50 text-gray-900 md:flex`}
         style={{ fontFamily: "Inter, var(--font-bangla), system-ui, sans-serif" }}
@@ -26,6 +30,8 @@ export default function PagebotLayout({ children }: { children: React.ReactNode 
       </div>
       <DialogHost />
       <ToastHost />
+      </ShopLiveProvider>
+      </LanguageProvider>
     </ProtectedRoute>
   );
 }
