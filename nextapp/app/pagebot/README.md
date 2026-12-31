@@ -475,6 +475,36 @@ Problems from the same review, in the API, the webhook and the background jobs. 
    * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
    * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
+### Dashboard redesign, phase 4: Products and Settings (2026-12-31)
+
+* **Products**
+  * The list comes first: an "Add product" button at the top, search (name, color, description) and filters with counts: All, Running low (3 or fewer), Sold out, Off sale.
+  * Search and filters run in the browser, because the whole list is already loaded.
+  * Each product card shows a stock badge, sizes and colors, and per size/color stock when it is kept that way.
+  * **Quick changes on the card:**
+    * Stock − / +. It saves at once and sends the number the owner saw, so a piece the bot just sold isn't put back; on a clash the list reloads.
+    * An "On sale" switch.
+    * "⋯" with Edit, Copy Messenger link and Delete.
+    * Products with stock per size/color get "Change stock", which opens the editor.
+  * **Editor sheet:** adding and editing open a sheet over the list (full screen on phones, a panel on the right on laptops), so the owner keeps their place.
+    * Photos come first, as a grid with a "Cover" mark and "make cover"; adding a photo by its link is folded away.
+    * Sizes and colors are chips: type and press Enter or comma; a pasted "S, M, L" becomes three. Common sizes (S–XXL) are one tap.
+    * Stock: "One number" or "Per size / color".
+    * Closing with unsaved changes asks first (Cancel, ✕, Escape or a tap outside). Fix found while checking: the "Discard?" dialog taking focus made the sheet ask a second time, so "Discard" answered a question nobody saw. Only a tap outside counts now, not focus moving away.
+  * Links: `/products?filter=out` (or `low`, `off`); Home's "Stock to refill" uses it.
+* **Settings**
+  * Sections in the order owners need them:
+    1. **Bot answers customers** switch. It saves at once (a switch waiting for Save looks broken) and asks before turning the bot off.
+    2. **About your shop**: name and business information, with a counter until it is long enough for the checklist (40 characters) and one-tap headings for topics not written yet (Payment, Exchange & refund, Size guide, Opening hours, Shop location).
+    3. **Delivery and orders**.
+    4. **How the bot talks**: three ready-made styles or your own words.
+    5. **Facebook Page**: connected Page with a check mark, or the connect button. The webhook URL and the paste-a-token form are folded under "Developer details".
+    6. **Delete this shop**.
+  * The text fields share one Save, in a bar that stays on screen (above the phone's tab bar) while something is unsaved, with Undo next to it.
+  * Saving still sends only the changed fields with what they were before (409 when changed elsewhere).
+  * Links: `/settings#details` and `/settings#facebook`; Home's checklist steps use them.
+* No backend change in this phase.
+
 ### Dashboard redesign, phase 3: Inbox and Orders (2026-12-31)
 
 * **Orders**

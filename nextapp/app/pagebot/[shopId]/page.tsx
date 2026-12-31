@@ -23,7 +23,7 @@ function setupSteps(summary: ShopSummary, base: string): Step[] {
       done: setup.businessInfo,
       title: "Tell the bot about your shop",
       body: "Payment, delivery, exchange policy, opening hours. The bot only answers with facts you write.",
-      href: `${base}/settings`,
+      href: `${base}/settings#details`,
       action: "Add business details",
     },
     {
@@ -44,7 +44,7 @@ function setupSteps(summary: ShopSummary, base: string): Step[] {
       done: setup.pageConnected,
       title: "Connect your Facebook Page",
       body: "Log in with the Facebook account that manages your Page and pick it.",
-      href: `${base}/settings`,
+      href: `${base}/settings#facebook`,
       action: "Connect Page",
     },
     {
@@ -290,7 +290,7 @@ export default function Home() {
       </div>
 
       {stockItems.length ? (
-        <Section title="Stock to refill" count={stock.outCount + stock.lowCount} href={`${base}/products`} icon={Package}>
+        <Section title="Stock to refill" count={stock.outCount + stock.lowCount} href={`${base}/products?filter=${stock.outCount ? "out" : "low"}`} icon={Package}>
           {stockItems.map((p) => (
             <Row
               key={p._id}
