@@ -246,7 +246,7 @@ export default function Home() {
       </div>
 
       <div className="grid gap-4 md:grid-cols-2 md:gap-6">
-        <Section title="Needs your reply" count={summary.counts.needsYou} href={`${base}/inbox`} icon={MessageCircle}>
+        <Section title="Needs your reply" count={summary.counts.needsYou} href={`${base}/inbox?view=needs_you`} icon={MessageCircle}>
           {summary.needsYou.length ? (
             summary.needsYou.map((c) => (
               <Row
@@ -267,12 +267,12 @@ export default function Home() {
           )}
         </Section>
 
-        <Section title="New orders to confirm" count={summary.counts.pendingOrders} href={`${base}/orders`} icon={ShoppingBag}>
+        <Section title="New orders to confirm" count={summary.counts.pendingOrders} href={`${base}/orders?status=pending`} icon={ShoppingBag}>
           {summary.pendingOrders.length ? (
             summary.pendingOrders.map((o) => (
               <Row
                 key={o._id}
-                href={`${base}/orders`}
+                href={`${base}/orders?q=${encodeURIComponent(o.code)}`}
                 title={`#${o.code} · ${o.customerName || "Customer"}`}
                 sub={o.items.map((i) => `${i.name} × ${i.quantity}`).join(", ")}
                 right={

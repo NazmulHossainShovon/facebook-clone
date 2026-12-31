@@ -17,6 +17,8 @@ export interface IPagebotShop extends Document {
   deliveryTimeInfo: string;
   /** The most pieces of one item the bot takes in one order; bigger orders go to the owner. Unset = 10. */
   maxQuantityPerItem?: number;
+  /** The owner's saved replies, tapped into the Inbox reply box (e.g. "Your parcel ships tomorrow"). */
+  quickReplies?: string[];
   /** Master switch. When off, messages are stored but the bot never replies. */
   botEnabled: boolean;
   fbPageId?: string;
@@ -66,6 +68,7 @@ const pagebotShopSchema = new Schema<IPagebotShop>(
     deliveryChargeOutsideDhaka: { type: Number, default: 120 },
     deliveryTimeInfo: { type: String, default: "" },
     maxQuantityPerItem: { type: Number, min: 1, max: 1000 },
+    quickReplies: { type: [String], default: [] },
     botEnabled: { type: Boolean, default: true },
     // One Page can only belong to one shop, otherwise a webhook would not know where to go
     fbPageId: { type: String, index: { unique: true, sparse: true } },

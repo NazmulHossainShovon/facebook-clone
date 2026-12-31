@@ -8,6 +8,8 @@ export type Shop = {
   deliveryTimeInfo: string;
   /** The most pieces of one item the bot takes in one order (unset = 10); bigger orders go to the owner. */
   maxQuantityPerItem?: number;
+  /** Saved replies for the Inbox. */
+  quickReplies?: string[];
   botEnabled: boolean;
   fbPageId?: string;
   fbPageName?: string;
@@ -99,8 +101,18 @@ export type Order = {
   phoneHistory?: PhoneHistory;
   /** The last status update sent (or not) to the customer on Messenger. */
   customerNotice?: { status: OrderStatus; at: string; sent: boolean; reason?: string };
+  /** The Messenger chat the order came from (missing for playground orders). */
+  conversationId?: string;
   createdAt: string;
 };
+
+/** Orders tabs: a status, "closed" (cancelled + returned) or everything. */
+export type OrderTab = OrderStatus | "closed" | "all";
+/** GET /orders/counts. */
+export type OrderCounts = Record<OrderStatus | "closed" | "all", number>;
+/** Inbox views and GET /conversations/counts. */
+export type InboxView = "all" | "needs_you" | "bot" | "paused";
+export type InboxCounts = Record<InboxView, number>;
 
 /** Pulls the server's message out of an axios error. */
 export function errorMessage(error: any, fallback = "Something went wrong"): string {

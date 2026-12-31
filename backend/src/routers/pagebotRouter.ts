@@ -39,6 +39,18 @@ import { cancelOrder, OWNER_CANCELLABLE, returnOrder, withPhoneHistory } from ".
 import { createDemoShop, DemoShopConnectedError } from "../services/pagebot/demoShop";
 import { deleteShopData } from "../services/pagebot/shopCleanup";
 import { shopSummary } from "../services/pagebot/shopSummary";
+import {
+  INBOX_VIEWS,
+  InboxView,
+  MAX_SEARCH,
+  ORDER_TABS,
+  OrderTab,
+  inboxSearchFilter,
+  inboxViewFilter,
+  orderSearchFilter,
+  orderTabFilter,
+  searchText,
+} from "../services/pagebot/listFilters";
 import { PagebotDataDeletion } from "../models/pagebotDataDeletionModel";
 import crypto from "crypto";
 import { attachmentForInbox, deleteShopMedia } from "../services/pagebot/mediaStore";
@@ -281,6 +293,9 @@ export const PAGE_SIZES = { conversations: 100, messages: 200, orders: 200 };
  * "Load more": `?before=<date>_<id>` (the last item already shown) gives the items after it in the list's
  * newest-first order. The id breaks ties between items with the same time. Undefined when the cursor is bad.
  */
+/** Saved replies a shop can keep. */
+export const MAX_QUICK_REPLIES = 30;
+
 export function beforeCursor(before: unknown, field: string): Record<string, unknown> | undefined {
   if (before === undefined) return {};
   if (typeof before !== "string") return undefined;
@@ -304,6 +319,7 @@ const shopFields = z.object({
   deliveryTimeInfo: z.string().max(500),
   botEnabled: z.boolean(),
   maxQuantityPerItem: z.number().int().min(1).max(1000),
+  quickReplies: z.array(z.string().trim().min(1).max(1000)).max(MAX_QUICK_REPLIES),
 });
 
 /** Shop fields as the dashboard names them, for messages. */
@@ -316,6 +332,7 @@ const SHOP_FIELD_NAMES: Record<string, string> = {
   deliveryTimeInfo: "delivery time",
   botEnabled: "bot on/off",
   maxQuantityPerItem: "most pieces per order",
+  quickReplies: "saved replies",
 };
 
 shops.get(
@@ -831,11 +848,47 @@ shops.get(
   asyncHandler(async (req: ShopRequest, res) => {
     const after = beforeCursor(req.query.before, "lastMessageAt");
     if (!after) return badCursor(res);
+    // ?view= (all, needs_you, bot, paused) and ?q= (customer name or an order's phone number)
+    const view = (req.query.view ?? "all") as InboxView;
+    const q = searchText(req.query.q);
+    if (!INBOX_VIEWS.includes(view) || q === undefined) {
+      res.status(400).json({ message: `view: one of ${INBOX_VIEWS.join(", ")}; q: up to ${MAX_SEARCH} characters` });
+      return;
+    }
+    const search = await inboxSearchFilter(req.shop!._id, q);
     res.json(
-      await PagebotConversation.find({ shopId: req.shop!._id, ...after })
+      await PagebotConversation.find({ shopId: req.shop!._id, $and: [after, inboxViewFilter(view), search] })
         .sort({ lastMessageAt: -1, _id: -1 })
         .limit(PAGE_SIZES.conversations)
     );
+  })
+);
+
+// How many chats each Inbox view has (the numbers on its tabs)
+shops.get(
+  "/:shopId/conversations/counts",
+  loadShop,
+  asyncHandler(async (req: ShopRequest, res) => {
+    const counts = await Promise.all(
+      INBOX_VIEWS.map((view) => PagebotConversation.countDocuments({ shopId: req.shop!._id, ...inboxViewFilter(view) }))
+    );
+    res.json(Object.fromEntries(INBOX_VIEWS.map((view, i) => [view, counts[i]])));
+  })
+);
+
+// One chat, for a link straight to it (Home, Orders) when it isn't in the Inbox list's first page or view
+shops.get(
+  "/:shopId/conversations/:conversationId",
+  loadShop,
+  asyncHandler(async (req: ShopRequest, res) => {
+    const conversation = mongoose.isValidObjectId(req.params.conversationId)
+      ? await PagebotConversation.findOne({ _id: req.params.conversationId, shopId: req.shop!._id })
+      : null;
+    if (!conversation) {
+      res.status(404).json({ message: "Conversation not found" });
+      return;
+    }
+    res.json(conversation);
   })
 );
 
@@ -929,10 +982,42 @@ shops.get(
   asyncHandler(async (req: ShopRequest, res) => {
     const after = beforeCursor(req.query.before, "createdAt");
     if (!after) return badCursor(res);
-    const orders = await PagebotOrder.find({ shopId: req.shop!._id, ...after })
+    // ?status= (a status, or "closed" for cancelled + returned), ?q= (code, phone or name),
+    // ?conversationId= (one customer's orders, for the Inbox)
+    const tab = req.query.status as OrderTab | undefined;
+    const q = searchText(req.query.q);
+    const conversationId = req.query.conversationId;
+    if (
+      (tab !== undefined && !ORDER_TABS.includes(tab)) ||
+      q === undefined ||
+      (conversationId !== undefined && (typeof conversationId !== "string" || !mongoose.isValidObjectId(conversationId)))
+    ) {
+      res.status(400).json({ message: `status: one of ${ORDER_TABS.join(", ")}; q: up to ${MAX_SEARCH} characters; conversationId: an id` });
+      return;
+    }
+    const orders = await PagebotOrder.find({
+      shopId: req.shop!._id,
+      ...(conversationId ? { conversationId } : {}),
+      $and: [after, orderTabFilter(tab), orderSearchFilter(q)],
+    })
       .sort({ createdAt: -1, _id: -1 })
       .limit(PAGE_SIZES.orders);
     res.json(await withPhoneHistory(req.shop!._id, orders));
+  })
+);
+
+// How many orders each status has (the numbers on the Orders tabs)
+shops.get(
+  "/:shopId/orders/counts",
+  loadShop,
+  asyncHandler(async (req: ShopRequest, res) => {
+    const groups = await PagebotOrder.aggregate<{ _id: string; n: number }>([
+      { $match: { shopId: req.shop!._id } },
+      { $group: { _id: "$status", n: { $sum: 1 } } },
+    ]);
+    const counts: Record<string, number> = Object.fromEntries(PAGEBOT_ORDER_STATUSES.map((s) => [s, 0]));
+    for (const g of groups) counts[g._id] = g.n;
+    res.json({ ...counts, closed: counts.cancelled + counts.returned, all: groups.reduce((sum, g) => sum + g.n, 0) });
   })
 );
 

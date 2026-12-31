@@ -27,3 +27,24 @@ export function mergeById<T extends { _id: string }>(
 
 /** Page sizes the server uses: a full page means there may be more. */
 export const PAGE_SIZES = { conversations: 100, messages: 200, orders: 200 };
+
+/**
+ * A refresh of a filtered list (a tab, a search): the fresh first page replaces what it covers, so an item
+ * that left the filter (an order confirmed while on the "New" tab) goes away. Older items loaded with
+ * "Load more", beyond the fresh page, stay.
+ */
+export function refreshPage<T extends { _id: string }>(
+  shown: T[],
+  fresh: T[],
+  field: keyof T,
+  pageSize: number,
+  order: "newest-first" | "oldest-first" = "newest-first"
+): T[] {
+  if (fresh.length < pageSize || !fresh.length) return mergeById([], fresh, field, order);
+  const edge = new Date(String(fresh[fresh.length - 1][field])).getTime();
+  const beyond = shown.filter((item) => {
+    const at = new Date(String(item[field])).getTime();
+    return order === "newest-first" ? at < edge : at > edge;
+  });
+  return mergeById(beyond, fresh, field, order);
+}

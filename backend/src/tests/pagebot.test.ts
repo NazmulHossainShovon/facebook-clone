@@ -79,7 +79,7 @@ import { EDIT_ANSWER_WINDOW_MS, answerConversation, runAiTurn, HANDOFF_FALLBACK,
 import { CHANGE_DROPPED, NOT_CONFIRMED_YET, NOT_PLACED_YET, lateMessagesLast, sendOwnerReply, withoutFalseClaims } from "../services/pagebot/botEngine";
 import { cancelOrder, stockFor } from "../services/pagebot/orderService";
 import { DEAD_TOKEN_KEEP_MS, OTHER_PAGE_CHAT } from "../services/pagebot/botEngine";
-import { PAGE_IN_ANOTHER_SHOP } from "../routers/pagebotRouter";
+import { MAX_QUICK_REPLIES, PAGE_IN_ANOTHER_SHOP } from "../routers/pagebotRouter";
 import { SWEEP_AFTER_MS, sweepDeletedShops } from "../services/pagebot/shopCleanup";
 import { PagebotShopDeletion } from "../models/pagebotShopDeletionModel";
 import { mapLimit } from "../services/pagebot/catalogSheets";
@@ -3597,5 +3597,94 @@ describe("dashboard Home summary", () => {
     expect((await PagebotShop.findById(shop._id))!.playgroundUsedAt!.getTime()).toBe(first!.getTime());
     const res = await request(app).get(`/api/pagebot/shops/${shop._id}/summary`).set(auth());
     expect(res.body.setup.tested).toBe(true);
+  });
+});
+
+describe("Inbox and Orders filters (dashboard phase 3)", () => {
+  const auth = () => ({ Authorization: `Bearer ${generateToken(owner)}` });
+  const item = { productId: new mongoose.Types.ObjectId(), name: "Cap", quantity: 1, unitPrice: 100 };
+
+  it("filters chats by who handles them, searches by name or an order's phone, and counts each view", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Filter Shop" });
+    const [handed, failed, paused, bot] = await PagebotConversation.create([
+      { shopId: shop._id, psid: "f-1", customerName: "Rina Akter", needsHuman: true },
+      { shopId: shop._id, psid: "f-2", customerName: "Mitu", aiFailed: true, botPaused: true },
+      { shopId: shop._id, psid: "f-3", customerName: "Sumi", botPaused: true },
+      { shopId: shop._id, psid: "f-4", customerName: "Karim" },
+    ]);
+    await PagebotOrder.create({
+      shopId: shop._id, conversationId: bot._id, code: "FQ1", phone: "01712345678", status: "pending",
+      items: [item], subtotal: 100, deliveryCharge: 60, total: 160,
+    });
+    const list = async (query: Record<string, string>) =>
+      (await request(app).get(`/api/pagebot/shops/${shop._id}/conversations`).query(query).set(auth())).body.map((c: any) => c.psid).sort();
+
+    expect(await list({ view: "needs_you" })).toEqual(["f-1", "f-2"]);
+    expect(await list({ view: "paused" })).toEqual(["f-3"]); // f-2 is paused too, but it needs the owner
+    expect(await list({ view: "bot" })).toEqual(["f-4"]);
+    expect(await list({})).toHaveLength(4);
+    expect(await list({ q: "rina" })).toEqual(["f-1"]);
+    // Phone written the other way (+88, dashes) still finds the chat through its order
+    expect(await list({ q: "+880171-2345" })).toEqual(["f-4"]);
+    expect(await list({ q: "a.*" })).toEqual([]); // regex characters are plain text
+
+    const counts = await request(app).get(`/api/pagebot/shops/${shop._id}/conversations/counts`).set(auth());
+    expect(counts.body).toEqual({ all: 4, needs_you: 2, bot: 1, paused: 1 });
+
+    expect((await request(app).get(`/api/pagebot/shops/${shop._id}/conversations`).query({ view: "spam" }).set(auth())).status).toBe(400);
+    const one = await request(app).get(`/api/pagebot/shops/${shop._id}/conversations/${handed._id}`).set(auth());
+    expect(one.body.psid).toBe("f-1");
+    // Another shop's chat is not found here
+    const other = await PagebotShop.create({ ownerId: owner._id, name: "Other Shop" });
+    expect((await request(app).get(`/api/pagebot/shops/${other._id}/conversations/${failed._id}`).set(auth())).status).toBe(404);
+    expect(paused).toBeTruthy();
+  });
+
+  it("filters orders by status tab, searches by code, phone or name, and counts each status", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Order Filter Shop" });
+    const chat = new mongoose.Types.ObjectId();
+    const order = (code: string, status: string, extra: Record<string, unknown> = {}) => ({
+      shopId: shop._id, code, status, phone: "01800000000", customerName: "Someone",
+      items: [item], subtotal: 100, deliveryCharge: 60, total: 160, ...extra,
+    });
+    await PagebotOrder.create([
+      order("AB1", "pending", { conversationId: chat }),
+      order("AB2", "confirmed", { phone: "01912345678", conversationId: chat }),
+      order("CD3", "cancelled", { customerName: "Nadia Islam" }),
+      order("CD4", "returned"),
+      order("CD5", "delivered"),
+    ]);
+    const codes = async (query: Record<string, string>) =>
+      (await request(app).get(`/api/pagebot/shops/${shop._id}/orders`).query(query).set(auth())).body.map((o: any) => o.code).sort();
+
+    expect(await codes({ status: "pending" })).toEqual(["AB1"]);
+    expect(await codes({ status: "closed" })).toEqual(["CD3", "CD4"]);
+    expect(await codes({ q: "#ab" })).toEqual(["AB1", "AB2"]);
+    expect(await codes({ q: "88019123" })).toEqual(["AB2"]);
+    expect(await codes({ q: "nadia" })).toEqual(["CD3"]);
+    expect(await codes({ status: "pending", q: "ab" })).toEqual(["AB1"]);
+    expect(await codes({ conversationId: String(chat) })).toEqual(["AB1", "AB2"]);
+
+    const counts = await request(app).get(`/api/pagebot/shops/${shop._id}/orders/counts`).set(auth());
+    expect(counts.body).toEqual({ pending: 1, confirmed: 1, shipped: 0, delivered: 1, returned: 1, cancelled: 1, closed: 2, all: 5 });
+
+    expect((await request(app).get(`/api/pagebot/shops/${shop._id}/orders`).query({ status: "lost" }).set(auth())).status).toBe(400);
+    expect((await request(app).get(`/api/pagebot/shops/${shop._id}/orders`).query({ conversationId: "nope" }).set(auth())).status).toBe(400);
+    expect((await request(app).get(`/api/pagebot/shops/${shop._id}/orders`).query({ q: "x".repeat(101) }).set(auth())).status).toBe(400);
+  });
+
+  it("keeps the owner's saved replies, with a limit", async () => {
+    const shop = await PagebotShop.create({ ownerId: owner._id, name: "Reply Shop" });
+    const patch = (body: object) => request(app).patch(`/api/pagebot/shops/${shop._id}`).set(auth()).send(body);
+
+    const saved = await patch({ quickReplies: ["  Ships tomorrow  ", "bKash: 01700-000000"], previous: { quickReplies: [] } });
+    expect(saved.status).toBe(200);
+    expect(saved.body.quickReplies).toEqual(["Ships tomorrow", "bKash: 01700-000000"]);
+    // Changed on another device meanwhile: nothing saved
+    const stale = await patch({ quickReplies: ["Only this"], previous: { quickReplies: [] } });
+    expect(stale.status).toBe(409);
+    expect(stale.body.shop.quickReplies).toHaveLength(2);
+    expect((await patch({ quickReplies: Array.from({ length: MAX_QUICK_REPLIES + 1 }, (_, i) => `r${i}`) })).status).toBe(400);
+    expect((await patch({ quickReplies: [""] })).status).toBe(400);
   });
 });

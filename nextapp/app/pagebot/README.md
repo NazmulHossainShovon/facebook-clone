@@ -475,6 +475,32 @@ Problems from the same review, in the API, the webhook and the background jobs. 
    * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
    * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
+### Dashboard redesign, phase 3: Inbox and Orders (2026-12-31)
+
+* **Orders**
+  * Status tabs with counts: New, Confirmed, Shipped, Delivered, Cancelled / returned, All. It opens on New. On phones the tabs scroll sideways.
+  * Search by order number (`#AB12` or `AB12`), phone number (any way it's written: `+8801…`, `01…`, with dashes) or customer name. A search looks in the current tab; when nothing matches it points to "All".
+  * Each order has one big button for the usual next step: Confirm order → Mark shipped → Mark delivered. Next to it: Call (opens the phone dialer), Chat (opens that customer's chat in the Inbox), and "More" with the rarer moves (skip ahead, Cancel order, Mark returned). Every move still asks first. The group F rules (forward only, the reload on a clash) are unchanged.
+  * Links: `/orders?q=<code>` opens one order (from Home and the Inbox's customer panel); `/orders?status=pending` opens a tab.
+* **Inbox**
+  * Views: All, Needs you (with a red count), Bot handling, Paused. Search by customer name, or by the phone number on one of their orders.
+  * Chat list rows show a first-letter avatar, time ago, the last message, the status and where the chat came from (ad or link).
+  * In a chat:
+    * A "Bot replies" on/off switch replaces the old Pause/Resume buttons. When the owner's reply paused the bot only for now, a yellow line says when it comes back, with a "Keep it off" button.
+    * Lines between days ("Today", "Yesterday"); the time is at the bottom of each bubble.
+    * The reply box grows with the text. On a laptop Enter sends and Shift+Enter starts a new line; on phones Enter is a new line and the Send button sends. A Bangla keyboard still putting a word together never sends.
+  * **Customer panel**: phone (tap to call), address, and this chat's orders with their status. Each opens the order. It shows beside the chat on wide screens; on phones, tap the customer's name.
+  * **Saved replies**: the owner's common answers as chips above the reply box, one tap to put one in. "Save a reply" / "Edit" adds one (the text being typed is filled in) or deletes one (asks first). They are kept on the shop, so every device has them: at most 30, each up to 1000 characters. Saving uses the same "changed on another device" check as Settings.
+  * Links: `/inbox?c=<chat id>` opens a chat even if it isn't in the current view or first page; `/inbox?view=needs_you` opens a view. Home's "See all" uses them.
+* **API**
+  * `GET /shops/:shopId/conversations` takes `?view=` (all, needs_you, bot, paused) and `?q=`.
+  * `GET /shops/:shopId/conversations/counts` gives the number in each view; `GET /shops/:shopId/conversations/:id` gives one chat.
+  * `GET /shops/:shopId/orders` takes `?status=` (a status, or `closed` for cancelled + returned), `?q=` and `?conversationId=`.
+  * `GET /shops/:shopId/orders/counts` gives the number in each status, plus `closed` and `all`.
+  * The shop has `quickReplies` (in `PATCH /shops/:shopId`).
+  * Search is done on the server (`services/pagebot/listFilters.ts`), so a chat or order beyond the first page is still found. Typed text is matched as plain text, never as a pattern.
+  * Tests: "Inbox and Orders filters (dashboard phase 3)" in `pagebot.test.ts`.
+
 ### Dashboard redesign, phase 2: Home and setup checklist (2026-12-31)
 
 * **Home is the first screen of a shop** (`/pagebot/<shopId>`). Settings moved to `/pagebot/<shopId>/settings`. Home answers "what needs me now?":

@@ -1,13 +1,20 @@
 "use client";
 
-import { EmptyState, Skeleton } from "components/pagebot/ui/primitives";
+// Orders: status tabs with counts, search by code / phone / name, and on each order one big button for the
+// next step (Confirm → Ship → Delivered). Rarer moves (skip ahead, cancel, returned) are in a "More" menu.
+
+import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { MessageCircle, MoreHorizontal, Phone, Search, X } from "lucide-react";
 import apiClient from "../../../lib/api-client";
-import { ORDER_STATUSES, Order, OrderStatus, PhoneHistory, errorMessage, secondaryButton } from "components/pagebot/types";
-import { PAGE_SIZES, cursorOf, mergeById } from "components/pagebot/paging";
+import { Order, OrderCounts, OrderStatus, OrderTab, PhoneHistory, errorMessage, inputClass, secondaryButton, timeAgo } from "components/pagebot/types";
+import { PAGE_SIZES, cursorOf, mergeById, refreshPage } from "components/pagebot/paging";
 import { askConfirm } from "components/pagebot/ui/dialogs";
 import { toast } from "components/pagebot/ui/toast";
+import { Button, EmptyState, Notice, PageHeader, Skeleton } from "components/pagebot/ui/primitives";
+
+const REFRESH_MS = 15000;
 
 const statusStyle: Record<OrderStatus, string> = {
   pending: "bg-yellow-100 text-yellow-800",
@@ -17,11 +24,34 @@ const statusStyle: Record<OrderStatus, string> = {
   returned: "bg-red-100 text-red-800",
   cancelled: "bg-gray-200 text-gray-600",
 };
+const statusName: Record<OrderStatus, string> = {
+  pending: "New",
+  confirmed: "Confirmed",
+  shipped: "Shipped",
+  delivered: "Delivered",
+  returned: "Returned",
+  cancelled: "Cancelled",
+};
+
+const TABS: { tab: OrderTab; label: string }[] = [
+  { tab: "pending", label: "New" },
+  { tab: "confirmed", label: "Confirmed" },
+  { tab: "shipped", label: "Shipped" },
+  { tab: "delivered", label: "Delivered" },
+  { tab: "closed", label: "Cancelled / returned" },
+  { tab: "all", label: "All" },
+];
 
 /** The usual path of an order; cancelled and returned are side exits. */
 const ORDER_PATH: OrderStatus[] = ["pending", "confirmed", "shipped", "delivered"];
 /** Statuses the bot tells the customer about on Messenger. */
 const TOLD_TO_CUSTOMER: OrderStatus[] = ["confirmed", "shipped", "delivered"];
+/** The big button's words for moving to a status. */
+const stepLabel: Partial<Record<OrderStatus, string>> = {
+  confirmed: "Confirm order",
+  shipped: "Mark shipped",
+  delivered: "Mark delivered",
+};
 
 /** Statuses the owner can move an order to from where it is now: only forward on the path. */
 function nextStatuses(o: Order): OrderStatus[] {
@@ -44,10 +74,11 @@ function confirmOf(o: Order, status: OrderStatus) {
       danger: true,
     };
   const told = o.source === "messenger" && TOLD_TO_CUSTOMER.includes(status);
+  const skipped = ORDER_PATH.indexOf(status) - ORDER_PATH.indexOf(o.status) > 1;
   return {
     title: `Mark order #${o.code} ${status}?`,
-    body: `${told ? "The customer gets a Messenger message about it right away. " : ""}This can't be undone.`,
-    confirmLabel: `Mark ${status}`,
+    body: `${skipped ? `This skips "${ORDER_PATH[ORDER_PATH.indexOf(o.status) + 1]}". ` : ""}${told ? "The customer gets a Messenger message about it right away. " : ""}This can't be undone.`,
+    confirmLabel: stepLabel[status] || `Mark ${status}`,
   };
 }
 
@@ -55,7 +86,7 @@ function confirmOf(o: Order, status: OrderStatus) {
 function PhoneBadge({ history }: { history?: PhoneHistory }) {
   if (!history) return null;
   if (history.orders === 0) {
-    return <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">new customer</span>;
+    return <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-700">new customer</span>;
   }
   const parts = [
     `${history.orders} other order${history.orders === 1 ? "" : "s"}`,
@@ -66,7 +97,7 @@ function PhoneBadge({ history }: { history?: PhoneHistory }) {
   const risky = history.returned > 0 || history.cancelled >= 2;
   return (
     <span
-      className={`rounded px-1.5 py-0.5 text-xs ${risky ? "bg-red-100 text-red-800" : "bg-green-50 text-green-800"}`}
+      className={`rounded-full px-2 py-0.5 text-xs ${risky ? "bg-red-100 text-red-800" : "bg-green-50 text-green-800"}`}
       title="This shop's other orders from the same phone number"
     >
       {risky ? "⚠️ " : ""}
@@ -75,71 +106,154 @@ function PhoneBadge({ history }: { history?: PhoneHistory }) {
   );
 }
 
+/** "More" menu with the rarer moves. Closes on a tap outside or Escape. */
+function MoreMenu({ items, disabled }: { items: { label: string; danger?: boolean; onClick: () => void }[]; disabled: boolean }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", close);
+    };
+  }, [open]);
+  if (!items.length) return null;
+  return (
+    <div className="relative" ref={box}>
+      <Button variant="secondary" aria-label="More actions" aria-expanded={open} onClick={() => setOpen((o) => !o)} disabled={disabled} className="!px-3">
+        <MoreHorizontal className="h-5 w-5" aria-hidden />
+      </Button>
+      {open ? (
+        <div role="menu" className="absolute bottom-full right-0 z-30 mb-2 w-56 rounded-xl border border-gray-200 bg-white p-1 shadow-lg">
+          {items.map((item) => (
+            <button
+              key={item.label}
+              role="menuitem"
+              className={`flex min-h-11 w-full items-center rounded-lg px-3 text-left text-base hover:bg-gray-50 md:text-sm ${item.danger ? "text-red-700" : "text-gray-800"}`}
+              onClick={() => {
+                setOpen(false);
+                item.onClick();
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export default function Orders() {
   const { shopId } = useParams<{ shopId: string }>();
+  const base = `/pagebot/${shopId}`;
+  const [tab, setTab] = useState<OrderTab>("pending");
+  const [query, setQuery] = useState("");
+  const [search, setSearch] = useState(""); // the query, a moment after typing stops
   const [orders, setOrders] = useState<Order[]>([]);
+  const [counts, setCounts] = useState<OrderCounts | null>(null);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<OrderStatus | "all">("all");
+  const [more, setMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   // An error from a status change stays until the next one; a failed refresh goes away when one works
   const [error, setError] = useState("");
   const [refreshError, setRefreshError] = useState("");
   const [stopped, setStopped] = useState(false);
-  const [more, setMore] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
   // Counts the owner's status changes. A refresh that started before a change is thrown away when it comes back,
   // so it can't put back the old status on screen.
   const changes = useRef(0);
   // Orders being saved now (several can save at once)
   const [busy, setBusy] = useState<Set<string>>(new Set());
 
-  const load = () => {
+  // Links from elsewhere: /orders?q=<code> (the Inbox's customer panel), /orders?status=<tab>
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get("q");
+    const status = params.get("status") as OrderTab | null;
+    if (q) {
+      setQuery(q);
+      setSearch(q);
+      setTab("all");
+    } else if (status && TABS.some((t) => t.tab === status)) setTab(status);
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(query.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const params = useCallback(
+    (extra: Record<string, string> = {}) => ({ ...(tab === "all" ? {} : { status: tab }), ...(search ? { q: search } : {}), ...extra }),
+    [tab, search]
+  );
+
+  // The tab and search on screen: an answer for an earlier tab or search is thrown away
+  const listKey = useRef("");
+  listKey.current = `${tab}|${search}`;
+
+  const load = useCallback(async () => {
     const startedAt = changes.current;
-    return apiClient
-      .get(`/api/pagebot/shops/${shopId}/orders`)
-      .then((res) => {
-        if (changes.current !== startedAt) return;
-        const page: Order[] = res.data || [];
-        setOrders((shownOrders) => mergeById(shownOrders, page, "createdAt", "newest-first"));
-        setMore((m) => m || page.length >= PAGE_SIZES.orders);
-        setRefreshError("");
-      })
-      .catch((e) => {
-        setRefreshError(errorMessage(e));
-        // The shop was deleted or the login ended: refreshing again won't help
-        if ([401, 403, 404].includes(e?.response?.status)) setStopped(true);
-      })
-      .finally(() => setLoading(false));
-  };
+    const key = `${tab}|${search}`;
+    try {
+      const [list, count] = await Promise.all([
+        apiClient.get(`/api/pagebot/shops/${shopId}/orders`, { params: params() }),
+        apiClient.get(`/api/pagebot/shops/${shopId}/orders/counts`),
+      ]);
+      setCounts(count.data);
+      setRefreshError("");
+      if (changes.current !== startedAt || listKey.current !== key) return;
+      const page: Order[] = list.data || [];
+      setOrders((shown) => refreshPage(shown, page, "createdAt", PAGE_SIZES.orders));
+      setMore((m) => m || page.length >= PAGE_SIZES.orders);
+    } catch (e: any) {
+      setRefreshError(errorMessage(e));
+      // The shop was deleted or the login ended: refreshing again won't help
+      if ([401, 403, 404].includes(e?.response?.status)) setStopped(true);
+    } finally {
+      setLoading(false);
+    }
+  }, [shopId, params, tab, search]);
+
+  // A new tab or search starts from an empty list
+  useEffect(() => {
+    setOrders([]);
+    setMore(false);
+    setLoading(true);
+  }, [tab, search]);
 
   useEffect(() => {
     if (stopped) return;
-    load();
+    void load();
     // Not while the tab is hidden: it catches up when the owner comes back
     const refresh = () => {
-      if (!document.hidden) load();
+      if (!document.hidden) void load();
     };
-    const timer = setInterval(refresh, 15000);
+    const timer = setInterval(refresh, REFRESH_MS);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shopId, stopped]);
+  }, [load, stopped]);
 
   const loadMore = async () => {
     const last = orders[orders.length - 1];
     if (!last) return;
     setLoadingMore(true);
     const startedAt = changes.current;
+    const key = listKey.current;
     try {
-      const res = await apiClient.get(`/api/pagebot/shops/${shopId}/orders`, { params: { before: cursorOf(last, "createdAt") } });
+      const res = await apiClient.get(`/api/pagebot/shops/${shopId}/orders`, { params: params({ before: cursorOf(last, "createdAt") }) });
+      if (listKey.current !== key) return;
       const page: Order[] = res.data || [];
       // Older orders the owner just changed keep their new status: only orders not on screen are added then
-      setOrders((shownOrders) =>
-        changes.current === startedAt
-          ? mergeById(shownOrders, page, "createdAt", "newest-first")
-          : mergeById(page, shownOrders, "createdAt", "newest-first")
+      setOrders((shown) =>
+        changes.current === startedAt ? mergeById(shown, page, "createdAt", "newest-first") : mergeById(page, shown, "createdAt", "newest-first")
       );
       setMore(page.length >= PAGE_SIZES.orders);
     } catch (err) {
@@ -157,8 +271,10 @@ export default function Orders() {
     try {
       const res = await apiClient.patch(`/api/pagebot/shops/${shopId}/orders/${order._id}`, { status });
       changes.current += 1;
+      // It stays on screen with its new status until the next refresh, so the owner sees what happened
       setOrders((list) => list.map((o) => (o._id === order._id ? { ...res.data, phoneHistory: o.phoneHistory } : o)));
       toast(`Order #${order.code} marked ${status}`);
+      void load();
     } catch (err: any) {
       setError(errorMessage(err));
       // The order changed meanwhile (the customer cancelled, another tab): show it as it is now
@@ -175,130 +291,170 @@ export default function Orders() {
     }
   };
 
-  const shown = filter === "all" ? orders : orders.filter((o) => o.status === filter);
+  const emptyText =
+    search ? { title: `No orders match “${search}”${tab === "all" ? "" : " in this tab"}`, body: tab === "all" ? "Search by order number, phone number or customer name." : "Try the All tab to search every order." }
+    : tab === "pending" ? { title: "No new orders", body: "Orders the bot takes on Messenger show up here, ready for you to confirm." }
+    : tab === "all" ? { title: "No orders yet", body: "Orders the bot takes on Messenger show up here." }
+    : { title: `No ${TABS.find((t) => t.tab === tab)?.label.toLowerCase()} orders` };
 
   return (
-    <div className="max-w-5xl space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-2">
-        <div>
-          <h1 className="text-2xl font-bold">Orders</h1>
-          <p className="text-sm text-gray-600">Orders the bot took on Messenger (and test orders from the playground).</p>
+    <div className="mx-auto max-w-4xl">
+      <PageHeader title="Orders" description="Confirm new orders, then mark them shipped and delivered. The customer is told on Messenger at each step." />
+
+      {/* Tabs: scroll sideways on phones */}
+      <div className="-mx-4 mb-3 overflow-x-auto px-4 md:mx-0 md:px-0" role="tablist" aria-label="Order status">
+        <div className="flex w-max gap-2">
+          {TABS.map(({ tab: t, label }) => {
+            const n = counts?.[t];
+            const active = tab === t;
+            return (
+              <button
+                key={t}
+                role="tab"
+                aria-selected={active}
+                onClick={() => setTab(t)}
+                className={`flex min-h-10 items-center gap-1.5 rounded-full border px-4 text-sm font-medium ${
+                  active ? "border-blue-600 bg-blue-600 text-white" : "border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
+                }`}
+              >
+                {label}
+                {n ? (
+                  <span className={`rounded-full px-1.5 text-xs ${active ? "bg-white/25" : t === "pending" ? "bg-red-600 text-white" : "bg-gray-100"}`}>{n}</span>
+                ) : null}
+              </button>
+            );
+          })}
         </div>
-        <select aria-label="Show orders with status" className="rounded border px-2 py-1 text-sm" value={filter} onChange={(e) => setFilter(e.target.value as OrderStatus | "all")}>
-          <option value="all">All statuses</option>
-          {ORDER_STATUSES.map((s) => (
-            <option key={s} value={s}>
-              {s}
-            </option>
-          ))}
-        </select>
       </div>
 
-      {error ? <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</div> : null}
-      {refreshError && !error ? (
-        <div className="rounded bg-amber-50 p-3 text-sm text-amber-800">
-          {stopped ? `Stopped refreshing: ${refreshError}. Reload the page.` : `Couldn't refresh (${refreshError}). Trying again…`}
-        </div>
-      ) : null}
-      {loading ? <Skeleton rows={3} className="h-40" /> : null}
-      {!loading && !shown.length ? (
-        <EmptyState
-          icon="🛍️"
-          title={filter === "all" ? "No orders yet" : `No ${filter} orders`}
-          body={filter === "all" ? "Orders the bot takes on Messenger show up here, ready for you to confirm and ship." : undefined}
+      <div className="relative mb-4">
+        <Search className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-gray-400" aria-hidden />
+        <input
+          type="search"
+          className={`${inputClass} !pl-10`}
+          placeholder="Search order number, phone or name"
+          aria-label="Search orders"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
         />
-      ) : null}
+        {query ? (
+          <button type="button" aria-label="Clear search" onClick={() => setQuery("")} className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-gray-500 hover:bg-gray-100">
+            <X className="h-4 w-4" aria-hidden />
+          </button>
+        ) : null}
+      </div>
+
+      <div className="space-y-3">
+        {error ? <Notice tone="error">{error}</Notice> : null}
+        {refreshError && !error ? (
+          <Notice tone="warning">{stopped ? `Stopped refreshing: ${refreshError}. Reload the page.` : `Couldn't refresh (${refreshError}). Trying again…`}</Notice>
+        ) : null}
+        {loading ? <Skeleton rows={3} className="h-44" /> : null}
+        {!loading && !orders.length ? <EmptyState icon="🛍️" {...emptyText} /> : null}
+      </div>
 
       <ul className="space-y-3">
-        {shown.map((o) => (
-          <li key={o._id} className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm md:p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="font-mono font-semibold">#{o.code}</span>
-                <span className={`rounded px-2 py-0.5 text-xs ${statusStyle[o.status]}`}>
-                  {o.status === "cancelled" && o.cancelledBy === "customer" ? "cancelled by customer" : o.status}
-                </span>
-                {o.source === "playground" ? <span className="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">test</span> : null}
-                {o.customerEditedAt ? (
-                  <span
-                    className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-800"
-                    title={`Changed by the customer in the chat on ${new Date(o.customerEditedAt).toLocaleString()}`}
-                  >
-                    changed by customer
-                  </span>
-                ) : null}
-              </div>
-              <div className="text-xs text-gray-500">{new Date(o.createdAt).toLocaleString()}</div>
-            </div>
-
-            <div className="mt-2 grid gap-3 text-sm md:grid-cols-2">
-              <div>
-                <div className="font-medium [overflow-wrap:anywhere]">{o.customerName || "—"}</div>
+        {orders.map((o) => {
+          const moves = nextStatuses(o);
+          const next = moves.find((s) => ORDER_PATH.includes(s));
+          const rest = moves.filter((s) => s !== next);
+          const saving = busy.has(o._id);
+          return (
+            <li key={o._id} className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <a href={`tel:${o.phone}`} className="text-blue-700">
-                    {o.phone}
-                  </a>
-                  <PhoneBadge history={o.phoneHistory} />
-                </div>
-                <div className="text-gray-700 [overflow-wrap:anywhere]">{o.address}</div>
-                <div className="text-xs text-gray-500">{o.deliveryArea === "outside_dhaka" ? "Outside Dhaka" : "Inside Dhaka"}</div>
-                {o.note ? <div className="mt-1 text-xs italic text-gray-600 [overflow-wrap:anywhere]">Note: {o.note}</div> : null}
-              </div>
-              <div>
-                {o.items.map((i, idx) => (
-                  <div key={idx} className="flex justify-between gap-2">
-                    <span className="min-w-0 [overflow-wrap:anywhere]">
-                      {i.name}
-                      {[i.size, i.color].filter(Boolean).length ? ` (${[i.size, i.color].filter(Boolean).join(", ")})` : ""} × {i.quantity}
+                  <span className="font-mono text-base font-semibold">#{o.code}</span>
+                  <span className={`rounded-full px-2.5 py-0.5 text-sm font-medium ${statusStyle[o.status]}`}>
+                    {o.status === "cancelled" && o.cancelledBy === "customer" ? "Cancelled by customer" : statusName[o.status]}
+                  </span>
+                  {o.source === "playground" ? <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-600">test</span> : null}
+                  {o.customerEditedAt ? (
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-800" title={`Changed by the customer in the chat on ${new Date(o.customerEditedAt).toLocaleString()}`}>
+                      changed by customer
                     </span>
-                    <span>৳{i.unitPrice * i.quantity}</span>
+                  ) : null}
+                </div>
+                <time className="text-sm text-gray-500" dateTime={o.createdAt} title={new Date(o.createdAt).toLocaleString()}>
+                  {timeAgo(o.createdAt)}
+                </time>
+              </div>
+
+              <div className="mt-3 grid gap-4 md:grid-cols-2">
+                <div className="min-w-0 space-y-1">
+                  <div className="text-base font-medium [overflow-wrap:anywhere]">{o.customerName || "—"}</div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-base">{o.phone}</span>
+                    <PhoneBadge history={o.phoneHistory} />
                   </div>
-                ))}
-                <div className="flex justify-between text-gray-600">
-                  <span>Delivery</span>
-                  <span>৳{o.deliveryCharge}</span>
+                  <div className="text-sm text-gray-700 [overflow-wrap:anywhere]">
+                    {o.address} · {o.deliveryArea === "outside_dhaka" ? "Outside Dhaka" : "Inside Dhaka"}
+                  </div>
+                  {o.note ? <div className="text-sm italic text-gray-600 [overflow-wrap:anywhere]">Note: {o.note}</div> : null}
                 </div>
-                <div className="flex justify-between border-t pt-1 font-semibold">
-                  <span>Total</span>
-                  <span>৳{o.total}</span>
+                <div className="rounded-lg bg-gray-50 p-3 text-sm">
+                  {o.items.map((i, idx) => (
+                    <div key={idx} className="flex justify-between gap-2">
+                      <span className="min-w-0 [overflow-wrap:anywhere]">
+                        {i.name}
+                        {[i.size, i.color].filter(Boolean).length ? ` (${[i.size, i.color].filter(Boolean).join(", ")})` : ""} × {i.quantity}
+                      </span>
+                      <span>৳{(i.unitPrice * i.quantity).toLocaleString("en-IN")}</span>
+                    </div>
+                  ))}
+                  <div className="flex justify-between text-gray-600">
+                    <span>Delivery</span>
+                    <span>৳{o.deliveryCharge}</span>
+                  </div>
+                  <div className="mt-1 flex justify-between border-t border-gray-200 pt-1 text-base font-semibold">
+                    <span>Total</span>
+                    <span>৳{o.total.toLocaleString("en-IN")}</span>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            {o.customerNotice && o.customerNotice.status === o.status ? (
-              o.customerNotice.sent ? (
-                <div className="mt-3 text-xs text-green-700">✓ Customer told on Messenger that the order is {o.status}.</div>
-              ) : (
-                <div className="mt-3 rounded bg-amber-50 p-2 text-xs text-amber-800 [overflow-wrap:anywhere]">
-                  {o.status === "pending"
-                    ? "⚠️ The customer didn't get the bot's message about this order. Please contact them"
-                    : `Customer not told that the order is ${o.status}`}
-                  : {o.customerNotice.reason}
-                </div>
-              )
-            ) : null}
+              {o.customerNotice && o.customerNotice.status === o.status ? (
+                o.customerNotice.sent ? (
+                  <div className="mt-3 text-sm text-green-700">✓ Customer told on Messenger that the order is {o.status}.</div>
+                ) : (
+                  <Notice tone="warning" className="mt-3">
+                    {o.status === "pending" ? "⚠️ The customer didn't get the bot's message about this order. Please contact them" : `Customer not told that the order is ${o.status}`}
+                    : {o.customerNotice.reason}
+                  </Notice>
+                )
+              ) : null}
 
-            {nextStatuses(o).length ? (
-              <div className="mt-3 flex flex-wrap gap-3">
-                {nextStatuses(o).map((s) => (
-                  <button
-                    key={s}
-                    className={`min-h-10 rounded border px-4 py-2 text-sm hover:bg-gray-50 disabled:opacity-50 ${
-                      s === "cancelled" || s === "returned" ? "border-red-300 text-red-700" : ""
-                    }`}
-                    disabled={busy.has(o._id)}
-                    onClick={() => setStatus(o, s)}
-                  >
-                    {busy.has(o._id) ? "Saving…" : `Mark ${s}`}
-                  </button>
-                ))}
+              {/* One big button for the usual next step; calling and the chat next to it; the rest under "More" */}
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                {next ? (
+                  <Button onClick={() => setStatus(o, next)} disabled={saving} className="flex-1 sm:flex-none">
+                    {saving ? "Saving…" : stepLabel[next]}
+                  </Button>
+                ) : null}
+                <a href={`tel:${o.phone}`} className={`${secondaryButton} !px-3`} aria-label={`Call ${o.customerName || "the customer"}`}>
+                  <Phone className="h-5 w-5" aria-hidden />
+                  <span className="hidden sm:inline">Call</span>
+                </a>
+                {o.conversationId ? (
+                  <Link href={`${base}/inbox?c=${o.conversationId}`} className={`${secondaryButton} !px-3`} aria-label="Open the chat">
+                    <MessageCircle className="h-5 w-5" aria-hidden />
+                    <span className="hidden sm:inline">Chat</span>
+                  </Link>
+                ) : null}
+                <MoreMenu
+                  disabled={saving}
+                  items={rest.map((s) => ({
+                    label: s === "cancelled" ? "Cancel order" : s === "returned" ? "Mark returned" : `Skip to ${statusName[s].toLowerCase()}`,
+                    danger: s === "cancelled" || s === "returned",
+                    onClick: () => void setStatus(o, s),
+                  }))}
+                />
               </div>
-            ) : null}
-          </li>
-        ))}
+            </li>
+          );
+        })}
       </ul>
       {more ? (
-        <button className={secondaryButton} onClick={loadMore} disabled={loadingMore}>
+        <button className={`${secondaryButton} mt-4 w-full`} onClick={loadMore} disabled={loadingMore}>
           {loadingMore ? "Loading…" : "Load older orders"}
         </button>
       ) : null}
