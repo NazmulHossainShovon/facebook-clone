@@ -475,6 +475,17 @@ Problems from the same review, in the API, the webhook and the background jobs. 
    * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
    * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
 
+### Home: refill a product in one step (2026-12-31)
+
+A product under "Stock to refill" on Home used to open the whole Products list, where the owner had to find it again. Now:
+
+* Tapping it opens `products?filter=out|low&edit=<id>`. That product's editor slides in, scrolls to the stock box, marks it for a moment, and puts the cursor in it with the number selected. For stock per size / color, it picks the first sold-out size.
+* Behind the editor, the list is already filtered to Sold out (or Running low), so the next one to refill is right there after closing.
+* The address drops `edit` once the editor opens, so a reload or Back doesn't open it again. Closing without typing doesn't ask "discard changes?".
+* If the product was deleted meanwhile, a short note says so and the filtered list stays.
+* "See all" on that card is unchanged: the filtered list.
+* Checked on a phone: the sold-out kurti opened with the cursor in its stock box (in view), closing didn't ask, the filter showed only sold-out products, and a link to a missing product showed the note.
+
 ### Dashboard polish: smooth animations (2026-12-31)
 
 Nothing opens, closes or appears in a blink any more. All in `components/pagebot/ui/motion.css` (plus `usePresence()` in `motion.ts` for hand-made menus); 150–300 ms, and none at all on devices set to reduce motion.

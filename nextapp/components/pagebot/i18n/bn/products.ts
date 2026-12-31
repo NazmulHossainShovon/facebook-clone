@@ -85,4 +85,6 @@ export const products: Record<string, string> = {
   "Upload failed": "আপলোড হয়নি",
   "Product saved": "প্রোডাক্ট সেভ হয়েছে",
   "Product added": "প্রোডাক্ট যোগ হয়েছে",
+  // Home → refill link to a product that was deleted meanwhile
+  "That product isn't in your list any more.": "এই প্রোডাক্টটি আর আপনার লিস্টে নেই।",
 };

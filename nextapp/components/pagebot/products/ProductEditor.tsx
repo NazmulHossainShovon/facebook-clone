@@ -144,6 +144,7 @@ export default function ProductEditor({
   product,
   onClose,
   onSaved,
+  focusStock = false,
 }: {
   shopId: string;
   open: boolean;
@@ -152,6 +153,8 @@ export default function ProductEditor({
   onClose: () => void;
   /** After a save or a stock clash: the list reloads. */
   onSaved: () => void;
+  /** Opened to refill stock (from Home): start in the stock box instead of at the top. */
+  focusStock?: boolean;
 }) {
   const t = useT();
   const {
@@ -171,6 +174,33 @@ export default function ProductEditor({
   const generation = useRef(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const stockBox = useRef<HTMLFieldSetElement>(null);
+  const [stockHighlight, setStockHighlight] = useState(false);
+
+  /** The box to type in: a sold-out size/color first, else the first one, or the single stock number. */
+  const stockInput = (): HTMLInputElement | null => {
+    const inputs = Array.from(stockBox.current?.querySelectorAll<HTMLInputElement>('input[type="number"]') ?? []);
+    return inputs.find((i) => !Number(i.value)) ?? inputs[0] ?? null;
+  };
+
+  // Opened to refill: once the sheet has slid in (and the product's sizes are drawn), bring the stock box
+  // into view, put the cursor in it and mark it briefly
+  useEffect(() => {
+    if (!open || !focusStock) return;
+    const scroll = setTimeout(() => {
+      stockBox.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+      const input = stockInput();
+      input?.focus({ preventScroll: true });
+      input?.select();
+      setStockHighlight(true);
+    }, 320);
+    const unmark = setTimeout(() => setStockHighlight(false), 2200);
+    return () => {
+      clearTimeout(scroll);
+      clearTimeout(unmark);
+      setStockHighlight(false);
+    };
+  }, [open, focusStock]);
 
   useEffect(() => {
     if (!open) return;
@@ -288,6 +318,10 @@ export default function ProductEditor({
         <DialogPrimitive.Overlay className="pb-overlay fixed inset-0 z-50 bg-black/40" />
         <DialogPrimitive.Content
           className="pb-sheet fixed inset-0 z-50 flex flex-col bg-white shadow-xl focus:outline-none md:inset-y-0 md:left-auto md:right-0 md:w-full md:max-w-xl"
+          onOpenAutoFocus={(e) => {
+            // Refilling: the cursor goes into the stock box once the product has loaded (the effect below)
+            if (focusStock) e.preventDefault();
+          }}
           onPointerDownOutside={(e) => {
             // A tap outside asks (via close) instead of losing the form silently
             e.preventDefault();
@@ -386,7 +420,10 @@ export default function ProductEditor({
               <ChipInput id="product-sizes" label={t("Sizes")} values={draft.sizes} onChange={(sizes) => set({ sizes })} placeholder={t("Type a size, press Enter")} suggestions={SIZE_SUGGESTIONS} />
               <ChipInput id="product-colors" label={t("Colors")} values={draft.colors} onChange={(colors) => set({ colors })} placeholder={t("Type a color, press Enter")} />
 
-              <fieldset className="space-y-3 rounded-xl border border-gray-200 p-3">
+              <fieldset
+                ref={stockBox}
+                className={`space-y-3 rounded-xl border p-3 transition-[box-shadow,border-color] duration-500 ${stockHighlight ? "border-blue-400 ring-4 ring-blue-100" : "border-gray-200"}`}
+              >
                 <legend className="px-1 text-sm font-medium text-gray-800">{t("Stock")}</legend>
                 {hasVariants ? (
                   <div className="flex gap-1 rounded-lg bg-gray-100 p-1" role="radiogroup" aria-label={t("How stock is counted")}>

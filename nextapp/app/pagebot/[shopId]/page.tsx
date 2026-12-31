@@ -303,7 +303,8 @@ export default function Home() {
           {stockItems.map((p) => (
             <Row
               key={p._id}
-              href={`${base}/products`}
+              // Straight to refilling it: the editor opens at the stock box, with the matching filter behind it
+              href={`${base}/products?filter=${p.stock > 0 ? "low" : "out"}&edit=${p._id}`}
               title={p.name}
               right={
                 p.stock > 0 ? (

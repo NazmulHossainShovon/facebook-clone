@@ -75,6 +75,8 @@ export default function Products() {
   const [editing, setEditing] = useState<Product | "new" | null>(null);
   // The editor keeps showing the last product while it slides away (it isn't cleared the moment it closes)
   const editorProduct = useRef<Product | null>(null);
+  const pendingEdit = useRef<string | null>(null);
+  const [focusStock, setFocusStock] = useState(false);
   if (editing !== null) editorProduct.current = editing === "new" ? null : editing;
   // Products being saved from the list (stock − / +, on sale): their buttons wait
   const [busy, setBusy] = useState<Set<string>>(new Set());
@@ -98,10 +100,30 @@ export default function Products() {
       .get(`/api/pagebot/shops/${shopId}`)
       .then((res) => setFbPageId(res.data?.fbPageId))
       .catch(() => undefined);
-    // Links from Home: /products?filter=out
-    const wanted = new URLSearchParams(window.location.search).get("filter") as Filter | null;
+    // Links from Home: /products?filter=out, and &edit=<id> to open that product for refilling
+    const params = new URLSearchParams(window.location.search);
+    const wanted = params.get("filter") as Filter | null;
     if (wanted && FILTERS.some((f) => f.filter === wanted)) setFilter(wanted);
+    pendingEdit.current = params.get("edit");
   }, [shopId, load]);
+
+  // Open the product the link asked for, once the list is here. The address loses "edit" so a reload or
+  // Back doesn't open it again.
+  useEffect(() => {
+    const id = pendingEdit.current;
+    if (!id || loading) return;
+    pendingEdit.current = null;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("edit");
+    window.history.replaceState(window.history.state, "", url);
+    const found = products.find((p) => p._id === id);
+    if (found) {
+      setFocusStock(true);
+      setEditing(found);
+    } else if (!error) {
+      toast(t("That product isn't in your list any more."), "error");
+    }
+  }, [loading, products, error, t]);
 
   // Live: orders change stock (the bot sells, a cancel puts pieces back)
   useLive(["order"], () => void load(), 800);
@@ -344,7 +366,11 @@ export default function Products() {
         shopId={shopId}
         open={editing !== null}
         product={editorProduct.current}
-        onClose={() => setEditing(null)}
+        focusStock={focusStock}
+        onClose={() => {
+          setEditing(null);
+          setFocusStock(false);
+        }}
         onSaved={() => void load()}
       />
     </div>
