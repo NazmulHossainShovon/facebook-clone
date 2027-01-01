@@ -10,7 +10,7 @@ const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 const MAX_TEXT = 1900;
 
 /** A failed Graph API call, with Facebook's error code when there is one. */
-export type GraphError = Error & { code?: number; subcode?: number; sentMids?: string[] };
+export type GraphError = Error & { code?: number; subcode?: number; sentMids?: string[]; network?: string };
 
 function graphError(error: any): GraphError {
   const fb = error?.response?.data?.error;
@@ -18,6 +18,8 @@ function graphError(error: any): GraphError {
   if (fb) {
     result.code = fb.code;
     result.subcode = fb.error_subcode;
+  } else if (typeof error?.code === "string") {
+    result.network = error.code; // e.g. ECONNABORTED (our timeout), ECONNRESET, ENOTFOUND
   }
   return result;
 }
@@ -167,6 +169,10 @@ function splitText(text: string): string[] {
  */
 const TRANSIENT_CODES = new Set([1, 2, 4, 17, 32, 613]);
 export function isTransientSendError(error: any): boolean {
+  // Our 15 s timeout ran out: Facebook may well have delivered it and only answered slowly, so a
+  // retry could send the customer the same message twice (worst for order summaries) (G16). Not
+  // retried: the turn notes it as not delivered, and if the echo arrives it is saved as the bot's.
+  if (error?.network === "ECONNABORTED") return false;
   if (error?.code === undefined) return true;
   return TRANSIENT_CODES.has(Number(error.code));
 }

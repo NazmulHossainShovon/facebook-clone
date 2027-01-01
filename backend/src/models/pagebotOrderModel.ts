@@ -95,6 +95,8 @@ const pagebotOrderSchema = new Schema<IPagebotOrder>(
 pagebotOrderSchema.index({ shopId: 1, createdAt: -1 });
 pagebotOrderSchema.index({ shopId: 1, code: 1 }, { unique: true });
 pagebotOrderSchema.index({ shopId: 1, phone: 1 }); // phone history on the Orders page
+// Every bot turn reads the chat's own orders; without this it walked the shop's whole order history (G11)
+pagebotOrderSchema.index({ shopId: 1, conversationId: 1, createdAt: -1 });
 
 // Live updates for open dashboards: an order taken by the bot, or its status changed
 pagebotOrderSchema.pre("save", function () {

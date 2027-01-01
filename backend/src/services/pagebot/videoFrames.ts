@@ -149,10 +149,38 @@ async function inTempDir<T>(job: (dir: string) => Promise<T>): Promise<T> {
   }
 }
 
-async function framesFromFile(input: string, dir: string): Promise<Buffer[]> {
+/**
+ * Videos processed at once, across the whole server. Each one is an ffmpeg process plus up to 120
+ * frames in memory; a playground request can hold many videos and chats run in parallel, so
+ * without a limit a burst could start hundreds (G14). The rest wait their turn.
+ */
+export const MAX_VIDEO_JOBS = 2;
+let runningVideoJobs = 0;
+const videoQueue: (() => void)[] = [];
+async function oneVideoAtATime<T>(job: () => Promise<T>): Promise<T> {
+  // A finished job hands its place straight to the next one waiting, so the count never goes over
+  if (runningVideoJobs >= MAX_VIDEO_JOBS) await new Promise<void>((resolve) => videoQueue.push(resolve));
+  else runningVideoJobs++;
+  try {
+    return await job();
+  } finally {
+    const next = videoQueue.shift();
+    if (next) next();
+    else runningVideoJobs--;
+  }
+}
+
+function framesFromFile(input: string, dir: string): Promise<Buffer[]> {
+  return oneVideoAtATime(() => readFrames(input, dir));
+}
+
+async function readFrames(input: string, dir: string): Promise<Buffer[]> {
   await runFfmpeg([
     "-hide_banner",
     "-loglevel", "error",
+    // Only the local file: a "video" that is really a playlist (HLS) pointing at http:// addresses
+    // inside our network would otherwise be fetched by ffmpeg, around every download check (G14)
+    "-protocol_whitelist", "file",
     "-i", input,
     "-t", String(MAX_SAMPLES / SAMPLES_PER_SECOND),
     "-vf", `fps=${SAMPLES_PER_SECOND},scale='min(${FRAME_WIDTH},iw)':-2`,

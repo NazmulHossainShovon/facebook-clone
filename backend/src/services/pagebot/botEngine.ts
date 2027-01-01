@@ -12,7 +12,7 @@ import {
   PagebotConversation,
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
-import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply, MAX_MEDIA_BYTES } from "./aiResponder";
+import { AiOrder, AiResult, ChatTurn, customerText, fetchMedia, generateReply, MAX_MEDIA_BYTES } from "./aiResponder";
 import { queueMediaCopy, storedUrl } from "./mediaStore";
 import { videoUrlToFrames, VIDEO_FRAMES_NOTE } from "./videoFrames";
 import {
@@ -783,6 +783,10 @@ export async function replayWebhookEvents(olderThanMs = REPLAY_AFTER_MS): Promis
 export const EDIT_ANSWER_WINDOW_MS = 2 * 60 * 60 * 1000;
 const EDIT_QUOTE = 300;
 const quote = (text: string) => (text.length > EDIT_QUOTE ? `${text.slice(0, EDIT_QUOTE)}…` : text);
+const EDITED_NOTE = "[edited an earlier message:";
+/** Message texts the bot itself saved for a customer message (an edit, something it can't open). */
+const isSavedNote = (text: string) =>
+  text === "[sticker]" || text.startsWith(EDITED_NOTE) || /^\[customer sent an? [^\]]* that the bot cannot open\]$/.test(text);
 
 /**
  * The customer edited a message (Facebook sends only the new text; there is no event for unsending).
@@ -831,7 +835,7 @@ async function saveMessageEdit(pageId: string, psid: string, edit: NonNullable<F
     shopId: shop._id,
     conversationId: conversation._id,
     role: "customer",
-    text: `[edited an earlier message: was "${quote(previous)}", now "${quote(newText)}"]`,
+    text: `${EDITED_NOTE} was "${customerText(quote(previous))}", now "${customerText(quote(newText))}"]`,
     editOf: original._id,
   });
   await PagebotConversation.updateOne(
@@ -1063,9 +1067,21 @@ async function waitsForReply(conversationId: mongoose.Types.ObjectId): Promise<b
  */
 export const RESUME_WINDOW_MS = 2 * 60 * 60 * 1000;
 
-/** Answers the chats a restart left unanswered, one at a time. Returns how many were answered. */
-export async function resumeUnansweredChats(): Promise<number> {
+/**
+ * How often chats left unanswered are looked for while running, not only at startup: a turn that
+ * failed outside the AI call (a database blip, a bug) left the customer waiting until they wrote
+ * again (G7). Only chats quiet for SWEEP_MIN_AGE_MS, so a chat still combining quick messages or
+ * being answered is left alone (the answer lock and "already answered" check guard it anyway).
+ */
+export const UNANSWERED_SWEEP_MS = 5 * 60 * 1000;
+/** The Inbox note for a failed turn; a later turn that works clears it. */
+export const TURN_FAILED = "the bot could not answer";
+export const SWEEP_MIN_AGE_MS = 2 * 60 * 1000;
+
+/** Answers the chats a restart (or a failed turn) left unanswered, one at a time. Returns how many were answered. */
+export async function resumeUnansweredChats(minAgeMs = 0): Promise<number> {
   const since = new Date(Date.now() - RESUME_WINDOW_MS);
+  const quietSince = new Date(Date.now() - minAgeMs);
   const shops = await PagebotShop.find({
     botEnabled: true,
     fbPageId: { $exists: true },
@@ -1077,7 +1093,7 @@ export async function resumeUnansweredChats(): Promise<number> {
     const chats = await PagebotConversation.find({
       shopId: shop._id,
       botPaused: { $ne: true },
-      lastMessageAt: { $gte: since },
+      lastMessageAt: { $gte: since, $lte: quietSince },
       // Chats from a Page the shop switched away from can't be answered any more
       $or: [{ pageId: shop.fbPageId }, { pageId: { $exists: false } }],
     }).select("_id psid");
@@ -1175,7 +1191,14 @@ export async function answerConversation(pageId: string, psid: string): Promise<
       if (!released.modifiedCount) {
         await PagebotConversation.updateOne({ _id: locked._id, answeringUntil: until }, { answeringUntil: null, answerAgain: false });
       }
-      if (failed) throw failed;
+      if (failed) {
+        // Show it in the Inbox ("needs you"); the sweep tries the chat again in a few minutes
+        await PagebotConversation.updateOne(
+          { _id: locked._id },
+          { needsHuman: true, handoffReason: `${TURN_FAILED}: ${String((failed as any)?.message || failed).slice(0, 120)}` }
+        ).catch(() => undefined);
+        throw failed;
+      }
       return;
     }
   }
@@ -1215,7 +1238,12 @@ async function answerConversationNow(pageId: string, psid: string) {
     // so the next message tries the AI again. While the AI stays down, the message is not repeated.
     console.error("[pagebot] AI failed:", error?.response?.data?.error?.message || error?.message);
     if (await ownerSteppedIn(conversation._id, startedAt)) return; // the owner is answering: no "AI is down" message
-    await PagebotConversation.updateOne({ _id: conversation._id }, { needsHuman: true, aiFailed: true });
+    // A safety block says why (G15), so the owner knows it isn't an outage
+    const blocked = /^AI blocked the answer/.test(error?.message || "");
+    await PagebotConversation.updateOne(
+      { _id: conversation._id },
+      { needsHuman: true, aiFailed: true, ...(blocked ? { handoffReason: String(error.message).slice(0, 160) } : {}) }
+    );
     const lastBot = await PagebotMessage.findOne({ conversationId: conversation._id, role: "bot", text: { $ne: "" } })
       .sort({ createdAt: -1 })
       .select("text");
@@ -1283,6 +1311,8 @@ async function answerConversationNow(pageId: string, psid: string) {
       lastMessageAt: new Date(),
       ...(last ? { lastMessagePreview: `${failure ? "⚠️ not delivered: " : ""}${last}`.slice(0, 120) } : {}),
       aiFailed: false,
+      // A failed turn's "needs you" note goes once the bot answered after all
+      ...(conversation.handoffReason?.startsWith(TURN_FAILED) ? { needsHuman: false, handoffReason: "" } : {}),
       ...(coveredUpTo ? { answeredUpTo: coveredUpTo } : {}),
       // After an owner takeover only the order news was sent: the owner's pause and dropped review stay
       ...(takenOver
@@ -1455,7 +1485,10 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId, answeredUpTo
     const m = visible[i];
     // A shared post's caption is plain text, so the AI always gets it, however old the message
     const shares = m.attachments.filter(isShared);
-    const turn: ChatTurn = { role: m.role, text: [...shares.map(shareNote), m.text].filter(Boolean).join(" ") };
+    // A customer's own brackets become round ones, so they can't pose as the system's notes (G8).
+    // Notes we saved as the message text ("[customer sent a location ...]", edits) stay.
+    const ownText = m.role === "customer" && !isSavedNote(m.text) ? customerText(m.text) : m.text;
+    const turn: ChatTurn = { role: m.role, text: [...shares.map(shareNote), ownText].filter(Boolean).join(" ") };
     // The AI must not assume the customer read a reply Facebook refused
     if (m.notDelivered) turn.text = `[this message did NOT reach the customer] ${turn.text}`;
     const files = m.attachments.filter((a) => !isShared(a) || a.imageUrl);

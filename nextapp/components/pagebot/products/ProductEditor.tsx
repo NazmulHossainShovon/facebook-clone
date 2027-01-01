@@ -279,7 +279,15 @@ export default function ProductEditor({
       if (product) {
         const variantsChanged = JSON.stringify(variants) !== loadedVariants;
         const stockChanged = loadedStock === null || stock !== loadedStock || variantsChanged;
-        const stockChange = stockChanged ? { stock, variantStock: variants, expectedStock: loadedStock ?? undefined } : {};
+        const stockChange = stockChanged
+          ? {
+              stock,
+              variantStock: variants,
+              expectedStock: loadedStock ?? undefined,
+              // Per size/color too: the total alone can match while a size sold and another came back
+              expectedVariantStock: loadedVariants ? (JSON.parse(loadedVariants) as VariantStock[]) : undefined,
+            }
+          : {};
         await apiClient.patch(`/api/pagebot/shops/${shopId}/products/${product._id}`, { ...body, ...stockChange });
       } else await apiClient.post(`/api/pagebot/shops/${shopId}/products`, { ...body, stock, variantStock: variants });
       toast(product ? tNow("Product saved") : tNow("Product added"));

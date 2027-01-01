@@ -30,7 +30,7 @@ import { Server } from "socket.io";
 import { registerChatHandlers } from "./socketHandlers/chatHandler";
 import passport from "./config/passport";
 import { isAuth } from "./utils";
-import { replayWebhookEvents, resumeUnansweredChats } from "./services/pagebot/botEngine";
+import { replayWebhookEvents, resumeUnansweredChats, SWEEP_MIN_AGE_MS, UNANSWERED_SWEEP_MS } from "./services/pagebot/botEngine";
 import { startMediaJobs } from "./services/pagebot/mediaStore";
 import { startShopSweep } from "./services/pagebot/shopCleanup";
 
@@ -66,8 +66,9 @@ if (process.env.NODE_ENV !== "test") {
       setInterval(() => replay(), 60 * 1000).unref();
       // PageBot: move Page tokens saved with an older key to the current one
       reencryptStoredTokens()
-        .then(({ reencrypted, unreadable }) => {
+        .then(({ reencrypted, unreadable, recovered }) => {
           if (reencrypted) console.log(`[pagebot] re-encrypted ${reencrypted} Page token(s) with the current key`);
+          if (recovered) console.log(`[pagebot] ${recovered} shop(s) can read their Page token again: their bot is back on`);
           if (unreadable) console.error(`[pagebot] ${unreadable} shop(s) have a Page token no key can read: they must reconnect`);
         })
         .catch((error) => console.error("[pagebot] could not re-encrypt Page tokens:", error?.message || error));
@@ -76,6 +77,12 @@ if (process.env.NODE_ENV !== "test") {
         clearExpiredLoginPages().catch((error) => console.error("[pagebot] could not clear old login tokens:", error?.message || error));
       clearLogins();
       setInterval(clearLogins, 5 * 60 * 1000).unref();
+      // PageBot: keep looking for chats a failed turn left unanswered (quiet for 2+ minutes)
+      setInterval(() => {
+        resumeUnansweredChats(SWEEP_MIN_AGE_MS)
+          .then((count) => count && console.log(`[pagebot] answered ${count} chat(s) a failed turn had left unanswered`))
+          .catch((error) => console.error("[pagebot] unanswered-chat sweep failed:", error?.message || error));
+      }, UNANSWERED_SWEEP_MS).unref();
       replay()
         .then(() => resumeUnansweredChats())
         .then((count) => count && console.log(`[pagebot] answered ${count} chat(s) left unanswered by a restart`))

@@ -1,7 +1,7 @@
 import { PagebotShop } from "../../models/pagebotShopModel";
 import { reencryptToken, UNREADABLE_TOKEN_MESSAGE } from "./tokenCrypto";
 
-export type MigrationResult = { reencrypted: number; unreadable: number };
+export type MigrationResult = { reencrypted: number; unreadable: number; recovered: number };
 
 /**
  * Moves every stored Page token to the current encryption key (see tokenCrypto.ts). Runs at startup:
@@ -12,12 +12,22 @@ export type MigrationResult = { reencrypted: number; unreadable: number };
  * tokens that can't be read are simply dropped (they expire in 15 minutes anyway).
  */
 export async function reencryptStoredTokens(): Promise<MigrationResult> {
-  const result: MigrationResult = { reencrypted: 0, unreadable: 0 };
+  const result: MigrationResult = { reencrypted: 0, unreadable: 0, recovered: 0 };
 
   const connected = await PagebotShop.find({ fbPageAccessTokenEnc: { $exists: true } }).select("+fbPageAccessTokenEnc fbPageId fbTokenError");
   for (const shop of connected) {
     const old = shop.fbPageAccessTokenEnc!;
     const next = reencryptToken(old);
+    // Flagged "no key can read it" by an earlier start, but a key can now (the wrong key was put right):
+    // clear the flag, or every shop stayed off until each owner reconnected (G12). Only this flag: a
+    // token Facebook refused stays flagged.
+    if (next !== "unreadable" && shop.fbTokenError === UNREADABLE_TOKEN_MESSAGE) {
+      const cleared = await PagebotShop.updateOne(
+        { _id: shop._id, fbPageAccessTokenEnc: old, fbTokenError: UNREADABLE_TOKEN_MESSAGE },
+        { $unset: { fbTokenError: 1, fbTokenErrorAt: 1 } }
+      );
+      result.recovered += cleared.modifiedCount;
+    }
     if (next === "current") continue;
     if (next === "unreadable") {
       result.unreadable++;

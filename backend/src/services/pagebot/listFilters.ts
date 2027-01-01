@@ -1,17 +1,17 @@
 import mongoose from "mongoose";
 import { PAGEBOT_ORDER_STATUSES, PagebotOrder } from "../../models/pagebotOrderModel";
+import { englishDigits } from "./orderService";
 
 /**
  * Filters and search for the Inbox and Orders lists. The lists come one page at a time, so searching
  * has to happen on the server: a chat or order on page 3 must still be found.
  */
-
 /** Longest search text we accept. */
 export const MAX_SEARCH = 100;
 
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Digits only, without Bangladesh's +88 country code: "+8801712-345678" and "01712345678" match. */
-export const phoneDigits = (text: string) => text.replace(/\D/g, "").replace(/^88(?=01)/, "");
+export const phoneDigits = (text: string) => englishDigits(text).replace(/\D/g, "").replace(/^(00)?88(?=01)/, "");
 
 /** The search text, or "" when missing; undefined when it isn't a usable string. */
 export function searchText(q: unknown): string | undefined {

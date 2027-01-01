@@ -825,9 +825,21 @@ shops.patch(
   asyncHandler(async (req: ShopRequest, res) => {
     // expectedStock: the stock the owner saw when the edit form opened. The bot may have sold some
     // since; saving the old number would put those pieces back and oversell.
-    const parsed = parse(productFields.partial().extend({ expectedStock: z.number().int().min(0).optional() }), req.body, res);
+    // expectedVariantStock: the stock per size/color then. The total alone missed a sold M/Red plus a
+    // returned L/Red (same total): saving then put back a sold piece and lost the returned one (G10).
+    const parsed = parse(
+      productFields.partial().extend({
+        expectedStock: z.number().int().min(0).optional(),
+        expectedVariantStock: z
+          .array(z.object({ size: z.string().max(40).default(""), color: z.string().max(40).default(""), stock: z.number().int() }).passthrough())
+          .max(300)
+          .optional(),
+      }),
+      req.body,
+      res
+    );
     if (!parsed) return;
-    const { expectedStock, ...body } = parsed;
+    const { expectedStock, expectedVariantStock, ...body } = parsed;
     if (!mongoose.isValidObjectId(req.params.productId)) {
       res.status(404).json({ message: "Product not found" });
       return;
@@ -842,11 +854,20 @@ shops.patch(
       if (body.variantStock.length) body.stock = stockTotal(body.variantStock);
     }
     const stockChanges = body.stock !== undefined || body.variantStock !== undefined;
-    const filter = {
+    const filter: Record<string, unknown> = {
       _id: req.params.productId,
       shopId: req.shop!._id,
       ...(stockChanges && expectedStock !== undefined ? { stock: expectedStock } : {}),
     };
+    if (stockChanges && expectedVariantStock) {
+      const now = await PagebotProduct.findOne({ _id: req.params.productId, shopId: req.shop!._id }).select("variantStock updatedAt");
+      const asText = (list: { size?: string; color?: string; stock: number }[]) =>
+        list.map((v) => `${v.size || ""}|${v.color || ""}|${v.stock}`).sort().join(",");
+      // Changed per size/color: no match, so the 409 below. Same: save only if nothing moved since (an
+      // order takes stock with an update, which also moves updatedAt)
+      if (now && asText(now.variantStock || []) !== asText(expectedVariantStock)) filter._id = null;
+      else if (now) filter.updatedAt = now.updatedAt;
+    }
     const product = await PagebotProduct.findOneAndUpdate(filter, body, { new: true, runValidators: true });
     if (!product) {
       const current = await PagebotProduct.findOne({ _id: req.params.productId, shopId: req.shop!._id }).select("stock variantStock");

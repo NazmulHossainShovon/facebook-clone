@@ -23,9 +23,12 @@ function newCode(): string {
   return Array.from(bytes, (b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join("");
 }
 
-/** Accepts 01XXXXXXXXX, +8801XXXXXXXXX, 8801..., with spaces or dashes. Returns 01XXXXXXXXX. */
+/** Bangla digits (০-৯) as English ones. Customers often type their phone number in Bangla (G9). */
+export const englishDigits = (text: string) => text.replace(/[০-৯]/g, (d) => String(d.charCodeAt(0) - 0x09e6));
+
+/** Accepts 01XXXXXXXXX, +8801XXXXXXXXX, 008801..., 8801..., in English or Bangla digits, with spaces or dashes. Returns 01XXXXXXXXX. */
 export function normalizeBdPhone(raw: string): string | null {
-  const digits = (raw || "").replace(/[^\d]/g, "").replace(/^880/, "0").replace(/^88(?=01)/, "");
+  const digits = englishDigits(raw || "").replace(/[^\d]/g, "").replace(/^00(?=880)/, "").replace(/^880/, "0").replace(/^88(?=01)/, "");
   return /^01[3-9]\d{8}$/.test(digits) ? digits : null;
 }
 
@@ -346,10 +349,19 @@ export async function applyOrderEdit(
   const checked = await checkOrder(shop, input, current);
   if (!checked.ok) return checked;
 
-  // Net stock change per product and size/color: positive = we need more, negative = we give some back
+  // Net stock change per stock counter: positive = we need more, negative = we give some back. A
+  // product with stock per size/color has one counter per size/color; any other product has one for
+  // all its sizes. So swapping M for L there nets to nothing: before, it tried to take an L first and
+  // failed on the last piece, though the customer's own M was about to come back (G6).
+  const ids = [...new Set([...checked.order.items, ...current.items].map((i) => String(i.productId)))];
+  const perVariant = new Set(
+    (await PagebotProduct.find({ _id: { $in: ids }, shopId: shop._id, "variantStock.0": { $exists: true } }).select("_id")).map((p) =>
+      String(p._id)
+    )
+  );
   const need = new Map<string, StockLine & { name: string }>();
   const add = (i: IPagebotOrderItem, sign: number) => {
-    const key = lineKey(i);
+    const key = perVariant.has(String(i.productId)) ? lineKey(i) : String(i.productId);
     const line = need.get(key) ?? { productId: i.productId, size: i.size, color: i.color, quantity: 0, name: i.name };
     line.quantity += sign * i.quantity;
     need.set(key, line);
