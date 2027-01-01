@@ -34,6 +34,7 @@ import { Readable } from "stream";
 import { parseWebhookJson } from "../services/pagebot/metaGraph";
 import { app } from "../index";
 import { generateToken } from "../utils";
+import { UserModel } from "../models/userModel";
 import * as graph from "../services/pagebot/metaGraph";
 import * as ai from "../services/pagebot/aiResponder";
 import {
@@ -2249,6 +2250,30 @@ describe("the customer must choose the color and size themselves", () => {
     await send("v-4", "scarf ta nibo, Ayesha, 01712345678, House 12 Road 5 Dhanmondi");
     expect(sentTo("v-4").at(-1)).toContain("📋");
   });
+
+  it("a question after the review is answered, not met with 'which color?' (real chat, 2027-01-01)", async () => {
+    await send("v-5", "XL size, red ta nibo");
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft({ size: "XL", color: "Red" }) as any });
+    await send("v-5", "Ayesha, 01712345678, House 12 Road 5 Dhanmondi");
+    expect(sentTo("v-5").at(-1)).toContain("📋");
+
+    // The AI fills orderDraft again but leaves out the color the customer gave earlier
+    mockedAi.generateReply.mockResolvedValueOnce({
+      reply: "ঢাকার ভেতরে সাধারণত 2-3 দিনে পৌঁছে যায় আপু।",
+      handoff: false,
+      orderDraft: draft({ size: "XL" }) as any,
+    });
+    await send("v-5", "will it arrive by friday?");
+    expect(sentTo("v-5").at(-1)).toBe("ঢাকার ভেতরে সাধারণত 2-3 দিনে পৌঁছে যায় আপু।");
+    const conv = await PagebotConversation.findOne({ shopId, psid: "v-5" });
+    expect(conv!.pendingOrder?.items[0].color).toBe("Red"); // the review still stands
+
+    // A real change still counts
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "", handoff: false, orderDraft: draft({ size: "XL", color: "Navy Blue" }) as any });
+    await send("v-5", "na navy blue ta din");
+    expect(sentTo("v-5").at(-1)).toContain("Navy Blue");
+    expect(sentTo("v-5").at(-1)).toContain("📋");
+  });
 });
 
 describe("customer edits a message", () => {
@@ -3756,5 +3781,159 @@ describe("live updates (dashboard phase 5)", () => {
     } finally {
       server.close();
     }
+  });
+});
+
+describe("group G: backend edge cases", () => {
+  describe("G4: an owner reply from Business Suite or the phone app stops a running bot turn", () => {
+    const PAGE = "4444000044";
+    let shopId: mongoose.Types.ObjectId;
+    const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+    const send = (psid: string, text: string) =>
+      enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, message: { mid: `g4_${++midCounter}`, text } } as any);
+    const ownerEcho = (psid: string, text: string, appId: string) =>
+      enqueueMessagingEvent(PAGE, { sender: { id: PAGE }, recipient: { id: psid }, message: { mid: `g4e_${++midCounter}`, text, is_echo: true, app_id: appId } } as any);
+    const before = process.env.FB_APP_ID;
+    beforeAll(async () => {
+      process.env.FB_APP_ID = "111222333";
+      shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Echo Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("tok") }))._id;
+    });
+    afterAll(() => {
+      if (before === undefined) delete process.env.FB_APP_ID;
+      else process.env.FB_APP_ID = before;
+    });
+    afterEach(() => mockedAi.generateReply.mockReset());
+
+    it("the owner's echo is saved at once, and the bot's reply is dropped", async () => {
+      await send("g4-1", "hi");
+      let finish!: () => void;
+      mockedAi.generateReply.mockImplementationOnce(
+        () => new Promise((resolve) => { finish = () => resolve({ reply: "delivery charge ৳130", handoff: false }); })
+      );
+      const turn = send("g4-1", "delivery koto?");
+      for (let i = 0; i < 100 && !finish; i++) await new Promise((r) => setTimeout(r, 10));
+      // Typed in Business Suite while the AI is thinking: this must not wait for the bot's turn
+      await ownerEcho("g4-1", "apu delivery free", "263902037430900");
+      const conversation = (await PagebotConversation.findOne({ shopId, psid: "g4-1" }))!;
+      expect(conversation.botPaused).toBe(true);
+      finish();
+      await turn;
+      expect(sentTo("g4-1")).not.toContain("delivery charge ৳130");
+    });
+
+    it("the echo of the bot's own reply still waits for the turn and stays the bot's", async () => {
+      mockedGraph.sendText.mockImplementationOnce(async () => ["g4_bot_reply"]);
+      mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আছে", handoff: false });
+      await send("g4-2", "kurti ache?");
+      await ownerEcho("g4-2", "জি আছে", "111222333");
+      const conversation = (await PagebotConversation.findOne({ shopId, psid: "g4-2" }))!;
+      expect(conversation.botPaused).toBe(false);
+      expect(await PagebotMessage.countDocuments({ conversationId: conversation._id, role: "owner" })).toBe(0);
+    });
+  });
+
+  describe("G5: no review to confirm when the bot hands the chat to the owner", () => {
+    const PAGE = "5555000055";
+    let shopId: mongoose.Types.ObjectId;
+    let scarfId: mongoose.Types.ObjectId;
+    const sentTo = (psid: string) => mockedGraph.sendText.mock.calls.filter((c) => c[0] === psid).map((c) => c[1]);
+    const send = (psid: string, text: string) =>
+      enqueueMessagingEvent(PAGE, { sender: { id: psid }, recipient: { id: PAGE }, message: { mid: `g5_${++midCounter}`, text } } as any);
+    beforeAll(async () => {
+      shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Handoff Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("tok") }))._id;
+      scarfId = (await PagebotProduct.create({ shopId, name: "Plain Scarf", price: 300, stock: 5 }))._id;
+    });
+    afterEach(() => mockedAi.generateReply.mockReset());
+
+    it("answers and hands over instead of showing a 📋 review nobody will act on", async () => {
+      mockedAi.generateReply.mockResolvedValueOnce({
+        reply: "ডেলিভারির দিনটা আমাদের টিম জানিয়ে দেবে আপু।",
+        handoff: true,
+        handoffReason: "delivery date",
+        orderDraft: { customerName: "Rahima", phone: "01861210356", address: "Mirpur 2", deliveryArea: "inside_dhaka", items: [{ productId: String(scarfId), quantity: 1 }] },
+      });
+      await send("g5-1", "scarf 1 ta, Rahima, 01861210356, Mirpur 2. friday er moddhe pabo?");
+      const sent = sentTo("g5-1");
+      expect(sent.join("\n")).not.toContain("📋");
+      expect(sent.at(-1)).toBe("ডেলিভারির দিনটা আমাদের টিম জানিয়ে দেবে আপু।");
+      const conversation = (await PagebotConversation.findOne({ shopId, psid: "g5-1" }))!;
+      expect(conversation.pendingOrder).toBeNull();
+      expect(conversation.needsHuman).toBe(true);
+    });
+  });
+
+  describe("G3: a GIF or too much media doesn't silence the bot", () => {
+    const actual = jest.requireActual("../services/pagebot/aiResponder") as typeof ai;
+    const shop = { name: "Gif Shop", tone: "polite", businessInfo: "", deliveryChargeInsideDhaka: 70, deliveryChargeOutsideDhaka: 130 } as any;
+    beforeAll(() => {
+      process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || "test-key";
+    });
+    afterEach(() => jest.restoreAllMocks());
+    const answer = { data: { candidates: [{ content: { parts: [{ text: JSON.stringify({ reply: "জি আপু", handoff: false }) }] } }] } };
+
+    it("a GIF becomes a JPEG Gemini can read", async () => {
+      const gif = await sharp({ create: { width: 20, height: 20, channels: 3, background: "#ff0000" } }).gif().toBuffer();
+      jest.spyOn(axios, "get").mockResolvedValue({ data: gif, headers: { "content-type": "image/gif" } } as any);
+      const media = await actual.fetchMedia("https://cdn.test/thanks.gif", undefined, "image");
+      expect(media?.mimeType).toBe("image/jpeg");
+      expect(Buffer.from(media!.base64, "base64").subarray(0, 2).toString("hex")).toBe("ffd8"); // JPEG start
+    });
+
+    it("keeps the newest media within the budget and notes the rest", () => {
+      const big = { mimeType: "image/jpeg", base64: "x".repeat(600) };
+      const kept = actual.withinMediaBudget(
+        [
+          { role: "customer", text: "old", media: [big] },
+          { role: "customer", text: "new", media: [big] },
+        ],
+        1000
+      );
+      expect(kept[1].media).toHaveLength(1);
+      expect(kept[0].media).toHaveLength(0);
+      expect(kept[0].skippedMedia).toEqual(["a photo (too large)"]);
+    });
+
+    it("a 400 with media attached is answered again without the media", async () => {
+      const refused = Object.assign(new Error("Request failed with status code 400"), { response: { status: 400 } });
+      const post = jest.spyOn(axios, "post").mockRejectedValueOnce(refused).mockResolvedValueOnce(answer as any);
+      const result = await actual.generateReply(shop, [], [
+        { role: "customer", text: "", media: [{ mimeType: "video/x-odd", base64: Buffer.from("v").toString("base64") }] },
+      ]);
+      expect(result.reply).toBe("জি আপু");
+      const retried = JSON.stringify((post.mock.calls[1][1] as any).contents);
+      expect(retried).not.toContain("inline_data");
+      expect(retried).toContain("a video that you cannot see");
+    });
+  });
+
+  describe("G1: the user lookup never shows a password hash or API key", () => {
+    beforeAll(async () => {
+      await UserModel.create({ name: "Shop Owner A", email: "a@example.com", password: "$2a$10$hash", apiKey: "secret-key-a", friends: [] });
+      await UserModel.create({ name: "Shop Owner B", email: "b@example.com", password: "$2a$10$hash", apiKey: "secret-key-b", friends: [] });
+    });
+    const asA = (path: string) =>
+      request(app).get(path).set("Authorization", `Bearer ${generateToken({ _id: owner._id, name: "Shop Owner A", email: "a@example.com" } as any)}`);
+
+    it("another user's profile has only public fields", async () => {
+      const res = await asA("/api/users?userName=Shop%20Owner%20B");
+      expect(res.status).toBe(200);
+      expect(res.body.name).toBe("Shop Owner B");
+      expect(res.body).not.toHaveProperty("password");
+      expect(res.body).not.toHaveProperty("apiKey");
+      expect(res.body).not.toHaveProperty("email");
+    });
+
+    it("your own record has everything but the password", async () => {
+      const res = await asA("/api/users?userName=Shop%20Owner%20A");
+      expect(res.body.apiKey).toBe("secret-key-a");
+      expect(res.body).not.toHaveProperty("password");
+    });
+
+    it("a filter object in the query finds nobody", async () => {
+      const res = await asA("/api/users?userName[$ne]=x");
+      expect(res.status).toBe(400);
+      const signin = await request(app).post("/api/users/signin").send({ email: { $gt: "" }, password: "x" });
+      expect(signin.status).toBe(401);
+    });
   });
 });

@@ -8,12 +8,21 @@ import { sendWelcomeEmail } from "../utils/email";
 import passport from "../config/passport";
 
 export const userRouter = express.Router();
+
+/**
+ * What anyone logged in may see of another user (their profile page). Never the password hash,
+ * API key, email or Google id: this route used to send the whole record to any logged-in user.
+ */
+const PUBLIC_USER_FIELDS = "_id name profileImage friends receivedFriendReqs sentFriendReqs createdAt";
+/** Query and body values must be plain text: `?userName[$ne]=` would otherwise become a database filter. */
+const text = (value: unknown) => (typeof value === "string" ? value : "");
+
 // POST /api/users/signin
 userRouter.post(
   "/signin",
   asyncHandler(async (req: Request, res: Response) => {
     const user = await UserModel.findOne({
-      email: req.body.email,
+      email: text(req.body.email),
     }).lean<User>();
     if (user) {
       // Check if user uses Google auth
@@ -43,9 +52,14 @@ userRouter.get(
   "/",
   isAuth,
   asyncHandler(async (req: Request, res: Response) => {
-    const user = await UserModel.findOne({ name: req.query.userName });
-    console.log(user);
-
+    const name = text(req.query.userName);
+    if (!name) {
+      res.status(400).json({ message: "userName is required" });
+      return;
+    }
+    // Your own record (the thanks page refreshes it after a payment) has everything but the password
+    const own = name === (req.user as any)?.name;
+    const user = await UserModel.findOne({ name }).select(own ? "-password -googleId" : PUBLIC_USER_FIELDS);
     res.json(user);
   })
 );
@@ -54,7 +68,7 @@ userRouter.get(
   "/friends",
   isAuth,
   asyncHandler(async (req: Request, res: Response) => {
-    const user = await UserModel.findOne({ name: req.query.userName }).select(
+    const user = await UserModel.findOne({ name: text(req.query.userName) }).select(
       "friends"
     );
     if (!user) {
@@ -74,7 +88,7 @@ userRouter.post(
   "/signup",
   asyncHandler(async (req: Request, res: Response) => {
     // Check if user already exists
-    const existingUser = await UserModel.findOne({ email: req.body.email });
+    const existingUser = await UserModel.findOne({ email: text(req.body.email) });
     if (existingUser) {
       res.status(400).json({ message: "User already exists with this email" });
       return;
@@ -133,7 +147,7 @@ userRouter.put(
       { name: req.body.receiver },
       { $pull: { receivedFriendReqs: req.body.sender } },
       { new: true }
-    ).select("-password");
+    ).select(PUBLIC_USER_FIELDS);
     const updatedSender = await UserModel.findOneAndUpdate(
       { name: req.body.sender },
       { $pull: { sentFriendReqs: req.body.receiver } },

@@ -2,7 +2,8 @@ import axios from "axios";
 import { safeGet } from "./safeFetch";
 import { IPagebotShop } from "../../models/pagebotShopModel";
 import { IPagebotProduct } from "../../models/pagebotProductModel";
-import { buildCatalogSheets } from "./catalogSheets";
+import sharp from "sharp";
+import { buildCatalogSheets, MAX_INPUT_PIXELS } from "./catalogSheets";
 
 /**
  * Asks Gemini for the next reply in a customer conversation.
@@ -17,6 +18,14 @@ const MODEL = process.env.PAGEBOT_GEMINI_MODEL || "gemini-flash-lite-latest";
 /** Used when the main model is overloaded. Slower, but a late answer beats no answer. Set to "none" to disable. */
 const FALLBACK_MODEL = process.env.PAGEBOT_GEMINI_FALLBACK_MODEL || "gemini-flash-latest";
 export const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
+/**
+ * The most customer media (base64 characters) one request carries. Gemini refuses a request over
+ * about 20 MB with a 400, and the catalog photo grids and the prompt need room too. Older media
+ * beyond this is left out (the AI is told something was sent).
+ */
+export const MAX_INLINE_MEDIA_CHARS = 12 * 1024 * 1024;
+/** Image types Gemini reads. Others (GIFs from Messenger's GIF picker, BMP, TIFF...) become JPEG first. */
+const GEMINI_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"]);
 const HISTORY_LIMIT = 24;
 
 export type ChatTurn = {
@@ -290,6 +299,16 @@ export async function fetchMedia(
     let mimeType = String(res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
     if (!/^(image|video|audio)\//.test(mimeType)) mimeType = guessMime(url, kind) || "";
     if (!/^(image|video|audio)\//.test(mimeType)) return null;
+    if (mimeType.startsWith("image/") && !GEMINI_IMAGE_TYPES.has(mimeType)) {
+      // A GIF sent as-is makes Gemini refuse the whole request, and photo memory then sends it again on
+      // the next messages too: the customer got silence. Its first frame as a JPEG works.
+      const jpeg = await sharp(Buffer.from(res.data), { limitInputPixels: MAX_INPUT_PIXELS, animated: false })
+        .rotate()
+        .flatten({ background: "#ffffff" })
+        .jpeg({ quality: 85 })
+        .toBuffer();
+      return { mimeType: "image/jpeg", base64: jpeg.toString("base64") };
+    }
     return { mimeType, base64: Buffer.from(res.data).toString("base64") };
   } catch {
     return null;
@@ -299,17 +318,45 @@ export async function fetchMedia(
 type GeminiPart = { text: string } | { inline_data: { mime_type: string; data: string } };
 type GeminiContent = { role: "user" | "model"; parts: GeminiPart[] };
 
-function toContents(history: ChatTurn[]): GeminiContent[] {
+const mediaLabel = (mimeType: string) =>
+  mimeType.startsWith("image/") ? "a photo" : mimeType.startsWith("video/") ? "a video" : mimeType.startsWith("audio/") ? "a voice message" : "a file";
+
+/** Keeps the newest media within MAX_INLINE_MEDIA_CHARS; what doesn't fit becomes a "sent but not shown" note. */
+export function withinMediaBudget(history: ChatTurn[], budget = MAX_INLINE_MEDIA_CHARS): ChatTurn[] {
+  let used = 0;
+  const kept = new Array<ChatTurn>(history.length);
+  for (let t = history.length - 1; t >= 0; t--) {
+    const turn = history[t];
+    if (!turn.media?.length) {
+      kept[t] = turn;
+      continue;
+    }
+    const media: NonNullable<ChatTurn["media"]> = [];
+    const skippedMedia = [...(turn.skippedMedia || [])];
+    for (const m of turn.media) {
+      if (used + m.base64.length <= budget) {
+        used += m.base64.length;
+        media.push(m);
+      } else skippedMedia.push(`${mediaLabel(m.mimeType)} (too large)`);
+    }
+    kept[t] = { ...turn, media, skippedMedia };
+  }
+  return kept;
+}
+
+function toContents(history: ChatTurn[], withMedia = true): GeminiContent[] {
   const contents: GeminiContent[] = [];
-  for (const turn of history.slice(-HISTORY_LIMIT)) {
+  for (const turn of withinMediaBudget(history.slice(-HISTORY_LIMIT))) {
     const role = turn.role === "customer" ? "user" : "model";
     const parts: GeminiPart[] = [];
     const prefix = turn.role === "owner" ? "[Shop owner] " : "";
+    const skippedMedia = [...(turn.skippedMedia || [])];
     for (const m of turn.media || []) {
-      parts.push({ inline_data: { mime_type: m.mimeType, data: m.base64 } });
+      if (withMedia) parts.push({ inline_data: { mime_type: m.mimeType, data: m.base64 } });
+      else skippedMedia.push(mediaLabel(m.mimeType));
     }
-    const skipped = turn.skippedMedia?.length
-      ? ` [customer also sent: ${turn.skippedMedia.join(", ")} that you cannot see]`
+    const skipped = skippedMedia.length
+      ? ` [customer also sent: ${skippedMedia.join(", ")} that you cannot see]`
       : "";
     const text = `${prefix}${turn.text || ""}${skipped}`.trim();
     if (text) parts.push({ text });
@@ -372,7 +419,17 @@ export async function generateReply(
     },
   };
 
-  const res = await callGemini(body, apiKey);
+  let res;
+  try {
+    res = await callGemini(body, apiKey);
+  } catch (error: any) {
+    // A 400 with media attached is most likely a file Gemini can't read (or too much of it). It would
+    // fail the same way on every message while the file is remembered: answer once more without any.
+    const hasMedia = body.contents.some((c) => c.parts.some((p) => "inline_data" in p));
+    if (error?.response?.status !== 400 || !hasMedia) throw error;
+    console.warn("[pagebot] Gemini refused the request with media (400): answering without the media");
+    res = await callGemini({ ...body, contents: toContents(history, false) }, apiKey);
+  }
 
   const text: string | undefined = res.data?.candidates?.[0]?.content?.parts
     ?.map((p: { text?: string }) => p.text || "")

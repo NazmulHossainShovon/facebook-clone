@@ -41,9 +41,21 @@ mongoose.set("strictQuery", true);
 if (process.env.NODE_ENV !== "test") {
   // PageBot: production must have its own key for Page tokens (throws, so the server doesn't start)
   checkEncryptionKey();
-  mongoose
-    .connect(MONGODB_URI)
-    .then(() => {
+  // Mongoose never retries a failed first connect: if MongoDB wasn't up yet (after a reboot, say),
+  // the server used to stay up with every bot dead and one "error mongodb" line. Now it keeps
+  // trying (2 s, 4 s ... up to every minute), and the jobs below start once it is connected.
+  // After that first connect, Mongoose reconnects by itself.
+  const connectDb = (attempt = 1): void => {
+    mongoose
+      .connect(MONGODB_URI)
+      .then(startDbJobs)
+      .catch((error) => {
+        const waitMs = Math.min(60_000, 2_000 * 2 ** (attempt - 1));
+        console.error(`[db] could not connect to MongoDB (try ${attempt}): ${error?.message || error}. Trying again in ${waitMs / 1000} s`);
+        setTimeout(() => connectDb(attempt + 1), waitMs);
+      });
+  };
+  function startDbJobs() {
       console.log("connected to mongodb");
       // PageBot: save Messenger events a restart left unsaved (now, then every minute, in case
       // another server died), then answer chats a restart left unanswered
@@ -68,10 +80,8 @@ if (process.env.NODE_ENV !== "test") {
         .then(() => resumeUnansweredChats())
         .then((count) => count && console.log(`[pagebot] answered ${count} chat(s) left unanswered by a restart`))
         .catch((error) => console.error("[pagebot] could not resume unanswered chats:", error?.message || error));
-    })
-    .catch(() => {
-      console.log("error mongodb");
-    });
+  }
+  connectDb();
 }
 
 export const app = express();
@@ -123,6 +133,12 @@ app.use(passport.initialize());
 
 app.get("/", (req, res) => {
   res.send("Hello from the server!");
+});
+
+// For uptime checks and load balancers: 503 while MongoDB isn't connected (every bot is down then)
+app.get("/health", (req, res) => {
+  const db = mongoose.connection.readyState === 1;
+  res.status(db ? 200 : 503).json({ ok: db, db: db ? "connected" : "not connected" });
 });
 
 app.use("/api/users", userRouter);

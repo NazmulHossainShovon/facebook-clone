@@ -54,6 +54,38 @@ export function sameOrder(a: AiOrder, b: AiOrder): boolean {
   );
 }
 
+/**
+ * While a 📋 review waits, the AI fills "orderDraft" again on almost every turn, and it sometimes
+ * leaves out a detail the customer gave in an earlier message (a color sent on its own, say). A
+ * blank is not a change: it is filled from the review. Without this, asking "will it arrive by
+ * Friday?" after the review dropped the review and asked for the color again (seen in a real chat,
+ * 2027-01-01). Only blanks are filled; anything the AI did write stays, so real changes still count.
+ */
+export function withReviewDetails(draft: AiOrder, review: AiOrder): AiOrder {
+  if ((draft.replacesOrder || "") !== (review.replacesOrder || "")) return draft;
+  const blank = (v?: string) => !(v || "").trim();
+  const items = draft.items.map((item) => {
+    if (!blank(item.size) && !blank(item.color)) return item;
+    const fits = review.items.filter(
+      (r) =>
+        String(r.productId) === String(item.productId) &&
+        (blank(item.size) || plain(item.size) === plain(r.size)) &&
+        (blank(item.color) || plain(item.color) === plain(r.color))
+    );
+    if (fits.length !== 1) return item; // none, or two lines of the product: can't tell which one
+    return { ...item, size: blank(item.size) ? fits[0].size : item.size, color: blank(item.color) ? fits[0].color : item.color };
+  });
+  return {
+    ...draft,
+    customerName: blank(draft.customerName) ? review.customerName : draft.customerName,
+    phone: blank(draft.phone) ? review.phone : draft.phone,
+    address: blank(draft.address) ? review.address : draft.address,
+    deliveryArea: draft.deliveryArea || review.deliveryArea,
+    note: blank(draft.note) ? review.note : draft.note,
+    items,
+  };
+}
+
 function pick(value: string | undefined, allowed: string[]): string | undefined | false {
   if (!allowed.length) return value || undefined;
   if (!value) return false;

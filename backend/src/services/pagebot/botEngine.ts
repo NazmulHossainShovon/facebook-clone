@@ -26,6 +26,7 @@ import {
   orderSummary,
   reviewMessage,
   sameOrder,
+  withReviewDetails,
 } from "./orderService";
 import { tryDecryptToken, UNREADABLE_TOKEN_MESSAGE } from "./tokenCrypto";
 import { getCustomerName, getPostPicture, isDeadTokenError, sendText, sendTyping } from "./metaGraph";
@@ -327,6 +328,8 @@ async function runAiTurnOnce(
     return result;
   }
 
+  // A detail the AI left blank while a review waits is the review's, not a change
+  if (ai.orderDraft && opts.pendingOrder) ai.orderDraft = withReviewDetails(ai.orderDraft, opts.pendingOrder);
   // The AI often repeats the reviewed details along with the confirmation: that still counts as a confirm
   const changedDraft = ai.orderDraft && !(opts.pendingOrder && sameOrder(ai.orderDraft, opts.pendingOrder));
   const askedToCancel = opts.pendingCancel ? placed.find((o) => String(o._id) === String(opts.pendingCancel)) : undefined;
@@ -375,6 +378,11 @@ async function runAiTurnOnce(
       // The AI's own text probably says "order placed": don't send it
       result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
     }
+  } else if (ai.handoff && ai.orderDraft && changedDraft) {
+    // The AI had the order but also needs the shop (e.g. "will it arrive by Friday?" with no delivery
+    // days in the business info). The chat goes to the owner and the review is dropped, so a 📋 asking
+    // for "কনফার্ম" would get silence. Answer and hand over; the details stay in the chat for the owner.
+    result.messages.push(...withoutFalseClaims(ai.reply, false, placed));
   } else if (ai.orderDraft?.replacesOrder && changedDraft) {
     await reviewEdit(shop, ai.orderDraft, placed, result, history);
   } else if (ai.orderDraft && changedDraft && tooManyPending(placed, result)) {
@@ -714,7 +722,11 @@ export async function enqueueMessagingEvent(pageId: string, event: FbMessagingEv
   const echo = Boolean(event.message?.is_echo);
   const psid = echo ? event.recipient.id : event.sender.id;
   const key = `${pageId}:${psid}`;
-  const shouldAnswer = await inChain(echo ? key : `save:${key}`, () =>
+  // An echo another app sent (the owner typing in Business Suite or the Page's phone app) is saved at
+  // once too: waiting behind a bot turn meant the bot didn't see the owner step in and answered anyway.
+  // Only echoes that may be our own reply wait in the answering queue (FB_APP_ID tells them apart).
+  const ownReplyEcho = echo && (!process.env.FB_APP_ID?.trim() || sentByUs(event.message?.app_id));
+  const shouldAnswer = await inChain(ownReplyEcho ? key : `save:${key}`, () =>
     event.message_edit ? saveMessageEdit(pageId, psid, event.message_edit) : saveMessagingEvent(pageId, psid, event)
   );
   // Saved (undefined means saving failed: the record stays and is replayed later)
