@@ -20,7 +20,9 @@ import { chartRouter } from "./routers/chartRouter";
 import { dpsRouter } from "./routers/dpsRouter";
 import { segmentRouter } from "./routers/segmentRouter";
 import flagpilotRouter from "./routers/flagpilot";
-import { pagebotRouter } from "./routers/pagebotRouter";
+import { clearExpiredLoginPages, pagebotRouter } from "./routers/pagebotRouter";
+import { checkEncryptionKey } from "./services/pagebot/tokenCrypto";
+import { reencryptStoredTokens } from "./services/pagebot/tokenMigration";
 import { startFlagpilotTrackWorker } from "./queues/flagpilotTrackQueue";
 import { installProcessErrorReporting } from "./observability/errors";
 import { createServer } from "http";
@@ -28,25 +30,65 @@ import { Server } from "socket.io";
 import { registerChatHandlers } from "./socketHandlers/chatHandler";
 import passport from "./config/passport";
 import { isAuth } from "./utils";
-import { resumeUnansweredChats } from "./services/pagebot/botEngine";
+import { replayWebhookEvents, resumeUnansweredChats, SWEEP_MIN_AGE_MS, UNANSWERED_SWEEP_MS } from "./services/pagebot/botEngine";
+import { startMediaJobs } from "./services/pagebot/mediaStore";
+import { startShopSweep } from "./services/pagebot/shopCleanup";
 
 export const userSocketMap = new Map<string, string>();
 
 const MONGODB_URI = process.env.MONGODB_URI || "";
 mongoose.set("strictQuery", true);
 if (process.env.NODE_ENV !== "test") {
-  mongoose
-    .connect(MONGODB_URI)
-    .then(() => {
+  // PageBot: production must have its own key for Page tokens (throws, so the server doesn't start)
+  checkEncryptionKey();
+  // Mongoose never retries a failed first connect: if MongoDB wasn't up yet (after a reboot, say),
+  // the server used to stay up with every bot dead and one "error mongodb" line. Now it keeps
+  // trying (2 s, 4 s ... up to every minute), and the jobs below start once it is connected.
+  // After that first connect, Mongoose reconnects by itself.
+  const connectDb = (attempt = 1): void => {
+    mongoose
+      .connect(MONGODB_URI)
+      .then(startDbJobs)
+      .catch((error) => {
+        const waitMs = Math.min(60_000, 2_000 * 2 ** (attempt - 1));
+        console.error(`[db] could not connect to MongoDB (try ${attempt}): ${error?.message || error}. Trying again in ${waitMs / 1000} s`);
+        setTimeout(() => connectDb(attempt + 1), waitMs);
+      });
+  };
+  function startDbJobs() {
       console.log("connected to mongodb");
-      // PageBot: answer Messenger chats a restart left unanswered
-      resumeUnansweredChats()
+      // PageBot: save Messenger events a restart left unsaved (now, then every minute, in case
+      // another server died), then answer chats a restart left unanswered
+      const replay = (olderThanMs?: number) =>
+        replayWebhookEvents(olderThanMs)
+          .then((count) => count && console.log(`[pagebot] saved ${count} received event(s) a restart had left unsaved`))
+          .catch((error) => console.error("[pagebot] could not replay received events:", error?.message || error));
+      setInterval(() => replay(), 60 * 1000).unref();
+      // PageBot: move Page tokens saved with an older key to the current one
+      reencryptStoredTokens()
+        .then(({ reencrypted, unreadable, recovered }) => {
+          if (reencrypted) console.log(`[pagebot] re-encrypted ${reencrypted} Page token(s) with the current key`);
+          if (recovered) console.log(`[pagebot] ${recovered} shop(s) can read their Page token again: their bot is back on`);
+          if (unreadable) console.error(`[pagebot] ${unreadable} shop(s) have a Page token no key can read: they must reconnect`);
+        })
+        .catch((error) => console.error("[pagebot] could not re-encrypt Page tokens:", error?.message || error));
+      // PageBot: delete Page tokens a Facebook login left waiting past their 15 minutes
+      const clearLogins = () =>
+        clearExpiredLoginPages().catch((error) => console.error("[pagebot] could not clear old login tokens:", error?.message || error));
+      clearLogins();
+      setInterval(clearLogins, 5 * 60 * 1000).unref();
+      // PageBot: keep looking for chats a failed turn left unanswered (quiet for 2+ minutes)
+      setInterval(() => {
+        resumeUnansweredChats(SWEEP_MIN_AGE_MS)
+          .then((count) => count && console.log(`[pagebot] answered ${count} chat(s) a failed turn had left unanswered`))
+          .catch((error) => console.error("[pagebot] unanswered-chat sweep failed:", error?.message || error));
+      }, UNANSWERED_SWEEP_MS).unref();
+      replay()
+        .then(() => resumeUnansweredChats())
         .then((count) => count && console.log(`[pagebot] answered ${count} chat(s) left unanswered by a restart`))
         .catch((error) => console.error("[pagebot] could not resume unanswered chats:", error?.message || error));
-    })
-    .catch(() => {
-      console.log("error mongodb");
-    });
+  }
+  connectDb();
 }
 
 export const app = express();
@@ -82,12 +124,15 @@ app.use(
 
 // Use raw body parser specifically for Paddle webhooks before the JSON parser
 app.use("/paddle/webhook", express.raw({ type: "application/json" }));
-// PageBot: Facebook signs the raw webhook body, so keep it raw. The dashboard playground sends
-// photos as base64, so its JSON may be bigger than the default 100kb.
+// PageBot: Facebook signs the raw webhook body, so keep it raw.
 app.use("/api/pagebot/webhook", express.raw({ type: "*/*", limit: "5mb" }));
-app.use("/api/pagebot/shops", express.json({ limit: "15mb" }));
 
-app.use(express.json());
+// Every JSON body is limited to the default 100kb, except the PageBot playground's (photos as
+// base64, up to 15 MB): that one is read inside its route, only after login, the shop owner check
+// and the rate limit (pagebotRouter.ts), so no one can make the server read big bodies unasked.
+const PAGEBOT_PLAYGROUND = /^\/api\/pagebot\/shops\/[^/]+\/playground\/?$/;
+const json = express.json();
+app.use((req, res, next) => (PAGEBOT_PLAYGROUND.test(req.path) ? next() : json(req, res, next)));
 app.use(express.urlencoded({ extended: true }));
 
 // Initialize passport
@@ -95,6 +140,12 @@ app.use(passport.initialize());
 
 app.get("/", (req, res) => {
   res.send("Hello from the server!");
+});
+
+// For uptime checks and load balancers: 503 while MongoDB isn't connected (every bot is down then)
+app.get("/health", (req, res) => {
+  const db = mongoose.connection.readyState === 1;
+  res.status(db ? 200 : 503).json({ ok: db, db: db ? "connected" : "not connected" });
 });
 
 app.use("/api/users", userRouter);
@@ -148,7 +199,12 @@ if (process.env.NODE_ENV !== "test") {
   // Delete old dub uploads and dubbed videos from storage, hourly
   startDubCleanup();
   // Local storage starts empty: create the bucket on first run
-  ensureBucket().catch((error) =>
-    console.error("Object storage is not reachable; uploads will fail:", error.message)
-  );
+  ensureBucket()
+    .catch((error) => console.error("Object storage is not reachable; uploads will fail:", error.message))
+    // PageBot: keep copies of customer files (copy missed ones, delete ones past the keep period), and
+    // sweep what deleted shops left behind, hourly
+    .finally(() => {
+      startMediaJobs();
+      startShopSweep();
+    });
 }

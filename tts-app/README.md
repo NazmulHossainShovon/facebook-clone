@@ -16,6 +16,20 @@ written (`splitParagraphs` in `lib/split.ts`). Blank lines are skipped, and
 there's no character limit. A card's "Split in two" button can still cut one
 voice in half, at a sentence end or comma.
 
+## Finding your way with many voices
+
+A long script makes 100+ voices, so the page is built for jumping, not scrolling
+(since 2027-01-01, `app/reel/VoiceList.tsx`):
+
+- The top bar has shortcuts: Script, Prompts, Thumbnail, Voices, Video.
+- Voices are short rows (number, image, first words, play / make button), 20 per
+  page (`PAGE_SIZE`). Tap a row to open its editor; one is open at a time, and
+  Previous / Next inside it moves on, across pages too.
+- Number buttons (1–20, 21–40, …) jump straight to that part.
+- Filters show only voices with no voice, no image, or a failed voice. The open
+  card stays in the list until the filter or search changes.
+- The search box finds a voice by its number (12 or ১২) or by words in its text.
+
 ## Video shape
 
 Under the script she picks **Vertical** (9:16, 1080x1920 for Reels, Shorts and
@@ -247,12 +261,18 @@ then `DESCRIPTION:` running to the end; `parseThumbnailAnswer`).
 The voice comes from Google Gemini-TTS. It is **fixed in code** (`lib/voice.ts`)
 and has no setting on either page: to change it, edit that file.
 
+- **Accent (2027-01-01):** the language code `bn-bd` alone still sounded like
+  Kolkata, so `VOICE_PROMPT` now asks for standard Bangladeshi Bangla as on Dhaka
+  TV news, says "not Kolkata", and names the sounds that differ (s / sh, z in
+  Arabic names, light nasal vowels, flatter intonation). The fallback prompt asks
+  for it too. Confirmed by ear on 2027-01-01 (out of six
+  samples). Gemini 3.8 TTS is not available through the Cloud Text-to-Speech API
+  this app uses.
 - Voice `Charon`, model `gemini-3.1-flash-tts-preview`, language `bn-bd`,
   normal speed and pitch. `/api/synthesize` always uses these and ignores any
   voice, prompt, model, language, pitch or speed a page sends.
-- `VOICE_PROMPT`: a neutral, factual history-documentary narrator (BBC /
-  National Geographic style): deep, solid, projected baritone, calm and
-  matter-of-fact, steady energy to the last word of every sentence, no
+- `VOICE_PROMPT`, besides the accent: a neutral documentary narrator with a
+  deep, solid, projected baritone, calm and matter-of-fact, steady energy to the last word of every sentence, no
   whispering or breathy endings. Chosen by ear in Dec 2026 after comparing
   about a dozen male voices and several prompts.
 - What testing showed: a long "audio profile / scene / director's notes"
@@ -262,6 +282,12 @@ and has no setting on either page: to change it, edit that file.
   "neutral, report the events" keeps the emotion down.
 - If Google still refuses a paragraph, `/api/synthesize` tries once more with
   the same prompt, then once with `FALLBACK_VOICE_PROMPT`.
+- **Background hiss:** some Gemini takes come back with a faint noise (about -55
+  to -70 dB) in the pauses, others with silent pauses. The video build does not
+  add any. `/api/synthesize` now fades the pauses to true silence before making
+  the MP3 (`silencePauses` in `lib/clean-voice.ts`), so previews and videos are
+  both clean; speech is not changed. Voices made before this need "Redo voice".
+  The "MP3 (Native Direct Encoding)" choice on the single-voice page skips it.
 - Each card is a separate take, so tone can differ a little between cards;
   "Redo voice" on that card gives a new take.
 - Before the text goes to Google, `speakable` writes out the honorifics a

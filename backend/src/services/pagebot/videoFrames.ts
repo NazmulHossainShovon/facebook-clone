@@ -1,4 +1,4 @@
-import axios from "axios";
+import { safeGet } from "./safeFetch";
 import { spawn } from "child_process";
 import crypto from "crypto";
 import { createWriteStream, promises as fs } from "fs";
@@ -6,6 +6,7 @@ import os from "os";
 import path from "path";
 import sharp from "sharp";
 import { Transform } from "stream";
+import { mapLimit } from "./catalogSheets";
 import { pipeline } from "stream/promises";
 
 /**
@@ -148,10 +149,38 @@ async function inTempDir<T>(job: (dir: string) => Promise<T>): Promise<T> {
   }
 }
 
-async function framesFromFile(input: string, dir: string): Promise<Buffer[]> {
+/**
+ * Videos processed at once, across the whole server. Each one is an ffmpeg process plus up to 120
+ * frames in memory; a playground request can hold many videos and chats run in parallel, so
+ * without a limit a burst could start hundreds (G14). The rest wait their turn.
+ */
+export const MAX_VIDEO_JOBS = 2;
+let runningVideoJobs = 0;
+const videoQueue: (() => void)[] = [];
+async function oneVideoAtATime<T>(job: () => Promise<T>): Promise<T> {
+  // A finished job hands its place straight to the next one waiting, so the count never goes over
+  if (runningVideoJobs >= MAX_VIDEO_JOBS) await new Promise<void>((resolve) => videoQueue.push(resolve));
+  else runningVideoJobs++;
+  try {
+    return await job();
+  } finally {
+    const next = videoQueue.shift();
+    if (next) next();
+    else runningVideoJobs--;
+  }
+}
+
+function framesFromFile(input: string, dir: string): Promise<Buffer[]> {
+  return oneVideoAtATime(() => readFrames(input, dir));
+}
+
+async function readFrames(input: string, dir: string): Promise<Buffer[]> {
   await runFfmpeg([
     "-hide_banner",
     "-loglevel", "error",
+    // Only the local file: a "video" that is really a playlist (HLS) pointing at http:// addresses
+    // inside our network would otherwise be fetched by ffmpeg, around every download check (G14)
+    "-protocol_whitelist", "file",
     "-i", input,
     "-t", String(MAX_SAMPLES / SAMPLES_PER_SECOND),
     "-vf", `fps=${SAMPLES_PER_SECOND},scale='min(${FRAME_WIDTH},iw)':-2`,
@@ -161,7 +190,8 @@ async function framesFromFile(input: string, dir: string): Promise<Buffer[]> {
   ]);
   const files = (await fs.readdir(dir)).filter((f) => f.startsWith("frame")).sort();
   const buffers = await Promise.all(files.map((f) => fs.readFile(path.join(dir, f))));
-  const infos = await Promise.all(buffers.map(analyse));
+  // Up to 120 frames: analysed a few at a time so a long video doesn't spike memory and CPU
+  const infos = await mapLimit(buffers, 8, analyse);
   return pickKeyFrames(infos).map((i) => buffers[i]);
 }
 
@@ -183,7 +213,7 @@ export function hasFfmpeg(): Promise<boolean> {
 
 /** Streams the file to disk, stopping once it passes maxBytes. */
 async function download(url: string, file: string, maxBytes: number): Promise<void> {
-  const res = await axios.get(url, {
+  const res = await safeGet(url, {
     responseType: "stream",
     timeout: DOWNLOAD_TIMEOUT_MS,
     headers: { "User-Agent": "PageBot/1.0 (shop assistant; fetches customer media and product photos)" },
@@ -206,8 +236,8 @@ async function download(url: string, file: string, maxBytes: number): Promise<vo
  * Key frames of a video at a URL (a customer's Messenger video). Null when ffmpeg is missing, the
  * video is bigger than maxBytes or can't be read: then the caller may send the video whole.
  */
-export async function videoUrlToFrames(url: string, maxBytes = MAX_VIDEO_BYTES): Promise<Media[] | null> {
-  const cached = cache.get(url);
+export async function videoUrlToFrames(url: string, maxBytes = MAX_VIDEO_BYTES, cacheKey = url): Promise<Media[] | null> {
+  const cached = cache.get(cacheKey);
   if (cached) return cached;
   if (!(await hasFfmpeg())) return null;
   try {
@@ -217,7 +247,7 @@ export async function videoUrlToFrames(url: string, maxBytes = MAX_VIDEO_BYTES):
       return framesFromFile(input, dir);
     });
     if (!frames.length) return null;
-    return remember(url, frames);
+    return remember(cacheKey, frames);
   } catch (error: any) {
     console.warn(`[pagebot] could not take frames from a video: ${error?.message}`);
     return null;

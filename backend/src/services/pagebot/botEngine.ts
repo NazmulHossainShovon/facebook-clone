@@ -1,7 +1,10 @@
+import crypto from "crypto";
 import mongoose from "mongoose";
 import { IPagebotShop, PagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
 import { PagebotOrder, IPagebotOrder } from "../../models/pagebotOrderModel";
+import { unchosenOption } from "./variantCheck";
+import { PagebotWebhookEvent } from "../../models/pagebotWebhookEventModel";
 import {
   IPagebotAttachment,
   IPagebotConversation,
@@ -9,7 +12,8 @@ import {
   PagebotConversation,
   PagebotMessage,
 } from "../../models/pagebotConversationModel";
-import { AiOrder, AiResult, ChatTurn, fetchMedia, generateReply, MAX_MEDIA_BYTES } from "./aiResponder";
+import { AiOrder, AiResult, ChatTurn, customerText, fetchMedia, generateReply, MAX_MEDIA_BYTES } from "./aiResponder";
+import { queueMediaCopy, storedUrl } from "./mediaStore";
 import { videoUrlToFrames, VIDEO_FRAMES_NOTE } from "./videoFrames";
 import {
   applyOrderEdit,
@@ -22,15 +26,20 @@ import {
   orderSummary,
   reviewMessage,
   sameOrder,
+  withReviewDetails,
 } from "./orderService";
-import { decryptToken } from "./tokenCrypto";
+import { tryDecryptToken, UNREADABLE_TOKEN_MESSAGE } from "./tokenCrypto";
 import { getCustomerName, getPostPicture, isDeadTokenError, sendText, sendTyping } from "./metaGraph";
 
-const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
+export const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 /** Sent (once) when the AI can't answer at all, e.g. the Gemini quota ran out. */
 export const AI_DOWN_REPLY =
   "দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 /** Sent when the customer says "confirm" but no order review is waiting (the AI must not claim an order). */
+/** Said before the summary when the customer confirms an order that was already placed. */
+export const ALREADY_PLACED = "জি, আপনার অর্ডারটি আগেই নেওয়া হয়েছে, নতুন করে কিছু করতে হবে না।";
+/** How long after placing an order a repeated "confirm" is taken to mean that order. */
+const ALREADY_PLACED_MS = 24 * 60 * 60 * 1000;
 export const NOTHING_TO_CONFIRM =
   "দুঃখিত, অর্ডারটা এখনো নেওয়া হয়নি। প্রোডাক্ট, সাইজ/কালার, আপনার নাম, ফোন নম্বর আর পুরো ঠিকানা আরেকবার লিখে দিন।";
 
@@ -73,6 +82,57 @@ export function claimsCancelled(text: string): boolean {
   return CANCELLED_CLAIM.test(normalizeBangla(text));
 }
 
+/** "The order is placed / received": only code places orders. */
+const PLACED_CLAIM = new RegExp(
+  normalizeBangla(
+    String.raw`অর্ডার\S*\s*(নেওয়া|নেয়া|গ্রহণ|প্লেস|রিসিভ)\s*(করা\s*)?(হয়েছে|হয়ে গেছে|হলো|করেছি)|\border\s+(has\s+been\s+|is\s+|was\s+)?(placed|received)\b`
+  ),
+  "i"
+);
+/** "The order is changed / updated": only code changes orders. */
+const CHANGED_CLAIM = new RegExp(
+  normalizeBangla(
+    String.raw`(পরিবর্তন|আপডেট|চেঞ্জ)\s*(করা\s*)?(হয়েছে|হয়ে গেছে|হলো|করে দিয়েছি|করে দেওয়া হয়েছে|করেছি)|\b(changed|updated)\b`
+  ),
+  "i"
+);
+
+/**
+ * The AI's text on an ordinary turn (no order placed or changed by code) must not claim one was.
+ * While a review waits, any "placed / confirmed / changed" sentence is false: it is removed and the
+ * customer is told to confirm. Otherwise "confirmed" is only true once the shop confirmed an order,
+ * and "placed" only if this chat has an active order from the last day.
+ */
+export function withoutFalseClaims(reply: string, reviewWaiting: boolean, placed: IPagebotOrder[]): string[] {
+  if (reviewWaiting) {
+    let text = reply;
+    for (const pattern of [CONFIRMED_CLAIM, PLACED_CLAIM, CHANGED_CLAIM]) text = dropSentences(text, pattern);
+    if (text === normalizeBangla(reply).trim()) return reply ? [reply] : [];
+    return text ? [text, NOT_PLACED_YET] : [NOT_PLACED_YET];
+  }
+  const active = placed.filter((o) => !["cancelled", "returned"].includes(o.status));
+  const shopConfirmed = active.some((o) => o.status !== "pending");
+  const recent = active.some((o) => Date.now() - o.createdAt.getTime() < ALREADY_PLACED_MS);
+  let text = normalizeBangla(reply).trim();
+  let fixed: string | null = null;
+  let changed = false;
+  if (!recent && PLACED_CLAIM.test(text)) {
+    text = dropSentences(text, PLACED_CLAIM);
+    fixed = NOTHING_TO_CONFIRM;
+    changed = true;
+  }
+  if (!shopConfirmed && CONFIRMED_CLAIM.test(text)) {
+    text = dropSentences(text, CONFIRMED_CLAIM);
+    // With an order waiting, say where it stands. Without one, a leftover sentence such as
+    // "once confirmed we ship" was just general talk: only an emptied reply needs a fixed one.
+    if (!fixed && recent) fixed = NOT_CONFIRMED_YET;
+    if (!fixed && !text) fixed = NOTHING_TO_CONFIRM;
+    changed = true;
+  }
+  if (!changed) return reply ? [reply] : [];
+  return [text, fixed].filter((m): m is string => Boolean(m));
+}
+
 function dropSentences(text: string, pattern: RegExp): string {
   return normalizeBangla(text)
     .split(/(?<=[।!?])\s*|(?<=\.)\s+/)
@@ -97,6 +157,13 @@ export const NO_ORDER_TO_CANCEL =
   "এই চ্যাটে আপনার কোনো অর্ডার পাচ্ছি না। অন্য কোথাও অর্ডার করে থাকলে অর্ডার নং দিন, আমাদের টিম দেখে নেবে।";
 /** Sent when the customer drops the order they were reviewing (nothing was placed yet). */
 export const REVIEW_DROPPED = "ঠিক আছে, অর্ডারটি করা হয়নি। আর কিছু লাগলে জানাবেন।";
+/** Sent when the customer says "cancel" while reviewing a change to a placed order. */
+export const CHANGE_DROPPED = "ঠিক আছে, পরিবর্তনটি বাদ দেওয়া হলো।";
+/** Added when the AI claimed an order was placed, confirmed or changed while its review still waits. */
+export const NOT_PLACED_YET =
+  "📋 অর্ডারটি এখনো করা হয়নি। উপরের তথ্য সব ঠিক থাকলে \"কনফার্ম\" লিখুন, কিছু বদলাতে চাইলে আবার লিখে দিন।";
+/** Added when the AI claimed an order was confirmed while the shop has not confirmed it yet. */
+export const NOT_CONFIRMED_YET = "আপনার অর্ডারটি নেওয়া হয়েছে, শপ থেকে চেক করে কনফার্ম করা হবে।";
 const STATUS_BN: Record<string, string> = { confirmed: "কনফার্ম", shipped: "শিপ", delivered: "ডেলিভারি", returned: "ফেরত" };
 
 export type TurnResult = {
@@ -124,7 +191,53 @@ export type TurnResult = {
  * real order, and decide what to send.
  * Used by both the Messenger webhook and the dashboard playground, so they behave the same.
  */
-export async function runAiTurn(
+type TurnOptions = {
+  conversationId?: mongoose.Types.ObjectId;
+  source: "messenger" | "playground";
+  pendingOrder?: AiOrder | null;
+  pendingCancel?: string | null;
+  orderIds?: string[];
+  offTopicStrikes?: number;
+};
+
+/** A 📋 review older than this no longer counts: a later "ok" must not place an order from days ago. */
+export const REVIEW_TTL_MS = 24 * 60 * 60 * 1000;
+/** False for a review that expired. Reviews saved before reviewedAt existed still count. */
+export function reviewStillValid(review: AiOrder | null | undefined): review is AiOrder {
+  if (!review) return false;
+  if (!review.reviewedAt) return true;
+  const at = Date.parse(review.reviewedAt);
+  return !Number.isFinite(at) || Date.now() - at < REVIEW_TTL_MS;
+}
+/** What is remembered after showing a review: the draft, the total shown, an id to claim it by, and when. */
+const remembered = (draft: AiOrder, total: number): AiOrder => ({
+  ...draft,
+  reviewedTotal: total,
+  reviewId: crypto.randomUUID(),
+  reviewedAt: new Date().toISOString(),
+});
+/** Sent when the AI twice gave no answer at all: the shop takes over instead of leaving the customer in silence. */
+export const NO_ANSWER_REASON = "the AI gave no answer";
+
+/**
+ * One bot turn. Around the actual work: an expired review is forgotten first; if the AI gave no
+ * answer at all it is asked once more, then the chat goes to the shop; and a handoff drops the
+ * review, because the owner may agree on something different with the customer.
+ */
+export async function runAiTurn(shop: IPagebotShop, history: ChatTurn[], opts: TurnOptions): Promise<TurnResult> {
+  const fresh = { ...opts, pendingOrder: reviewStillValid(opts.pendingOrder) ? opts.pendingOrder : null };
+  let result = await runAiTurnOnce(shop, history, fresh);
+  if (!result.messages.length && !result.botStopped) result = await runAiTurnOnce(shop, history, fresh);
+  if (!result.messages.length && !result.botStopped) {
+    result.handoff = true;
+    result.handoffReason = NO_ANSWER_REASON;
+    result.messages.push(HANDOFF_FALLBACK);
+  }
+  if (result.handoff) result.pendingOrder = null;
+  return result;
+}
+
+async function runAiTurnOnce(
   shop: IPagebotShop,
   history: ChatTurn[],
   opts: {
@@ -149,6 +262,17 @@ export async function runAiTurn(
   const products = await PagebotProduct.find({ shopId: shop._id, active: true }).sort({ name: 1 }).limit(300);
   // This customer's own orders: the only ones the bot may talk about or cancel
   const placed = await PagebotOrder.find(customerOrders(shop, opts)).sort({ createdAt: -1 }).limit(10);
+  // Products the customer's pending orders hold but the catalog no longer lists (turned off since):
+  // the AI needs their ids to change such an order (e.g. only the address)
+  const listed = new Set(products.map((p) => String(p._id)));
+  const heldIds = placed
+    .slice(0, 5)
+    .filter((o) => o.status === "pending")
+    .flatMap((o) => o.items.map((i) => String(i.productId)))
+    .filter((id) => !listed.has(id));
+  const retired = heldIds.length
+    ? await PagebotProduct.find({ _id: { $in: [...new Set(heldIds)] }, shopId: shop._id }).sort({ name: 1 })
+    : [];
 
   const ai = await generateReply(
     shop,
@@ -169,7 +293,8 @@ export async function runAiTurn(
               items: o.items.map((i) => ({ productId: String(i.productId), size: i.size, color: i.color, quantity: i.quantity })),
             }
           : undefined,
-    }))
+    })),
+    retired
   );
   if (ai.orderDraft) {
     const code = cleanCode(ai.orderDraft.replacesOrder);
@@ -203,6 +328,8 @@ export async function runAiTurn(
     return result;
   }
 
+  // A detail the AI left blank while a review waits is the review's, not a change
+  if (ai.orderDraft && opts.pendingOrder) ai.orderDraft = withReviewDetails(ai.orderDraft, opts.pendingOrder);
   // The AI often repeats the reviewed details along with the confirmation: that still counts as a confirm
   const changedDraft = ai.orderDraft && !(opts.pendingOrder && sameOrder(ai.orderDraft, opts.pendingOrder));
   const askedToCancel = opts.pendingCancel ? placed.find((o) => String(o._id) === String(opts.pendingCancel)) : undefined;
@@ -225,11 +352,17 @@ export async function runAiTurn(
     // The price or delivery charge changed since the review: a fresh review was sent instead
   } else if (ai.confirmsOrder && opts.pendingOrder?.replacesOrder && !changedDraft) {
     // The customer confirmed a change to a placed order: code applies exactly what was reviewed
-    await confirmEdit(shop, opts.pendingOrder, placed, result);
+    if (await claimReview(opts, opts.pendingOrder)) await confirmEdit(shop, opts.pendingOrder, placed, result);
+    else await alreadyPlaced(shop, opts, result);
   } else if (ai.confirmsOrder && opts.pendingOrder && !changedDraft) {
     // Place exactly what the customer reviewed, not whatever the AI would retype now
     if (tooManyPending(placed, result)) {
       result.pendingOrder = null;
+      return result;
+    }
+    if (!(await claimReview(opts, opts.pendingOrder))) {
+      // Another server placed this reviewed order a moment ago: show that order instead of a second one
+      await alreadyPlaced(shop, opts, result);
       return result;
     }
     const outcome = await createOrderFromAi(shop, opts.pendingOrder, opts);
@@ -245,28 +378,51 @@ export async function runAiTurn(
       // The AI's own text probably says "order placed": don't send it
       result.messages.push(`দুঃখিত, অর্ডারটা এখনো করা যায়নি: ${outcome.reason}।`);
     }
+  } else if (ai.handoff && ai.orderDraft && changedDraft) {
+    // The AI had the order but also needs the shop (e.g. "will it arrive by Friday?" with no delivery
+    // days in the business info). The chat goes to the owner and the review is dropped, so a 📋 asking
+    // for "কনফার্ম" would get silence. Answer and hand over; the details stay in the chat for the owner.
+    result.messages.push(...withoutFalseClaims(ai.reply, false, placed));
   } else if (ai.orderDraft?.replacesOrder && changedDraft) {
-    await reviewEdit(shop, ai.orderDraft, placed, result);
+    await reviewEdit(shop, ai.orderDraft, placed, result, history);
   } else if (ai.orderDraft && changedDraft && tooManyPending(placed, result)) {
     // A new order while this chat already has the maximum waiting: the shop looks first
     result.pendingOrder = null;
   } else if (ai.orderDraft && changedDraft) {
     // All details collected: show them back from our own data and ask the customer to confirm.
     // The AI's text is dropped so it can't contradict the review.
-    const checked = await checkOrder(shop, ai.orderDraft);
-    if (checked.ok) {
-      result.messages.push(reviewMessage(checked.order));
-      result.pendingOrder = { ...ai.orderDraft, reviewedTotal: checked.order.total };
-    } else {
-      // The customer was changing something: the old review no longer stands
+    const unchosen = await unchosenOption(shop._id, ai.orderDraft, history);
+    if (unchosen) {
+      // The AI chose a color or size the customer never named: ask instead of reviewing
       result.pendingOrder = null;
-      result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+      result.messages.push(unchosen);
+    } else {
+      const checked = await checkOrder(shop, ai.orderDraft);
+      if (checked.ok) {
+        result.messages.push(reviewMessage(checked.order));
+        result.pendingOrder = remembered(ai.orderDraft, checked.order.total);
+      } else if (checked.bulk) {
+        // More pieces than the shop's limit: a bulk order, or someone holding the stock. The shop decides.
+        result.pendingOrder = null;
+        handOff(result, `${checked.reason}।`, `bulk order: ${checked.reason}`);
+      } else {
+        // The customer was changing something: the old review no longer stands
+        result.pendingOrder = null;
+        result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+      }
     }
   } else if (ai.confirmsOrder && !opts.pendingOrder) {
+    // Nothing waits for confirmation. If this chat placed an order lately the customer means that one
+    // ("confirm hoise?", a second "confirm", or they never got the confirmation): show it again.
+    const recent = placed.find(
+      (o) => !["cancelled", "returned"].includes(o.status) && Date.now() - o.createdAt.getTime() < ALREADY_PLACED_MS
+    );
+    if (recent) result.messages.push(`${ALREADY_PLACED}\n\n${orderSummary(recent)}`);
     // Nothing was reviewed (lost, never shown, or failed its checks): never let the AI say "order placed"
-    result.messages.push(NOTHING_TO_CONFIRM);
+    else result.messages.push(NOTHING_TO_CONFIRM);
   } else if (ai.reply) {
-    result.messages.push(ai.reply);
+    // Nothing was placed or changed by code this turn: the AI must not say otherwise
+    result.messages.push(...withoutFalseClaims(ai.reply, Boolean(result.pendingOrder), placed));
   }
 
   if (result.handoff && !result.messages.length) result.messages.push(HANDOFF_FALLBACK);
@@ -313,17 +469,24 @@ function editTarget(code: string, placed: IPagebotOrder[], result: TurnResult): 
 }
 
 /** The customer asked to change a placed order: show the new version for review. */
-async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
+async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOrder[], result: TurnResult, history: ChatTurn[]) {
   result.pendingOrder = null;
   const target = editTarget(draft.replacesOrder!, placed, result);
   if (!target) return;
-  const checked = await checkOrder(shop, draft, target.items);
+  // A new color or size the customer never named: ask instead of reviewing
+  const unchosen = await unchosenOption(shop._id, draft, history, target.items);
+  if (unchosen) {
+    result.messages.push(unchosen);
+    return;
+  }
+  const checked = await checkOrder(shop, draft, target);
   if (!checked.ok) {
-    result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+    if (checked.bulk) handOff(result, `${checked.reason}।`, `bulk order: ${checked.reason}`);
+    else result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
     return;
   }
   result.messages.push(reviewMessage(checked.order, target.code));
-  result.pendingOrder = { ...draft, reviewedTotal: checked.order.total };
+  result.pendingOrder = remembered(draft, checked.order.total);
 }
 
 /**
@@ -334,11 +497,32 @@ async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOr
 async function priceChanged(shop: IPagebotShop, reviewed: AiOrder, placed: IPagebotOrder[], result: TurnResult) {
   if (reviewed.reviewedTotal === undefined) return false; // remembered before this check existed
   const editing = reviewed.replacesOrder ? placed.find((o) => o.code === reviewed.replacesOrder) : undefined;
-  const checked = await checkOrder(shop, reviewed, editing?.items ?? []);
+  const checked = await checkOrder(shop, reviewed, editing);
   if (!checked.ok || checked.order.total === reviewed.reviewedTotal) return false;
   result.messages.push(reviewMessage(checked.order, editing?.code, reviewed.reviewedTotal));
-  result.pendingOrder = { ...reviewed, reviewedTotal: checked.order.total };
+  result.pendingOrder = remembered(reviewed, checked.order.total);
   return true;
+}
+
+/**
+ * Takes the review off the conversation in one database step, so that only one turn places it
+ * (with two servers, "confirm" and "ok thanks" can be answered at the same moment). True when this
+ * turn got it. Playground reviews (no conversation) and reviews from before ids existed always pass.
+ */
+async function claimReview(opts: { conversationId?: mongoose.Types.ObjectId }, review: AiOrder): Promise<boolean> {
+  if (!opts.conversationId || !review.reviewId) return true;
+  const claimed = await PagebotConversation.updateOne(
+    { _id: opts.conversationId, "pendingOrder.reviewId": review.reviewId },
+    { $set: { pendingOrder: null } }
+  );
+  return claimed.modifiedCount === 1;
+}
+
+/** The reviewed order was already placed by another turn: show the chat's latest order again. */
+async function alreadyPlaced(shop: IPagebotShop, opts: TurnOptions, result: TurnResult) {
+  result.pendingOrder = null;
+  const latest = await PagebotOrder.findOne(customerOrders(shop, opts)).sort({ updatedAt: -1 });
+  result.messages.push(latest ? `${ALREADY_PLACED}\n\n${orderSummary(latest)}` : NOTHING_TO_CONFIRM);
 }
 
 /** The customer confirmed the reviewed change: apply it if the order is still pending. */
@@ -374,12 +558,20 @@ function startCancel(
   opts: { pendingOrder?: AiOrder | null },
   result: TurnResult
 ) {
-  const code = (ai.cancelOrderCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-  if (opts.pendingOrder && !code) {
-    // They were still reviewing: nothing was placed, so there is nothing to cancel
+  let code = (ai.cancelOrderCode || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  const changing = cleanCode(opts.pendingOrder?.replacesOrder);
+  if (opts.pendingOrder && !code && !changing) {
+    // They were still reviewing a new order: nothing was placed, so there is nothing to cancel
     result.pendingOrder = null;
     result.messages.push(REVIEW_DROPPED);
     return;
+  }
+  if (changing && (!code || code === changing)) {
+    // They were reviewing a change to a placed order: drop the change, then ask about cancelling
+    // that order itself (a "no" keeps it as it was). Never say "nothing was placed" here.
+    result.pendingOrder = null;
+    result.messages.push(CHANGE_DROPPED);
+    code = changing;
   }
 
   let target: IPagebotOrder | undefined;
@@ -458,6 +650,8 @@ export type FbMessagingEvent = {
   postback?: { title?: string; payload?: string; mid?: string; referral?: FbReferral };
   /** messaging_referrals: the customer opened an existing chat from an ad or an m.me link, without typing. */
   referral?: FbReferral;
+  /** message_edits: the customer changed the text of a message they sent (Messenger allows 5 edits). */
+  message_edit?: { mid: string; text?: string; num_edit?: number };
 };
 /** Where the customer opened the chat from: a click-to-Messenger ad (source ADS) or an m.me link (SHORTLINK, with ref). */
 export type FbReferral = {
@@ -516,21 +710,152 @@ function answerWhenQuiet(pageId: string, psid: string, key: string): Promise<voi
   });
 }
 
-/** Resolves once the message is saved and, if the bot answers it, once that answer is sent. */
-export async function enqueueMessagingEvent(pageId: string, event: FbMessagingEvent): Promise<void> {
+/**
+ * Resolves once the message is saved and, if the bot answers it, once that answer is sent.
+ *
+ * A customer's message is saved at once, in a queue of its own: Facebook was already told "received"
+ * and never sends it again, so it must not wait in memory behind an AI answer that can take minutes
+ * (a restart then would lose it). Echoes of Page messages stay in the answering queue, so the echo
+ * of the bot's own reply is seen after the bot saved that reply.
+ */
+export async function enqueueMessagingEvent(pageId: string, event: FbMessagingEvent, storedId?: string): Promise<void> {
   const echo = Boolean(event.message?.is_echo);
   const psid = echo ? event.recipient.id : event.sender.id;
   const key = `${pageId}:${psid}`;
-  const shouldAnswer = await inChain(key, () => saveMessagingEvent(pageId, psid, event));
+  // An echo another app sent (the owner typing in Business Suite or the Page's phone app) is saved at
+  // once too: waiting behind a bot turn meant the bot didn't see the owner step in and answered anyway.
+  // Only echoes that may be our own reply wait in the answering queue (FB_APP_ID tells them apart).
+  const ownReplyEcho = echo && (!process.env.FB_APP_ID?.trim() || sentByUs(event.message?.app_id));
+  const shouldAnswer = await inChain(ownReplyEcho ? key : `save:${key}`, () =>
+    event.message_edit ? saveMessageEdit(pageId, psid, event.message_edit) : saveMessagingEvent(pageId, psid, event)
+  );
+  // Saved (undefined means saving failed: the record stays and is replayed later)
+  if (storedId && shouldAnswer !== undefined) {
+    await PagebotWebhookEvent.deleteOne({ _id: storedId }).catch((error) => console.error("[pagebot] could not clear a received event:", error?.message));
+  }
   if (shouldAnswer) await answerWhenQuiet(pageId, psid, key);
+}
+
+/** Events the webhook handles: messages (and echoes), button taps, ad/link referrals, edits. */
+export const handledEvent = (event: FbMessagingEvent) => Boolean(event.message || event.postback || event.referral || event.message_edit);
+
+/**
+ * Writes the events of one webhook call to the database before Facebook is told "received" (one
+ * insert, so the answer stays quick). Returns their record ids, in order. Throws if the database is
+ * down: then the webhook answers an error and Facebook sends the events again.
+ */
+export async function recordWebhookEvents(events: { pageId: string; event: FbMessagingEvent }[]): Promise<string[]> {
+  if (!events.length) return [];
+  const docs = await PagebotWebhookEvent.insertMany(events.map((e) => ({ pageId: e.pageId, event: e.event })));
+  return docs.map((d) => String(d._id));
+}
+
+/** A received event not saved after this long was probably lost by a restart (normal saving takes well under a second). */
+export const REPLAY_AFTER_MS = 2 * 60 * 1000;
+
+/**
+ * Saves (and answers) events that were received but never saved, e.g. the server restarted in
+ * between. Run at startup and every few minutes, on every server: each record is claimed first, and
+ * saving an event twice is harmless (a message already saved is recognised by its Facebook id).
+ * Returns how many events were replayed.
+ */
+export async function replayWebhookEvents(olderThanMs = REPLAY_AFTER_MS): Promise<number> {
+  const before = new Date(Date.now() - olderThanMs);
+  const waiting = await PagebotWebhookEvent.find({ createdAt: { $lte: before } }).sort({ createdAt: 1, _id: 1 }).select("_id").limit(500);
+  let replayed = 0;
+  for (const { _id } of waiting) {
+    const record = await PagebotWebhookEvent.findOneAndUpdate(
+      { _id, $or: [{ claimedUntil: null }, { claimedUntil: { $lte: new Date() } }] },
+      { claimedUntil: new Date(Date.now() + REPLAY_AFTER_MS) },
+      { new: true }
+    );
+    if (!record) continue;
+    // Not awaited one by one: each customer's events still run in order through their queue
+    enqueueMessagingEvent(record.pageId, record.event as unknown as FbMessagingEvent, String(record._id)).catch((error) =>
+      console.error("[pagebot] replaying a received event failed:", error?.message)
+    );
+    replayed++;
+  }
+  return replayed;
+}
+
+/** An edit to a message the bot already answered is answered only this soon after the message. */
+export const EDIT_ANSWER_WINDOW_MS = 2 * 60 * 60 * 1000;
+const EDIT_QUOTE = 300;
+const quote = (text: string) => (text.length > EDIT_QUOTE ? `${text.slice(0, EDIT_QUOTE)}…` : text);
+const EDITED_NOTE = "[edited an earlier message:";
+/** Message texts the bot itself saved for a customer message (an edit, something it can't open). */
+const isSavedNote = (text: string) =>
+  text === "[sticker]" || text.startsWith(EDITED_NOTE) || /^\[customer sent an? [^\]]* that the bot cannot open\]$/.test(text);
+
+/**
+ * The customer edited a message (Facebook sends only the new text; there is no event for unsending).
+ * The saved message gets the new text and keeps the first one. If the bot hasn't answered it yet,
+ * its answer simply uses the new text. If it already answered (within EDIT_ANSWER_WINDOW_MS), a
+ * note "[edited an earlier message: was "L", now "XL"]" is added for the bot to answer, so a
+ * changed size or address reaches the order. Returns whether the bot should answer.
+ */
+async function saveMessageEdit(pageId: string, psid: string, edit: NonNullable<FbMessagingEvent["message_edit"]>): Promise<boolean> {
+  const shop = await PagebotShop.findOne({ fbPageId: pageId });
+  if (!shop || !edit?.mid || tokenDeadTooLong(shop)) return false;
+  const original = await PagebotMessage.findOne({ shopId: shop._id, mid: edit.mid });
+  if (!original || original.role !== "customer") return false; // unknown, or an edit of a Page message
+  const newText = (edit.text || "").trim();
+  // A retry of the same edit
+  if (newText === original.text || (edit.num_edit !== undefined && (original.editCount ?? 0) >= edit.num_edit)) return false;
+
+  const previous = original.text;
+  await PagebotMessage.updateOne(
+    { _id: original._id },
+    {
+      text: newText,
+      editedAt: new Date(),
+      ...(edit.num_edit !== undefined ? { editCount: edit.num_edit } : {}),
+      ...(original.originalText === undefined ? { originalText: previous } : {}),
+    }
+  );
+  const conversation = await PagebotConversation.findById(original.conversationId);
+  if (!conversation) return false;
+  const canAnswer = Boolean(shop.botEnabled && !conversation.botPaused && !shop.fbTokenError);
+
+  // Not answered yet (e.g. the bot is still waiting for more messages): the answer reads the new text
+  const answered = await PagebotMessage.exists({
+    conversationId: conversation._id,
+    role: { $in: ["bot", "owner"] },
+    text: { $ne: "" },
+    createdAt: { $gt: original.createdAt },
+  });
+  // ...unless the bot is answering right now: it may have read the old text already, and the edited
+  // message is older than that answer, so nothing would answer the edit. A note (below) gets it answered.
+  const answering = Boolean(conversation.answeringUntil && conversation.answeringUntil.getTime() > Date.now());
+  if (!answered && !answering) return canAnswer;
+  if (Date.now() - original.createdAt.getTime() > EDIT_ANSWER_WINDOW_MS) return false;
+
+  await PagebotMessage.create({
+    shopId: shop._id,
+    conversationId: conversation._id,
+    role: "customer",
+    text: `${EDITED_NOTE} was "${customerText(quote(previous))}", now "${customerText(quote(newText))}"]`,
+    editOf: original._id,
+  });
+  await PagebotConversation.updateOne(
+    { _id: conversation._id },
+    { lastMessageAt: new Date(), lastMessagePreview: `✏️ edited: ${newText}`.slice(0, 120) }
+  );
+  return canAnswer;
 }
 
 async function getOrCreateConversation(shop: IPagebotShop, psid: string, token: string) {
   let conversation = await PagebotConversation.findOne({ shopId: shop._id, psid });
+  if (conversation && !conversation.pageId && shop.fbPageId) {
+    // A chat saved before pageId existed: its new message came in on the shop's Page, so it is that Page's
+    await PagebotConversation.updateOne({ _id: conversation._id }, { pageId: shop.fbPageId });
+    conversation.pageId = shop.fbPageId;
+  }
   if (!conversation) {
     const customerName = await getCustomerName(psid, token);
     try {
-      conversation = await PagebotConversation.create({ shopId: shop._id, psid, customerName });
+      conversation = await PagebotConversation.create({ shopId: shop._id, psid, customerName, pageId: shop.fbPageId });
     } catch (error: any) {
       if (error?.code !== 11000) throw error;
       conversation = await PagebotConversation.findOne({ shopId: shop._id, psid });
@@ -595,7 +920,17 @@ function ownerTookOver(conversation: IPagebotConversation) {
   // An off-topic stop or a manual pause from the Inbox button is the owner's call: never resume those by itself
   const manualPause = conversation.botPaused && !conversation.autoResumeAt && !conversation.needsHuman && !conversation.aiFailed;
   const autoResumeAt = ms && !conversation.botStoppedOffTopic && !manualPause ? new Date(Date.now() + ms) : null;
-  return { botPaused: true, autoResumeAt };
+  // The owner may agree on something else (a discount, free delivery): the bot's review no longer stands
+  return { botPaused: true, autoResumeAt, pendingOrder: null, takenOverAt: new Date() };
+}
+
+/**
+ * While a shop's Page token doesn't work, customer messages are still saved, so the owner sees them
+ * after reconnecting. After this long they are not: the Page may be someone else's by now.
+ */
+export const DEAD_TOKEN_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+function tokenDeadTooLong(shop: IPagebotShop): boolean {
+  return Boolean(shop.fbTokenError && shop.fbTokenErrorAt && Date.now() - shop.fbTokenErrorAt.getTime() > DEAD_TOKEN_KEEP_MS);
 }
 
 /** Our Meta app's id (FB_APP_ID): Facebook puts it on the echoes of messages this app sent. */
@@ -608,7 +943,9 @@ function sentByUs(appId: number | string | undefined): boolean {
 async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagingEvent): Promise<boolean> {
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
   if (!shop || !shop.fbPageAccessTokenEnc) return false;
-  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  if (tokenDeadTooLong(shop)) return false;
+  // Unreadable: the message is still saved (the Graph lookups below just come back empty), the bot won't answer
+  const token = (await pageToken(shop)) ?? "";
 
   const msg = event.message;
   const mid = msg?.mid || event.postback?.mid;
@@ -645,10 +982,17 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
     attachments.push(attachment);
   }
 
+  // A location, contact card or other item we can't open: without a note the message would be empty
+  // and the customer would get no answer at all. The bot sees the note and asks for it in writing.
+  if (!text && !attachments.length && msg?.attachments?.length && !msg.is_echo) {
+    const kinds = [...new Set(msg.attachments.map((a) => (a.type || "item").replace(/[^a-z_]/gi, "") || "item"))];
+    text = `[customer sent a ${kinds.join(", ")} that the bot cannot open]`;
+  }
+
   if (msg?.is_echo && sentByUs(msg.app_id)) {
     // Our own message whose id we never got back (Facebook answered too slowly, or a long reply
     // failed halfway). It is the bot's, not an owner reply, so the bot keeps going.
-    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text, attachments, mid });
+    queueMediaCopy(await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text, attachments, mid }));
     return false;
   }
   if (msg?.is_echo) {
@@ -661,7 +1005,9 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
       // Learn which apps send on a shop's behalf (a phone app, another tool, an automation)
       console.log(`[pagebot] Page message from app ${appId} (not ours): treated as an owner reply`);
     }
-    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid, appId });
+    queueMediaCopy(
+      await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text, attachments, mid, appId })
+    );
     await PagebotConversation.updateOne(
       { _id: conversation._id },
       { ...(automated ? {} : ownerTookOver(conversation)), lastMessageAt: new Date(), lastMessagePreview: text || "[attachment]" }
@@ -684,7 +1030,9 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
   if (conversation.pendingReferral) await PagebotConversation.updateOne({ _id: conversation._id }, { pendingReferral: null });
 
   const replyToMid = msg?.reply_to?.mid;
-  await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid, replyToMid });
+  const saved = await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "customer", text, attachments, mid, replyToMid });
+  // Keep our own copy of the files (Facebook's links expire); in the background, so the reply isn't slowed
+  queueMediaCopy(saved);
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     { lastMessageAt: new Date(), lastMessagePreview: text || `[${attachments.map((a) => a.type).join(", ")}]` }
@@ -696,13 +1044,20 @@ async function saveMessagingEvent(pageId: string, psid: string, event: FbMessagi
 
 /** True when the chat's latest message (ignoring the empty extra parts of long replies) is the customer's. */
 async function waitsForReply(conversationId: mongoose.Types.ObjectId): Promise<boolean> {
-  const latest = await PagebotMessage.findOne({
-    conversationId,
-    $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }],
-  })
+  const notEmpty = { $or: [{ text: { $ne: "" } }, { "attachments.0": { $exists: true } }] };
+  const latest = await PagebotMessage.findOne({ conversationId, ...notEmpty })
     .sort({ createdAt: -1, _id: -1 })
     .select("role");
-  return latest?.role === "customer";
+  if (latest?.role === "customer") return true;
+  // A message saved while the bot was still answering earlier ones: the bot's reply came after it
+  // but didn't cover it. It still needs an answer, unless the owner wrote after it.
+  const chat = await PagebotConversation.findById(conversationId).select("answeredUpTo");
+  if (!chat?.answeredUpTo) return false;
+  const missed = await PagebotMessage.findOne({ conversationId, role: "customer", createdAt: { $gt: chat.answeredUpTo }, ...notEmpty })
+    .sort({ createdAt: -1 })
+    .select("createdAt");
+  if (!missed) return false;
+  return !(await PagebotMessage.exists({ conversationId, role: "owner", createdAt: { $gt: missed.createdAt } }));
 }
 
 /**
@@ -712,9 +1067,21 @@ async function waitsForReply(conversationId: mongoose.Types.ObjectId): Promise<b
  */
 export const RESUME_WINDOW_MS = 2 * 60 * 60 * 1000;
 
-/** Answers the chats a restart left unanswered, one at a time. Returns how many were answered. */
-export async function resumeUnansweredChats(): Promise<number> {
+/**
+ * How often chats left unanswered are looked for while running, not only at startup: a turn that
+ * failed outside the AI call (a database blip, a bug) left the customer waiting until they wrote
+ * again (G7). Only chats quiet for SWEEP_MIN_AGE_MS, so a chat still combining quick messages or
+ * being answered is left alone (the answer lock and "already answered" check guard it anyway).
+ */
+export const UNANSWERED_SWEEP_MS = 5 * 60 * 1000;
+/** The Inbox note for a failed turn; a later turn that works clears it. */
+export const TURN_FAILED = "the bot could not answer";
+export const SWEEP_MIN_AGE_MS = 2 * 60 * 1000;
+
+/** Answers the chats a restart (or a failed turn) left unanswered, one at a time. Returns how many were answered. */
+export async function resumeUnansweredChats(minAgeMs = 0): Promise<number> {
   const since = new Date(Date.now() - RESUME_WINDOW_MS);
+  const quietSince = new Date(Date.now() - minAgeMs);
   const shops = await PagebotShop.find({
     botEnabled: true,
     fbPageId: { $exists: true },
@@ -723,7 +1090,13 @@ export async function resumeUnansweredChats(): Promise<number> {
   }).select("_id fbPageId");
   let answered = 0;
   for (const shop of shops) {
-    const chats = await PagebotConversation.find({ shopId: shop._id, botPaused: { $ne: true }, lastMessageAt: { $gte: since } }).select("_id psid");
+    const chats = await PagebotConversation.find({
+      shopId: shop._id,
+      botPaused: { $ne: true },
+      lastMessageAt: { $gte: since, $lte: quietSince },
+      // Chats from a Page the shop switched away from can't be answered any more
+      $or: [{ pageId: shop.fbPageId }, { pageId: { $exists: false } }],
+    }).select("_id psid");
     for (const chat of chats) {
       if (!(await waitsForReply(chat._id))) continue;
       await inChain(`${shop.fbPageId}:${chat.psid}`, () => answerConversation(shop.fbPageId!, chat.psid));
@@ -743,8 +1116,96 @@ async function noteDeadToken(shopId: mongoose.Types.ObjectId, error: any) {
   if (result.modifiedCount) console.error(`[pagebot] shop ${shopId}: the Page token no longer works, the owner must reconnect`);
 }
 
+/**
+ * The shop's Page token, or undefined when no encryption key can read it (B3: the key changed and
+ * the old one is gone). Then the shop is flagged like a dead token, so the owner is asked to
+ * reconnect, the bot stops answering, and nothing crashes.
+ */
+async function pageToken(shop: IPagebotShop): Promise<string | undefined> {
+  const token = shop.fbPageAccessTokenEnc ? tryDecryptToken(shop.fbPageAccessTokenEnc) : undefined;
+  if (token !== undefined) return token;
+  if (!shop.fbTokenError) {
+    shop.fbTokenError = UNREADABLE_TOKEN_MESSAGE;
+    const result = await PagebotShop.updateOne(
+      { _id: shop._id, fbTokenError: { $exists: false } },
+      { fbTokenError: UNREADABLE_TOKEN_MESSAGE, fbTokenErrorAt: new Date() }
+    );
+    if (result.modifiedCount) console.error(`[pagebot] shop ${shop._id}: its saved Page token can't be read, the owner must reconnect`);
+  }
+  return undefined;
+}
+
+/** How long a server may hold a chat while answering it (the AI's retries can take minutes). */
+const ANSWER_LOCK_MS = 8 * 60 * 1000;
+
+/**
+ * Answers the chat, but only on one server at a time. The lock lives in the database, because the
+ * in-memory queue above only works inside one process: with two servers, "confirm" and "ok thanks"
+ * could otherwise be answered at the same moment and place the order twice.
+ * A server that finds the chat busy leaves a note (answerAgain) for the one answering it, which looks
+ * again when it is done, and checks back itself once the lock would have run out (if that server died).
+ */
+export async function answerConversation(pageId: string, psid: string): Promise<void> {
+  const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("_id");
+  if (!shop) return;
+  const chat = { shopId: shop._id, psid };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const until = new Date(Date.now() + ANSWER_LOCK_MS);
+    const locked = await PagebotConversation.findOneAndUpdate(
+      { ...chat, $or: [{ answeringUntil: null }, { answeringUntil: { $lte: new Date() } }] },
+      { answeringUntil: until, answerAgain: false }
+    );
+    if (!locked) {
+      const busy = await PagebotConversation.findOneAndUpdate(
+        { ...chat, answeringUntil: { $gt: new Date() } },
+        { answerAgain: true },
+        { new: true }
+      );
+      if (!busy) continue; // it was just released (or the chat doesn't exist): try again
+      const retry = setTimeout(() => {
+        inChain(`${pageId}:${psid}`, () => answerConversation(pageId, psid));
+      }, busy.answeringUntil!.getTime() - Date.now() + 1000);
+      retry.unref?.();
+      return;
+    }
+
+    for (let round = 0; ; round++) {
+      let failed: unknown;
+      try {
+        await answerConversationNow(pageId, psid);
+      } catch (error) {
+        failed = error;
+      }
+      // Release, unless another server left a note meanwhile: then answer its message too
+      const released = await PagebotConversation.updateOne(
+        { _id: locked._id, answeringUntil: until, answerAgain: { $ne: true } },
+        { answeringUntil: null }
+      );
+      if (!released.modifiedCount && !failed && round < 2) {
+        const now = await PagebotConversation.findById(locked._id).select("answeringUntil answerAgain");
+        if (now?.answeringUntil?.getTime() === until.getTime() && now.answerAgain) {
+          await PagebotConversation.updateOne({ _id: locked._id }, { answerAgain: false });
+          continue;
+        }
+      }
+      if (!released.modifiedCount) {
+        await PagebotConversation.updateOne({ _id: locked._id, answeringUntil: until }, { answeringUntil: null, answerAgain: false });
+      }
+      if (failed) {
+        // Show it in the Inbox ("needs you"); the sweep tries the chat again in a few minutes
+        await PagebotConversation.updateOne(
+          { _id: locked._id },
+          { needsHuman: true, handoffReason: `${TURN_FAILED}: ${String((failed as any)?.message || failed).slice(0, 120)}` }
+        ).catch(() => undefined);
+        throw failed;
+      }
+      return;
+    }
+  }
+}
+
 /** One bot turn for the chat: answers every customer message since the bot's last reply. */
-async function answerConversation(pageId: string, psid: string) {
+async function answerConversationNow(pageId: string, psid: string) {
   // Read everything fresh: the owner may have paused the bot or replied during the wait
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("+fbPageAccessTokenEnc");
   if (!shop || !shop.fbPageAccessTokenEnc || !shop.botEnabled || shop.fbTokenError) return;
@@ -752,10 +1213,15 @@ async function answerConversation(pageId: string, psid: string) {
   if (!conversation || conversation.botPaused) return;
   // Nothing new to answer (an earlier turn already covered these messages)
   if (!(await waitsForReply(conversation._id))) return;
-  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  const token = await pageToken(shop);
+  if (token === undefined) return;
 
+  // The owner may reply or pause while the AI is thinking: checked again before anything is sent
+  const startedAt = new Date();
   await sendTyping(psid, token);
-  const history = await loadHistory(conversation._id);
+  // Customer messages up to this one are covered by this answer; any saved later get the next one
+  const coveredUpTo = (await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" }).sort({ createdAt: -1 }).select("createdAt"))?.createdAt;
+  const history = await loadHistory(conversation._id, conversation.answeredUpTo);
 
   let turn: TurnResult;
   try {
@@ -771,7 +1237,13 @@ async function answerConversation(pageId: string, psid: string) {
     // silence: send one fixed message and flag the chat for the owner. The bot is not paused,
     // so the next message tries the AI again. While the AI stays down, the message is not repeated.
     console.error("[pagebot] AI failed:", error?.response?.data?.error?.message || error?.message);
-    await PagebotConversation.updateOne({ _id: conversation._id }, { needsHuman: true, aiFailed: true });
+    if (await ownerSteppedIn(conversation._id, startedAt)) return; // the owner is answering: no "AI is down" message
+    // A safety block says why (G15), so the owner knows it isn't an outage
+    const blocked = /^AI blocked the answer/.test(error?.message || "");
+    await PagebotConversation.updateOne(
+      { _id: conversation._id },
+      { needsHuman: true, aiFailed: true, ...(blocked ? { handoffReason: String(error.message).slice(0, 160) } : {}) }
+    );
     const lastBot = await PagebotMessage.findOne({ conversationId: conversation._id, role: "bot", text: { $ne: "" } })
       .sort({ createdAt: -1 })
       .select("text");
@@ -789,24 +1261,94 @@ async function answerConversation(pageId: string, psid: string) {
     return;
   }
 
-  for (const message of turn.messages) {
-    await sendBotMessage(shop._id, conversation._id, psid, message, token);
+  // The owner replied or paused while the AI was thinking: the owner's answer stands. The bot's text
+  // is dropped (and its review not kept), unless this turn already placed, changed or cancelled an
+  // order: the customer must hear about that.
+  const takenOver = await ownerSteppedIn(conversation._id, startedAt);
+  const touchedOrder = Boolean(turn.order || turn.editedOrder || turn.cancelledOrder);
+  if (takenOver && !touchedOrder) {
+    console.log(`[pagebot] owner took over chat ${conversation._id} while the bot was answering: bot reply dropped`);
+    await PagebotConversation.updateOne({ _id: conversation._id }, { aiFailed: false, ...(coveredUpTo ? { answeredUpTo: coveredUpTo } : {}) });
+    return;
   }
+
+  // Send the replies. If Facebook refuses one (after retries), the rest are not sent either (they
+  // would arrive out of order) and all of them are saved as "not delivered" for the Inbox.
+  let failure: string | undefined;
+  for (const message of turn.messages) {
+    if (failure) {
+      await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text: message, notDelivered: failure });
+      continue;
+    }
+    try {
+      await sendBotMessage(shop._id, conversation._id, psid, message, token);
+    } catch (error: any) {
+      failure = error?.message || "Facebook did not accept the message";
+      console.error(`[pagebot] reply not delivered to ${psid}: ${failure}`);
+      const sent: string[] = error?.sentMids || [];
+      await PagebotMessage.create({
+        shopId: shop._id,
+        conversationId: conversation._id,
+        role: "bot",
+        text: message,
+        notDelivered: sent.length ? `Only the first part reached the customer. ${failure}` : failure,
+        ...(sent[0] ? { mid: sent[0] } : {}),
+      });
+      for (const extra of sent.slice(1)) {
+        await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "bot", text: "", mid: extra });
+      }
+    }
+  }
+  // An order changed this turn but the customer was not told: the owner must contact them
+  const orderNote = failure ? await noteUndeliveredOrder(turn, failure) : undefined;
+
+  // Always saved, even when a reply failed: the order step is done, so a later "yes" (or a restart)
+  // must not place the same order again
   const last = turn.messages[turn.messages.length - 1];
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     {
       lastMessageAt: new Date(),
-      ...(last ? { lastMessagePreview: last.slice(0, 120) } : {}),
+      ...(last ? { lastMessagePreview: `${failure ? "⚠️ not delivered: " : ""}${last}`.slice(0, 120) } : {}),
       aiFailed: false,
-      pendingOrder: turn.pendingOrder,
-      pendingCancel: turn.pendingCancel,
-      offTopicStrikes: turn.offTopicStrikes,
-      // Off-topic limit reached: the bot goes quiet for this customer until the owner resumes it
-      ...(turn.botStopped ? { botPaused: true, botStoppedOffTopic: true } : {}),
-      ...(turn.handoff ? { botPaused: true, needsHuman: true, handoffReason: turn.handoffReason || "" } : {}),
+      // A failed turn's "needs you" note goes once the bot answered after all
+      ...(conversation.handoffReason?.startsWith(TURN_FAILED) ? { needsHuman: false, handoffReason: "" } : {}),
+      ...(coveredUpTo ? { answeredUpTo: coveredUpTo } : {}),
+      // After an owner takeover only the order news was sent: the owner's pause and dropped review stay
+      ...(takenOver
+        ? {}
+        : {
+            pendingOrder: turn.pendingOrder,
+            pendingCancel: turn.pendingCancel,
+            offTopicStrikes: turn.offTopicStrikes,
+            // Off-topic limit reached: the bot goes quiet for this customer until the owner resumes it
+            ...(turn.botStopped ? { botPaused: true, botStoppedOffTopic: true } : {}),
+            ...(turn.handoff ? { botPaused: true, needsHuman: true, handoffReason: turn.handoffReason || "" } : {}),
+          }),
+      ...(orderNote ? { needsHuman: true, handoffReason: orderNote } : {}),
     }
   );
+}
+
+/** True when the owner paused the bot or replied by hand after `since` (a bot turn's start). */
+async function ownerSteppedIn(conversationId: mongoose.Types.ObjectId, since: Date): Promise<boolean> {
+  const now = await PagebotConversation.findById(conversationId).select("botPaused takenOverAt");
+  if (!now) return true; // deleted meanwhile: send nothing
+  return Boolean(now.botPaused || (now.takenOverAt && now.takenOverAt.getTime() >= since.getTime()));
+}
+
+/**
+ * A reply about an order didn't reach the customer: records it on the order (the Orders page shows
+ * it) and returns the note for the Inbox ("needs you"). Undefined when the turn didn't touch an order.
+ */
+async function noteUndeliveredOrder(turn: TurnResult, reason: string): Promise<string | undefined> {
+  const order = turn.order || turn.editedOrder || turn.cancelledOrder;
+  if (!order) return undefined;
+  const fresh = await PagebotOrder.findById(order._id).select("status code");
+  const status = fresh?.status || order.status;
+  await PagebotOrder.updateOne({ _id: order._id }, { customerNotice: { status, at: new Date(), sent: false, reason } });
+  const what = turn.order ? "was placed" : turn.cancelledOrder ? "was cancelled" : "was changed";
+  return `Order ${order.code} ${what}, but the customer didn't get the bot's message about it (${reason}). Please contact them.`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -845,6 +1387,7 @@ export async function notifyOrderStatus(
   if (shop.fbTokenError) return record(false, "Facebook no longer accepts this shop's Page token. Reconnect the Page on the shop page.");
   const conversation = await PagebotConversation.findOne({ _id: order.conversationId, shopId });
   if (!conversation) return record(false, "The chat for this order was not found");
+  if (fromAnotherPage(conversation, shop)) return record(false, OTHER_PAGE_CHAT);
   const lastFromCustomer = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" })
     .sort({ createdAt: -1 })
     .select("createdAt");
@@ -852,7 +1395,8 @@ export async function notifyOrderStatus(
     return record(false, "More than 24 hours since the customer's last message, so Facebook doesn't allow it. Please call them.");
   }
 
-  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  const token = await pageToken(shop);
+  if (token === undefined) return record(false, UNREADABLE_TOKEN_MESSAGE);
   const text = notice(order.code);
   // In the customer's chain, so the echo of this message is recognised as ours, not as an owner reply
   const ok = await inChain(`${shop.fbPageId}:${conversation.psid}`, async () => {
@@ -918,9 +1462,12 @@ function shareNote(a: IPagebotAttachment): string {
  * customer's latest photo while it is among the last PHOTO_MEMORY_MESSAGES messages. Older media
  * becomes a placeholder such as "[earlier image]".
  */
-async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<ChatTurn[]> {
+async function loadHistory(conversationId: mongoose.Types.ObjectId, answeredUpTo?: Date | null): Promise<ChatTurn[]> {
   const messages = (await PagebotMessage.find({ conversationId }).sort({ createdAt: -1 }).limit(24)).reverse();
-  const visible = messages.filter((m) => m.text || m.attachments.length);
+  const visible = lateMessagesLast(
+    messages.filter((m) => m.text || m.attachments.length),
+    answeredUpTo
+  );
   // Media from the customer's latest run of messages (after the last reply)
   let firstRecent = visible.length;
   while (firstRecent > 0 && visible[firstRecent - 1].role === "customer") firstRecent--;
@@ -938,7 +1485,12 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<Cha
     const m = visible[i];
     // A shared post's caption is plain text, so the AI always gets it, however old the message
     const shares = m.attachments.filter(isShared);
-    const turn: ChatTurn = { role: m.role, text: [...shares.map(shareNote), m.text].filter(Boolean).join(" ") };
+    // A customer's own brackets become round ones, so they can't pose as the system's notes (G8).
+    // Notes we saved as the message text ("[customer sent a location ...]", edits) stay.
+    const ownText = m.role === "customer" && !isSavedNote(m.text) ? customerText(m.text) : m.text;
+    const turn: ChatTurn = { role: m.role, text: [...shares.map(shareNote), ownText].filter(Boolean).join(" ") };
+    // The AI must not assume the customer read a reply Facebook refused
+    if (m.notDelivered) turn.text = `[this message did NOT reach the customer] ${turn.text}`;
     const files = m.attachments.filter((a) => !isShared(a) || a.imageUrl);
     if (files.length) {
       if (i >= firstRecent || i === keepPhoto) {
@@ -975,21 +1527,47 @@ async function loadHistory(conversationId: mongoose.Types.ObjectId): Promise<Cha
   return turns;
 }
 
+/**
+ * A customer message saved while the bot was still answering (after `answeredUpTo`) is older than
+ * that answer, so by time it sits before it: the chat would end on the bot's reply and the AI would
+ * take the message as already answered. Such messages are moved after the last reply, in order.
+ */
+export function lateMessagesLast<T extends { role: string; createdAt: Date }>(messages: T[], answeredUpTo?: Date | null): T[] {
+  if (!answeredUpTo) return messages;
+  const late = (m: T) => m.role === "customer" && m.createdAt.getTime() > answeredUpTo.getTime();
+  const lastReply = messages.reduce((at, m, i) => (m.role !== "customer" ? i : at), -1);
+  if (!messages.slice(0, lastReply + 1).some(late)) return messages;
+  return [...messages.filter((m) => !late(m)), ...messages.filter(late)];
+}
+
+/** Downloads an attachment's file from Facebook, or from our own copy once Facebook's link has expired. */
+async function fetchMediaOrCopy(a: IPagebotAttachment, which: "url" | "imageUrl", maxBytes: number | undefined, kind: string) {
+  const fromFacebook = a[which] ? await fetchMedia(a[which]!, maxBytes, kind) : null;
+  if (fromFacebook) return fromFacebook;
+  const copy = await storedUrl(a, which);
+  return copy ? fetchMedia(copy, maxBytes, kind) : null;
+}
+
 /** Adds one attachment to the turn for the AI: images and voice as they are, a video as a few key frames. */
 async function addMedia(turn: ChatTurn, a: IPagebotAttachment) {
   turn.media ??= [];
   turn.skippedMedia ??= [];
   if (isShared(a)) {
     // The post's photo, when we could read it (its caption is already in the text)
-    const photo = a.imageUrl ? await fetchMedia(a.imageUrl, undefined, "image") : null;
+    const photo = a.imageUrl ? await fetchMediaOrCopy(a, "imageUrl", undefined, "image") : null;
     if (photo) turn.media.push(photo);
     return;
   }
   if (a.type === "video") {
     // A few sharp frames instead of the whole video (cached by URL, so not downloaded again).
     // Without ffmpeg, or if that fails, a small video (up to 15 MB) is sent whole.
-    const frames = await videoUrlToFrames(a.url);
-    const video = frames ? null : await fetchMedia(a.url, MAX_MEDIA_BYTES, a.type);
+    let frames = await videoUrlToFrames(a.url);
+    if (!frames) {
+      // Facebook's link may have expired: try our own copy (cached under the same key)
+      const copy = await storedUrl(a);
+      if (copy) frames = await videoUrlToFrames(copy, undefined, a.url);
+    }
+    const video = frames ? null : await fetchMediaOrCopy(a, "url", MAX_MEDIA_BYTES, a.type);
     if (frames) {
       turn.media.push(...frames);
       if (!turn.text.includes(VIDEO_FRAMES_NOTE)) turn.text = `${turn.text} ${VIDEO_FRAMES_NOTE}`.trim();
@@ -997,7 +1575,7 @@ async function addMedia(turn: ChatTurn, a: IPagebotAttachment) {
     else turn.skippedMedia.push(a.type);
     return;
   }
-  const media = ["image", "audio"].includes(a.type) ? await fetchMedia(a.url, undefined, a.type) : null;
+  const media = ["image", "audio"].includes(a.type) ? await fetchMediaOrCopy(a, "url", undefined, a.type) : null;
   if (media) turn.media.push(media);
   else turn.skippedMedia.push(a.type);
 }
@@ -1035,13 +1613,38 @@ function replyNote(target: IPagebotMessage | undefined): string {
   return `[replying to ${who}${parts.length ? `: ${parts.join(" ")}` : ""}]`;
 }
 
+export const OTHER_PAGE_CHAT =
+  "This chat came in on another Facebook Page this shop was connected to before, so it can't be answered from here. Reply from that Page's inbox, or call the customer.";
+/** The chat came in on a Page the shop has switched away from (its customer id doesn't work on the new Page). */
+const fromAnotherPage = (conversation: IPagebotConversation, shop: IPagebotShop) =>
+  Boolean(conversation.pageId && shop.fbPageId && conversation.pageId !== shop.fbPageId);
+
+/** Saves (or takes over the echo of) one part of an owner reply. */
+async function saveOwnerMessage(shopId: mongoose.Types.ObjectId, conversationId: mongoose.Types.ObjectId, text: string, mid?: string) {
+  if (!mid) return PagebotMessage.create({ shopId, conversationId, role: "owner", text });
+  const save = () =>
+    PagebotMessage.findOneAndUpdate(
+      { mid },
+      { $set: { shopId, conversationId, role: "owner", text }, $setOnInsert: { mid } },
+      { upsert: true, new: true }
+    );
+  try {
+    return (await save())!;
+  } catch (error: any) {
+    if (error?.code !== 11000) throw error;
+    return (await save())!; // the echo was inserted at the same moment: now it exists, so this updates it
+  }
+}
+
 /** Owner replies from the dashboard inbox. */
 export async function sendOwnerReply(shopId: string, conversationId: string, text: string) {
   const shop = await PagebotShop.findById(shopId).select("+fbPageAccessTokenEnc");
   if (!shop?.fbPageAccessTokenEnc) throw new Error("This shop has no connected Facebook Page");
   const conversation = await PagebotConversation.findOne({ _id: conversationId, shopId: shop._id });
   if (!conversation) throw new Error("Conversation not found");
-  const token = decryptToken(shop.fbPageAccessTokenEnc);
+  if (fromAnotherPage(conversation, shop)) throw new Error(OTHER_PAGE_CHAT);
+  const token = await pageToken(shop);
+  if (token === undefined) throw new Error(UNREADABLE_TOKEN_MESSAGE);
   let mids: string[];
   try {
     mids = await sendText(conversation.psid, text, token);
@@ -1049,16 +1652,10 @@ export async function sendOwnerReply(shopId: string, conversationId: string, tex
     await noteDeadToken(shop._id, error);
     throw error;
   }
-  const message = await PagebotMessage.create({
-    shopId: shop._id,
-    conversationId: conversation._id,
-    role: "owner",
-    text,
-    mid: mids[0],
-  });
-  for (const extra of mids.slice(1)) {
-    await PagebotMessage.create({ shopId: shop._id, conversationId: conversation._id, role: "owner", text: "", mid: extra });
-  }
+  // Facebook's echo of this message may have been saved first (as the bot's, since it carries our app
+  // id): saving by message id makes it the owner's either way, with no duplicate-key error
+  const message = await saveOwnerMessage(shop._id, conversation._id, text, mids[0]);
+  for (const extra of mids.slice(1)) await saveOwnerMessage(shop._id, conversation._id, "", extra);
   await PagebotConversation.updateOne(
     { _id: conversation._id },
     // Replying by hand means the owner is handling this customer now

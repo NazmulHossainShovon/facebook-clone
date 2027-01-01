@@ -31,6 +31,25 @@ export type CatalogSheets = {
   leftOutProducts: number;
 };
 
+/** Largest product photo (in pixels) we decode; bigger ones are skipped instead of filling the memory. */
+export const MAX_INPUT_PIXELS = 40_000_000;
+/** Product photos turned into tiles at the same time (each one is a download plus a decode). */
+const TILES_AT_ONCE = 4;
+
+/** Like Promise.all over `items`, but at most `limit` run at the same time. Keeps the order. */
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
 // Small tiles are cached (about 20 KB each), not the full downloads
 const tileCache = new Map<string, Buffer | null>();
 const TILE_CACHE_MAX = 300;
@@ -41,7 +60,8 @@ async function tile(url: string, fetchMedia: MediaFetcher): Promise<Buffer | nul
   const media = await fetchMedia(url, MAX_PRODUCT_IMAGE_BYTES);
   if (media?.mimeType.startsWith("image/")) {
     try {
-      result = await sharp(Buffer.from(media.base64, "base64"))
+      // A small file can still be a huge picture (a 2 MB PNG can be 200+ megapixels): refuse those
+      result = await sharp(Buffer.from(media.base64, "base64"), { limitInputPixels: MAX_INPUT_PIXELS })
         .rotate() // respect the phone's orientation flag
         .resize(TILE, TILE, { fit: "contain", background: "#ffffff" })
         .flatten({ background: "#ffffff" })
@@ -108,7 +128,7 @@ export async function buildCatalogSheets(
   fetchMedia: MediaFetcher
 ): Promise<CatalogSheets> {
   const picked = pickPhotos(products);
-  const tiles = await Promise.all(picked.map((p) => tile(p.url, fetchMedia)));
+  const tiles = await mapLimit(picked, TILES_AT_ONCE, (p) => tile(p.url, fetchMedia));
   const ready = picked
     .map((p, i) => ({ ...p, tile: tiles[i] }))
     .filter((p): p is { productIndex: number; url: string; tile: Buffer } => Boolean(p.tile));

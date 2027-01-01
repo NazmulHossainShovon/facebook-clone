@@ -1,0 +1,84 @@
+/* PageBot's animations: short and gentle, so nothing on screen jumps in or vanishes at once.
+ *
+ *   Things that open (dialogs, the product sheet, menus) come in and go out: Radix elements get a
+ *   data-state of "open" / "closed" themselves; hand-made menus get the same attribute from usePresence().
+ *   Things that appear (a page, a new list row, a notice, a toast) fade and rise in once.
+ *
+ * Keyframes use `transform`, while Tailwind v4's translate-* classes use the separate `translate` property,
+ * so a centred dialog (-translate-x-1/2) stays centred while it animates.
+ * Anyone who asked their device for less motion gets none (the bottom of this file).
+ */
+
+@keyframes pb-fade-in { from { opacity: 0; } }
+@keyframes pb-fade-out { to { opacity: 0; } }
+@keyframes pb-rise-in { from { opacity: 0; transform: translateY(6px); } }
+@keyframes pb-pop-in { from { opacity: 0; transform: scale(0.96); } }
+@keyframes pb-pop-out { to { opacity: 0; transform: scale(0.96); } }
+@keyframes pb-up-in { from { transform: translateY(100%); } }
+@keyframes pb-up-out { to { transform: translateY(100%); } }
+@keyframes pb-left-in { from { transform: translateX(100%); } }
+@keyframes pb-left-out { to { transform: translateX(100%); } }
+@keyframes pb-bump { 50% { transform: scale(1.25); } }
+
+/* ---- Dim backdrop behind dialogs, the sheet and the phone menu ---- */
+.pb-overlay[data-state="open"] { animation: pb-fade-in 200ms ease-out; }
+.pb-overlay[data-state="closed"] { animation: pb-fade-out 150ms ease-in forwards; }
+
+/* ---- Questions (askConfirm, showLink): a sheet from the bottom on phones, a card in the middle above ---- */
+.pb-dialog[data-state="open"] { animation: pb-up-in 250ms cubic-bezier(0.32, 0.72, 0, 1); }
+.pb-dialog[data-state="closed"] { animation: pb-up-out 180ms ease-in forwards; }
+@media (min-width: 640px) {
+  .pb-dialog[data-state="open"] { animation: pb-pop-in 180ms ease-out; }
+  .pb-dialog[data-state="closed"] { animation: pb-pop-out 130ms ease-in forwards; }
+}
+
+/* ---- The product editor: up from the bottom on phones, in from the right on laptops ---- */
+.pb-sheet[data-state="open"] { animation: pb-up-in 300ms cubic-bezier(0.32, 0.72, 0, 1); }
+.pb-sheet[data-state="closed"] { animation: pb-up-out 200ms ease-in forwards; }
+@media (min-width: 768px) {
+  .pb-sheet[data-state="open"] { animation: pb-left-in 280ms cubic-bezier(0.32, 0.72, 0, 1); }
+  .pb-sheet[data-state="closed"] { animation: pb-left-out 200ms ease-in forwards; }
+}
+
+/* ---- Small menus ("⋯", More, the phone account menu): grow from the button they belong to ---- */
+.pb-menu { transform-origin: top right; }
+.pb-menu-up { transform-origin: bottom right; }
+.pb-menu[data-state="open"], .pb-menu-up[data-state="open"] { animation: pb-pop-in 150ms ease-out; }
+.pb-menu[data-state="closed"], .pb-menu-up[data-state="closed"] { animation: pb-pop-out 120ms ease-in forwards; }
+
+/* Going away: no longer tappable while it fades */
+.pb-menu[data-state="closed"], .pb-menu-up[data-state="closed"], .pb-bar[data-state="closed"] { pointer-events: none; }
+
+/* ---- Toasts: rise in, fade down when they go ---- */
+.pb-toast { animation: pb-rise-in 220ms ease-out both; }
+.pb-toast[data-leaving] { animation: pb-fade-out 200ms ease-in forwards; transform: translateY(4px); transition: transform 200ms ease-in; }
+
+/* ---- Things that appear once ---- */
+.pb-appear { animation: pb-rise-in 220ms ease-out both; }
+.pb-fade { animation: pb-fade-in 200ms ease-out both; }
+/* Bars that come up from the bottom edge (the save bar) */
+.pb-bar[data-state="open"] { animation: pb-up-in 250ms cubic-bezier(0.32, 0.72, 0, 1); }
+.pb-bar[data-state="closed"] { animation: pb-up-out 180ms ease-in forwards; }
+/* A count that changed (menu badges) */
+.pb-bump { animation: pb-bump 300ms ease-out; }
+
+/* Each new page fades in, instead of the old one being swapped out in a blink */
+.pb-main > * { animation: pb-rise-in 220ms ease-out both; }
+
+/* ---- <details> sections open smoothly (browsers that can animate height; others just open) ---- */
+.pb-details::details-content {
+  block-size: 0;
+  overflow: hidden;
+  transition: block-size 220ms ease, content-visibility 220ms allow-discrete;
+}
+.pb-details[open]::details-content { block-size: auto; }
+@supports (interpolate-size: allow-keywords) {
+  .pb-details { interpolate-size: allow-keywords; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pb-toast, .pb-overlay, .pb-dialog, .pb-sheet, .pb-menu, .pb-menu-up, .pb-appear, .pb-fade, .pb-bar, .pb-bump, .pb-main > * {
+    animation: none !important;
+  }
+  .pb-details::details-content { transition: none; }
+}

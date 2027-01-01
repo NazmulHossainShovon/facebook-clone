@@ -40,7 +40,8 @@ export const uploadToS3 = async (
   }
 
   // Get presigned URL from backend with video duration if applicable
-  let url = `/api/s3/signed-url?contentType=${file.type}&userName=${userName}`;
+  // The size is part of the upload link: it accepts only a file of exactly this size
+  let url = `/api/s3/signed-url?contentType=${encodeURIComponent(file.type)}&userName=${encodeURIComponent(userName)}&fileSize=${file.size}`;
   if (videoDuration !== undefined) {
     url += `&videoDuration=${Math.round(videoDuration)}`;
   }

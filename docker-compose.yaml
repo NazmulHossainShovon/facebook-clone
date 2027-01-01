@@ -15,7 +15,8 @@ services:
     volumes:
       - ./frontend:/app
   # Local S3-compatible storage (replaces AWS S3 in dev): http://localhost:8333
-  # Logins (dev only) are in deploy/storage/s3.json; anyone may read objects, like a public bucket.
+  # Logins (dev only) are in deploy/storage/s3.json; anyone may read fb-clone-dev (public, like product
+  # photos), but fb-clone-private (PageBot customer files) only through signed links.
   storage:
     image: chrislusf/seaweedfs:3.97
     container_name: fb-storage

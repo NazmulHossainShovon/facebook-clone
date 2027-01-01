@@ -19,8 +19,9 @@ This file is the running record of the product: what it does, how it works, how 
 * **Human handoff**: The bot hands over (and goes quiet in that chat) when a customer is angry, asks for a person, reports a problem, bargains, or asks something the bot cannot answer.
 * **Owner takeover**: If the owner replies from the Facebook Page inbox, the bot detects it (message echo) and pauses itself for that customer. The same happens when the owner replies from the PageBot inbox. The bot's own messages are told apart by our app id, and apps listed as automatic don't pause it (see "Who sent a Page message"). The pause ends by itself once the owner has been quiet for 6 hours and the customer writes again (see "When the bot comes back after an owner reply").
 * **Ads and product links**: A customer who opens the chat from a click-to-Messenger ad or from a product's m.me link (Products → "Copy Messenger link") is understood: "eta koto?" is about that ad's or link's product (see "Ads and m.me links").
+* **Customer files kept**: photos, videos, voice messages, files and the photos of ads and shared posts are copied to our own private storage in the background, because Facebook's links expire. The Inbox shows them through short-lived private links; copies are deleted after 90 days (videos after 30) (see "Customer files").
 * **Survives restarts**: Chats a backend restart left unanswered are answered when the server starts (see "After a restart").
-* **Dead Page token warning**: When Facebook stops accepting the Page token, the dashboard shows "Page needs reconnecting" (see "When the Page token stops working").
+* **Dead Page token warning**: When Facebook stops accepting the Page token, the dashboard shows "Page needs reconnecting" (see "When the Page token stops working"). Messages are still saved for 7 days, and someone who manages the Page can connect it to another shop (see "Backend fixes, group E").
 * **Dashboard inbox**: All conversations, with photos/videos, "needs you" and "bot paused" flags, manual replies and a pause/resume switch per customer.
 * **Orders board**: Orders with customer details, items, totals and status (pending → confirmed → shipped → delivered; or cancelled; or **returned** when the customer refused the parcel).
 * **Fake order guards**: at most 2 pending orders per chat (a third goes to the owner), a "returned" status that puts the stock back, and a phone history badge on every order ("new customer", or "⚠️ 2 other orders · 1 returned") so the owner can spot fake cash-on-delivery orders (see "Fake order guards").
@@ -34,7 +35,7 @@ This file is the running record of the product: what it does, how it works, how 
 |---|---|
 | `/pagebot` | List shops, create a shop |
 | `/pagebot/[shopId]` | Business details, delivery charges, bot tone, bot on/off, Facebook Page connection, delete shop |
-| `/pagebot/[shopId]/products` | Add/edit/delete products, sizes, colors, stock, photos (upload or URL) |
+| `/pagebot/[shopId]/products` | Add/edit/delete products, sizes, colors, stock (one number, or per size/color), photos (upload or URL) |
 | `/pagebot/[shopId]/inbox` | Messenger conversations, manual reply, pause/resume bot per customer (polls every 5 s) |
 | `/pagebot/[shopId]/orders` | Orders and status changes (polls every 15 s) |
 | `/pagebot/[shopId]/playground` | Talk to the bot as a customer, without Facebook |
@@ -299,13 +300,407 @@ An owner reply (from Meta's Page inbox, a phone app, or the PageBot Inbox) pause
 
 The webhook tells Facebook "got it" before the bot answers, and the bot waits a few seconds to combine quick messages, so a restart in between used to leave a saved message unanswered for good. Now `resumeUnansweredChats()` runs once the server connects to MongoDB: every chat on a connected shop (bot on, token working) whose last message is the customer's, written within the last **2 hours** (`RESUME_WINDOW_MS`), and not paused, gets its answer, one chat at a time. A chat that already got its reply is skipped, so a second restart answers nothing twice. This assumes one backend process (the per-customer queue lives in memory).
 
+### Customer files
+
+Facebook's links to customer photos, videos and voice messages stop working after a while, so old photos in the Inbox broke and the AI lost "the one I sent". Now `mediaStore.ts` keeps our own copy:
+
+* **When**: right after a message is saved, in the background (2 copies at a time, streamed, so memory stays small). The reply is not slowed: the AI still uses Facebook's fresh link first and falls back to our copy only when that link has expired (videos too: frames from our copy are cached under the Facebook link).
+* **What**: customer (and owner) `image`, `video`, `audio` and `file` attachments, plus the photo of an ad or a shared post. Not a "link" attachment's photo: that is our own product photo already. Limits: videos up to 100 MB, everything else 25 MB.
+* **Where**: `pagebot/<shopId>/<conversationId>/<random>` in the **private bucket** (`STORAGE_PRIVATE_BUCKET`; dev: `fb-clone-private` in the local SeaweedFS, which anonymous users can't read). The main bucket stays public for product photos. The Inbox API swaps each copy for a signed link valid for 1 hour and never returns the storage key.
+* **Fields** on an attachment: `storedKey` (copy of `url`), `storedImageKey` (copy of `imageUrl`), `storeTries` (failed attempts), `removed` (copy deleted after the keep period). Facebook's own link is kept as well.
+* **Hourly job** (`startMediaJobs`, also at startup): copies files from the last 14 days that were missed (a restart, a failed download; at most 3 tries each), then deletes copies older than **90 days** (`PAGEBOT_MEDIA_KEEP_DAYS`), videos after **30 days** (`PAGEBOT_VIDEO_KEEP_DAYS`). The message stays; the Inbox shows "Photo no longer stored (older than 90 days)". Facebook still has the original in the Page's own inbox.
+* **Deleting**: deleting a shop (or replacing the demo shop) deletes its whole folder.
+* **Why 90/30 days** (decided 2026-12-27): covers delivery, complaints, returns and returning customers; videos are big and rarely needed later; keeping less is safer for privacy. Rough size: a busy shop's photos and voice clips ≈ 10 MB/day ≈ 0.9 GB per 90 days, so Backblaze B2's free 10 GB holds about 10 such shops (videos fill it fastest).
+* **Tested on real data (2026-12-27)**: at startup the job copied a voice message and two photos from earlier real Messenger chats into `fb-clone-private`; a direct link answers 403, the signed link loads the file, and product photos in the public bucket still load. Gotcha: if the private bucket gets created while SeaweedFS is restarting, SeaweedFS can answer "NoSuchBucket" to reads until it is restarted again (`docker restart fb-storage`).
+* **On a server**: create a private bucket (Backblaze B2: "Private" bucket type) and set `STORAGE_PRIVATE_BUCKET`. Without it customer files fall back to the public bucket (random, unguessable names, but readable by anyone who has the link) and the backend logs a warning.
+
+### Order safety: races, restarts and odd AI answers (2026-12-29)
+
+A review of the bot found ten ways an order could go wrong; all were reproduced with mock data in the dashboard, then fixed (tests "group A" in `pagebot.test.ts`):
+
+* **One server at a time per chat.** The in-memory queue only works inside one process; with two backend servers, "confirm" and "ok thanks" could be answered at once and place the order twice. `answerConversation` now takes a lock in the database (`answeringUntil`, 8 min). A server that finds the chat busy leaves `answerAgain` for the one answering, which then answers again, and checks back itself once the lock would have run out. Each 📋 review also has a `reviewId`, and placing it claims it in one database step (`claimReview`): a second turn shows the order already placed instead.
+* **Customer messages are saved at once**, in their own queue, not behind an AI answer that can take minutes (Facebook was already told "received" and never resends, so a restart then lost the message). Echoes stay in the answering queue. `answeredUpTo` records the newest customer message an answer covered, so a message saved while the bot was answering still gets its own answer. **Nothing is lost between "received" and "saved" either**: before answering Facebook 200, the webhook writes the raw events to `PagebotWebhookEvent` (one insert; if the database can't take it, the webhook answers 500 and Facebook retries). A record is deleted once its event is saved. Records older than 2 minutes are left over from a restart or a dead server: `replayWebhookEvents` saves and answers them at startup and every minute, on every server (each record is claimed first; an event already saved is skipped by its Facebook id). Records expire after 2 days.
+* **The "AI repeated itself" check** (same order within 10 minutes) also compares name, phone, address and area: the same dress for a sister at another address is a new order.
+* **Product form**: stock is sent only when the owner changed it, with the number the form opened with (`expectedStock`). If the bot sold some meanwhile the save is refused (409) and the form shows the real number, instead of putting sold pieces back.
+* **Reviews expire** after 24 h (`reviewedAt`), and are dropped when the bot hands off, when the owner replies, and when the owner pauses or resumes the bot: the owner may have agreed on something else (free delivery, another size).
+* **Changing a placed order keeps its prices** and its delivery charge (while the area stays), and products turned off since are still accepted for it.
+* **Per-item limit**: Settings → "Most pieces of one item per order" (`maxQuantityPerItem`, default 10). Bigger orders go to the owner instead of a review. The AI sees exact stock only when 5 or fewer are left ("in stock" otherwise).
+* **Confirm loop**: comparing a confirm with the review ignores punctuation, dashes and spacing ("Mirpur-10" = "Mirpur 10"), so the AI retyping the address doesn't trigger a new review forever.
+* **Shipped or delivered orders can't be cancelled** (their stock would come back while the item is away): they are marked returned when they come back. The Orders page hides the button.
+* **Empty AI answers**: asked once more; if still empty, the customer gets "someone from the shop will reply" and the chat is flagged (`the AI gave no answer`).
+
+### Colors and sizes must come from the customer
+
+The AI is told never to choose a color or size, but it sometimes did: in a test (2026-12-29) it put "Navy Blue" on an order where the customer never named a color. `variantCheck.ts` now checks every order draft before the 📋 review: for a product with more than one color (or size), the chosen one must appear in the customer's own messages. Colors are recognised in English, Banglish and Bangla (`navy`, `nil`/`নীল`, `lal`/`লাল`, `merun`, …), sizes as whole words (`M`, `xl`, `৩৮`; the `l` in "xl" doesn't count as L). Since group D (2026-12-30) Bangla words are whole words too, with common endings allowed (`লালটা`, `এলটা`, `কালোর`, `xlta`), so "এল" (L) is not found in "এলাকা" and "লাল" (red) not in "লালবাগ"; an apostrophe joins words, so "I'm" / "it's" are not sizes M / S; and "chai" (Banglish for "want") is no longer a grey word. If it is missing, the customer gets "Block Print Kurti এর কোন কালারটা নেবেন? (Red, Navy Blue, Maroon)" instead of a review. The AI is trusted when the customer may have chosen without typing (a photo or video, a voice message, a shared post, an ad or product link, a reply to an earlier message, in the last 8 chat turns: an older one no longer switches the check off for the whole chat), when the product has only one option, and, when changing a placed order, for a color or size that stays the same.
+
+### Edited messages (and why unsends can't be handled)
+
+Facebook's `message_edits` webhook sends the new text when a customer edits a message (Messenger allows 5 edits). The message keeps its first text (`originalText`, `editedAt`, `editCount`) and the Inbox shows "✏️ edited · first said: …". If the bot hasn't answered it yet, its answer just reads the new text. If it already answered (within 2 hours), a note `[edited an earlier message: was "L size ache?", now "XL size ache?"]` is added (`editOf`), shown in the Inbox as a small ✏️ line, and the bot answers it, so a changed size, address or quantity reaches the pending review or the order (through the normal change flow). Retries of the same edit are ignored; a paused bot only saves it.
+
+**Unsends**: Meta has no webhook for a customer unsending ("remove for everyone") a message (checked against the 19 Messenger webhook fields, 2026-12-29), so no bot can know. Our copy stays.
+
+Connecting a Page subscribes it to `message_edits` too, and the Meta app's webhook must have the `message_edits` field on. A Page connected earlier needs reconnecting. **Tested on real Messenger (2026-12-29)**: `message_edits` turned on in the test app's webhook fields, the test Page re-subscribed, and a sent-then-edited message was answered again and shown as edited in the Inbox.
+
+### When Facebook refuses a reply
+
+Before 2026-12-29 a failed send stopped the bot's turn halfway: the order was already saved but the chat still had it as "waiting for confirmation", so the customer's next "yes" (or a restart re-answering the chat) could place **the same order twice**, and nobody was told. Now:
+
+* **Retries**: `sendText` retries each part of a message after 1 s and 3 s (`PAGEBOT_SEND_RETRY_MS`) when the failure usually passes (no answer, Facebook codes 1, 2, 4, 17, 32, 613). A dead token (190), a customer who blocked the Page (551) or the 24-hour rule (10) are not retried. A part that went out is never sent again; the error lists the parts that did (`sentMids`).
+* **The chat state is always saved** after the turn (pending order, pending cancel, off-topic count), even if a reply failed, so the order step can't run twice.
+* **Undelivered messages are kept** with `notDelivered` (the reason). After the first failure the turn's later messages aren't tried (they'd arrive out of order) and are saved the same way. The Inbox shows them with a dashed red border and "⚠️ Not delivered", and the chat list preview starts with "⚠️ not delivered". When the customer writes again the AI sees them marked "[this message did NOT reach the customer]".
+* **The owner is told when it matters**: if the turn placed, cancelled or changed an order, the chat gets "needs you" with a note ("Order BDJNM was placed, but the customer didn't get the bot's message about it (…). Please contact them.") and the order gets `customerNotice` with `sent: false`, shown on the Orders page. The bot is not paused. An ordinary reply that fails is only marked.
+* **"Confirm" when the order is already placed**: if the customer confirms again with nothing waiting ("confirm hoise?", a second "confirm", or they never got the confirmation) and this chat placed an order in the last 24 hours that isn't cancelled or returned, the bot says it was already placed and repeats the summary, which delivers the missing confirmation. It used to answer "the order hasn't been placed yet, send your details again", which invited a duplicate order. Without a recent order it still says that.
+
 ### When the Page token stops working
 
 A Page token stops working when the admin changes their Facebook password, loses their role on the Page, or removes the app. Facebook then answers code 190. On the first such failure (a bot reply, an owner reply from the PageBot inbox) the shop gets `fbTokenError` and `fbTokenErrorAt`:
 
-* The dashboard shows "⚠️ Page needs reconnecting" in the shop list and sidebar, and on the shop page a red box with the reason plus the connect form (Page ID filled in).
+* The dashboard shows "⚠️ Page needs reconnecting" in the shop list and sidebar, and on the shop page a red box with the reason plus the **Connect with Facebook** button.
 * Customer messages are still saved, but no AI call is made for a reply that could not be delivered, and order status messages are recorded as not sent with the reason.
-* Connecting again with a new token clears it. Other Facebook errors (a customer who blocked the Page, the 24-hour window) don't flag the shop.
+* Connecting again (with Connect with Facebook, or a pasted token) clears it. Other Facebook errors (a customer who blocked the Page, the 24-hour window) don't flag the shop.
+
+### Connect with Facebook
+
+The shop page's **Connect with Facebook** button (or **Switch Page** when one is connected) uses Facebook Login for Business:
+
+1. The dashboard asks `GET /shops/:shopId/facebook/login` for Facebook's login address. It carries our configuration id (`PAGEBOT_FB_LOGIN_CONFIG_ID`, which lists the permissions) and a signed `state` (shop, PageBot user, 15 minutes).
+2. The owner logs in on Facebook, picks their Page(s) and allows the permissions. Facebook sends them back to `FRONTEND_URL/pagebot/facebook-callback?code=…&state=…`.
+3. That page sends the code and state to `POST /shops/facebook/callback`. The backend checks the state was signed for this same PageBot user, swaps the code for a user token, swaps that for a long-lived one (~60 days) and reads `/me/accounts`. Page tokens read with a long-lived user token **never expire** (checked: `expires_at: 0`).
+4. The Pages are kept on the shop for 15 minutes with their tokens encrypted (`fbLoginPages`, never sent to the browser). The picker shows each Page; ones where the owner's role can't send messages, or that are already in another shop, can't be chosen.
+5. `POST /shops/:shopId/facebook/pages/:pageId` connects the chosen Page exactly like the pasted-token form (check the token, subscribe the Page to the webhook, save it encrypted) and forgets the list. Switching to a different Page unsubscribes the old one.
+
+The old paste-a-token form is still there under "Advanced" for testing.
+
+Facebook also gives the token a **data access window** of about 90 days (`data_access_expires_at`), renewed while the person keeps using the app. If it lapses, sends fail with code 190 and the shop shows "Page needs reconnecting" (see above); one click on Connect with Facebook fixes it.
+
+### When someone removes the app or asks for their data to be deleted
+
+Connecting with Facebook saves who connected the Page (`fbConnectedBy`, their app-scoped Facebook user id; a pasted-token connect clears it). Facebook calls two links on our backend, set in the Meta app under **Facebook Login for Business → Settings**. Each sends a `signed_request` signed with `FB_APP_SECRET` (an unsigned or wrongly signed one gets 400):
+
+* **Deauthorize callback** (`POST /api/pagebot/facebook/deauthorize`): the person removed PageBot in their Facebook settings, so the Page tokens from their login stop working. Their shops get `fbTokenError` ("removed PageBot from their Facebook settings") and the dashboard shows "Page needs reconnecting". The Page id is kept so one click reconnects it.
+* **Data deletion request** (`POST /api/pagebot/facebook/data-deletion`): their shops are disconnected and the Page tokens deleted (the shops, products, chats and orders stay; they belong to the shop). We answer `{ url, confirmation_code }` as Meta requires; the url is a small status page, `GET /api/pagebot/facebook/data-deletion/:code`, and the request is kept in `PagebotDataDeletion`.
+
+These only cover shop owners who logged in. Messenger customers never log in to our app, so their deletion requests come by message or email; the privacy policy (still to write, needs the business details) must explain how.
+
+Pages connected before 2026-12-28 have no `fbConnectedBy`; connect them once more with Connect with Facebook so the callbacks can find them.
+
+### Security fixes, batch 1 (2026-12-29)
+
+From a security review of PageBot (group B). Tests: "group B batch 1" in `pagebot.test.ts`.
+
+* **Links we download can't reach our own network** (B1, SSRF). Product photo links are typed by shop owners, and before this the backend fetched any link, so `http://169.254.169.254/…` (cloud metadata) or `http://localhost:6379` would have been fetched from inside our server. Every download of an outside file (product photos, customer media, video frames, copies to storage) now goes through `safeGet` in `safeFetch.ts`: only http/https; a private, local or reserved address in the link is refused; a host name is checked again when the connection is made, against the address it really points to (so a name pointing at 127.0.0.1, or a DNS answer that changes, can't slip through); at most 3 redirects, each checked; no proxy. Our own sites are trusted: the dashboard (`FRONTEND_URL`, which serves the demo shop's edited photo) and our own storage (signed links to stored customer files). Saving a product with such a photo link is refused with the reason (400).
+* **The playground has a rate limit** (B2): each test message is a Gemini call, so one account may send 20 a minute and 300 an hour (`PLAYGROUND_LIMITS`). Past that: 429 with "Try again in N seconds" and a `Retry-After` header; the playground shows the message. Counted in memory, per PageBot account: right for one server, and it resets on restart.
+* **The demo button only replaces its own demo shop** (B4): see "Demo Shop" below. It used to delete every shop of yours named "Nilachol Fashion (Demo)", even one connected to a real Page.
+* **Page tokens left by a Facebook login are deleted** (B6): the list of Pages a login offers (with their tokens, encrypted) was only ignored after 15 minutes, never deleted. `clearExpiredLoginPages` removes it at startup and every 5 minutes.
+* **Two shops connecting the same Page at once** (B8): both could pass the "already connected?" check, and the second save hit the database's unique index and gave a server error (500). Now it answers 409 "already connected to another shop". The old Page's webhook is stopped only after the new Page is saved, so a failed switch doesn't leave the shop with no working Page.
+
+### Security fixes, batch 2 (2026-12-29)
+
+Tests: "group B batch 2" in `pagebot.test.ts` and "B5" in `pagebotMedia.test.ts`.
+
+* **No customer files left behind when a shop is deleted** (B5). Deleting the messages and the stored files at the same moment could miss a file that was still copying: it landed after the folder was emptied and nothing pointed at it any more, so it stayed forever. `deleteShopData` (`shopCleanup.ts`, used by shop delete and the demo reset) now deletes the records first and the files after, and a copy that finishes after its message is gone deletes its own file (`storeMessageMedia`).
+* **Pasted Page tokens are checked with Facebook** (B7). Before saving, `checkPageToken` asks Facebook's `GET /debug_token` (with our app's ID and secret) and refuses, with a message saying what to fix, a token that is not valid, was made for another Meta app (e.g. the Graph API Explorer's own app, which would subscribe the Page to that app so our bot never heard from it), is not a Page token, belongs to another Page, or lacks `pages_messaging` / `pages_manage_metadata`. Tokens from "Connect with Facebook" come from our own app and aren't checked again. Checked against the real test Page's token (2026-12-29): it passes, and the same token with a wrong Page ID is refused.
+* **A data deletion request also stops the Page's webhook** (B9). The callback reads the person's Page tokens before deleting them, answers Facebook, then unsubscribes each Page (`unsubscribeAll`, best effort: if the person also removed the app the tokens are already dead and Facebook has dropped the subscription itself). Either way no shop has the Page any more, so its events are ignored.
+
+### Security fixes: separate secrets (B3, B10, 2026-12-29)
+
+Before this, one secret (`JWT_SECRET`) signed every dashboard login, signed the "Connect with Facebook" step, and (with no `PAGEBOT_ENCRYPTION_KEY` set, as on our machines) encrypted the saved Page tokens. Changing it after a leak made every Page token unreadable: deleting a shop or disconnecting a Page then crashed (500) and every shop had to reconnect. Tests: "B3 and B10" in `pagebot.test.ts`.
+
+* **Page tokens have their own key**, `PAGEBOT_ENCRYPTION_KEY` (`tokenCrypto.ts`). Reading tries the current key, then `PAGEBOT_ENCRYPTION_KEY_OLD` (earlier keys), then `JWT_SECRET` (tokens saved before today). Production won't start without the key (`checkEncryptionKey`); dev still falls back to `JWT_SECRET` so a fresh checkout works.
+* **Tokens move to the current key by themselves**: at startup `reencryptStoredTokens` (`tokenMigration.ts`) re-encrypts every token read with an older key, the connected Page tokens and a login's waiting ones. Each save only goes through if the token is unchanged, so a Page reconnected meanwhile isn't overwritten. Running it again does nothing. On our dev machine (2026-12-29) a key was added to `backend/.env` and the restart printed "re-encrypted 1 Page token(s)"; the test Page's token is now on the new key and Facebook still accepts it.
+* **A token no key can read breaks nothing** (B3): the shop gets "PageBot can't read this shop's saved Page token … Reconnect the Page." (shown as "Page needs reconnecting"), customer messages are still saved but not answered, owner replies and order notices say to reconnect, and disconnecting or deleting the shop works.
+* **The login step has its own signing key** (B10): the `state` of "Connect with Facebook" is signed with a key derived from `JWT_SECRET` under a fixed label, with audience `pagebot-fb-login`, so a dashboard login token can't be used as a state and a state can't be used as a login. No new setting.
+* **To change the key later**: set the new `PAGEBOT_ENCRYPTION_KEY`, put the old one in `PAGEBOT_ENCRYPTION_KEY_OLD`, restart, and remove the old one after that startup has logged "re-encrypted". Changing `JWT_SECRET` now only logs everyone out of the dashboard (and drops any half-done Facebook login); once the startup job has run, Page tokens no longer depend on it.
+* Deploys: `docker-compose.local-aws.yaml` got a placeholder key. `deploy/vm.env` (not in git) needs a `PAGEBOT_ENCRYPTION_KEY` line before the next VM deploy, or the backend won't start.
+
+All of group B from the review is now fixed.
+
+### Dashboard fixes, group C (2026-12-30)
+
+Nine problems from the review, all in the dashboard (`nextapp/app/pagebot/`). Only the paging needed a backend change.
+
+1. **Inbox media no longer restarts.** The Inbox refreshes every 5 seconds, and each refresh brings new 1-hour links to the stored files, so a playing voice message or video started again. The page now keeps a file's first link for 30 minutes (`keepLinks` in `inbox/page.tsx`) and only then takes a fresh one.
+2. **Inbox on a phone.** Below the `md` width only one side shows: the chat list, or the open chat with a "← Back" button. Bubbles are wider, and photos and videos fit the screen.
+3. **Expired login.** When the login has run out, the first PageBot request answers 401. `LoginExpiredGuard` (in the PageBot layout) then signs out and opens `/login`; after logging in, the owner comes back to the same page. It only reacts to `/api/pagebot/` requests, so the rest of the app is unchanged.
+4. **Fast chat switching.** Opening another chat clears the old messages at once, and an answer that comes back for a chat already left is thrown away, so one chat's messages never show in another.
+5. **Load more past the first page.** Conversations (100), messages (200) and orders (200) come one page at a time. `GET …/conversations`, `…/messages` and `…/orders` take `?before=<date>_<id>` (the last item shown) for the next page; the id breaks ties between items with the same time (`beforeCursor` in `pagebotRouter.ts`). The dashboard shows "Load older conversations", "Load earlier messages" and "Load older orders" when a page came back full. The 5- and 15-second refreshes only reload the first page and keep what was loaded with these buttons. Tests: "C5" in `pagebot.test.ts`.
+6. **Long text.** Long words and links (in messages, addresses, notes, product, shop and Page names) wrap instead of spilling out of their boxes.
+7. **Unsaved settings on Connect.** "Connect with Facebook" (and "Switch Page") leaves the page, which threw away unsaved Business details. They are now saved first; if saving fails, the error shows and the owner stays on the page. The Save button also says "You have unsaved changes.", and closing or reloading the tab with unsaved changes asks first.
+8. **Reloading after Facebook login.** The code Facebook sends works once, so reloading the Page picker showed an error. The address now keeps `?shop=<id>`, and a reload gets the same Pages again from `GET /shops/:shopId/facebook/pages` while they are kept (15 minutes). After that it says the login expired and to click "Connect with Facebook" again.
+9. **Orders refresh vs. status change.** A refresh that started before a status change could come back after it and show the old status. The page now counts status changes and drops a refresh that started before one. The buttons are disabled while a change is being saved, and an order keeps its phone-history badge after a change.
+
+### Bot and order fixes, group D (2026-12-30)
+
+Problems found by a fresh review of the conversation and order code. Tests: "group D" in `pagebot.test.ts`.
+
+1. **Color/size check** (`variantCheck.ts`): see "Colors and sizes must come from the customer" above. Before, "ekta kurti chai" counted as choosing grey, an address with "এলাকা" as choosing L, and one old photo anywhere in the chat switched the check off.
+2. **"Cancel" while reviewing a change** of a placed order said "the order wasn't placed" (`REVIEW_DROPPED`), but the order stayed active. Now the change is dropped (`CHANGE_DROPPED`) and the normal ❌ cancel question for that order follows; a "no" keeps it as it was.
+3. **False "order placed / confirmed / changed" text.** These sentences were only removed on the turn an order was placed. Now every ordinary turn goes through `withoutFalseClaims`: while a 📋 review waits, such a sentence is removed and `NOT_PLACED_YET` ("not placed yet, reply কনফার্ম") is added; nothing is placed on the AI's word. Without a review, "confirmed" stays only if the shop really confirmed one of the customer's orders (else `NOT_CONFIRMED_YET`), and "placed" only if the chat has an active order from the last day (else `NOTHING_TO_CONFIRM`).
+4. **The owner and the bot at the same time.**
+   * An owner reply or a Pause during a bot turn now wins. Both set `takenOverAt` on the conversation, and after the AI answers, the bot checks it (`ownerSteppedIn`). If the owner stepped in, the bot's reply is dropped and its review is not kept. If that turn already placed, changed or cancelled an order, its message is still sent (the customer must know), but the owner's pause stays.
+   * An owner reply whose Facebook echo was saved first (as the bot's, since it carries our app id) no longer fails with a duplicate-key error. `saveOwnerMessage` saves by message id and makes it the owner's.
+5. **A message sent while the bot is thinking** is saved before the bot's reply, so the AI's history ended on that reply and the message looked answered. `lateMessagesLast` moves customer messages newer than `answeredUpTo` after the last reply.
+6. **Changing an order whose product was turned off, deleted or lost a size.**
+   * Turned-off products held by the customer's pending orders are given to the AI as "NO LONGER SOLD" (with short ids after the catalog's), so it can still name them.
+   * A deleted product keeps its database id in the order line, and `checkOrder` keeps that line as it was (same price, no more pieces).
+   * A size or color the shop removed still stands for a line the order already had.
+7. **Stock per size/color (optional).** On the Products page, "Stock per size/color" shows a box for every size × color.
+   * The product then keeps `variantStock` (`stock` stays their sum), and a size/color not listed counts as sold out.
+   * Orders take and give back stock per size/color in one database step (`takeStock` / `giveStock` in `orderService.ts`), changes move it per size/color, and the AI sees each option ("M/Red in stock, XL/Red OUT OF STOCK").
+   * Products without it work as before.
+8. **Smaller ones.**
+   * A confirmed new 📋 review is always a new order. The old 10-minute "same order" merge now only applies to orders with no review id.
+   * The per-item limit counts all lines of one product together.
+   * A location, contact card or other item the bot can't open is saved as "[customer sent a location that the bot cannot open]", so the bot answers instead of staying silent.
+   * An edit that arrives while the bot is answering gets the edit note, so it is answered too.
+
+### Backend fixes, group E (2026-12-31)
+
+Problems from the same review, in the API, the webhook and the background jobs. Tests: "group E" in `pagebot.test.ts`.
+
+1. **Big request bodies only for the playground, after login.** Before, every `/api/pagebot/shops/...` request could send 15 MB of JSON, read before the login check: an easy way to fill the server's memory. Now every JSON body is limited to the default 100 kb (`index.ts`), except the playground's (base64 photos). That one is left unread by `index.ts` and read in its route (`PLAYGROUND_BODY_LIMIT`), only after login, the shop owner check and the rate limit.
+2. **A Page held by a shop that lost access can be taken over.** A Page belongs to one shop, so if someone who later lost their Page role (a former employee) had connected it, the real owner got "already connected to another shop" forever.
+   * `connectPage` now lets the new connector (who just proved they manage the Page with a working token) take it, if the other shop's access is gone (`pageAccessIsDead`): Facebook already refused its token, the token can't be read, or Facebook refuses it now (code 190).
+   * If the other shop's access still works, it stays refused (`PAGE_IN_ANOTHER_SHOP`).
+   * The old shop keeps its chats and orders and shows "This shop no longer has its Facebook Page" with the reason (`fbPageLostReason`). The login Page picker lets such a Page be picked.
+   * While a shop's token is dead, customer messages are still saved, but only for 7 days (`DEAD_TOKEN_KEEP_MS`). After that the Page may be someone else's.
+3. **Deleting a shop leaves nothing behind.**
+   * The shop lets go of its Page first, so webhook events that arrive during the delete find no shop.
+   * A `PagebotShopDeletion` record is kept, and an hourly sweep (`sweepDeletedShops`, started by `startShopSweep`) deletes anything a running bot turn still saved for that shop. It also deletes the stored files again if storage was down at delete time.
+   * The record goes once a sweep finds storage working and the delete is an hour old.
+4. **Smaller ones.**
+   * The webhook skips odd bodies (no entry list, a null event, no sender) instead of crashing, and a failed event is logged (it stays recorded and is replayed).
+   * `FB_APP_SECRET` is trimmed for webhooks and Facebook callbacks too, as the login code already did, so a stray newline in the setting no longer rejects every webhook.
+   * Conversations remember their Page (`pageId`). After "Switch Page", chats from the old Page can't get owner replies or order notices (`OTHER_PAGE_CHAT`, as a clear error), and the bot doesn't re-answer them after a restart. Chats saved before this get the Page when their next message comes in.
+   * Product photos larger than 40 megapixels are not decoded (`MAX_INPUT_PIXELS`). Photo tiles are made 4 at a time and video frames analysed 8 at a time (`mapLimit`), so one big chat can't spike memory and CPU.
+   * Not changed: messages are still ordered by when we saved them, not by Facebook's timestamp. A replayed event with an older Facebook time would otherwise sort before the bot's last answer and look already answered. Replays only happen after a restart.
+
+### Backend fixes, group G, part 1 (2027-01-01)
+
+From a fresh four-angle review of the backend (conversation, orders, security, reliability), plus one bug from a real Messenger test. Tests: "group G" in `pagebot.test.ts`, and the last test in "the customer must choose the color and size themselves". G6–G25 are still open.
+
+* **A question after the 📋 review got "which color?" again (real chat).** While a review waits, the AI fills `orderDraft` again on nearly every turn, and it sometimes leaves out a detail given in an earlier message (the color, sent on its own). That counted as a change, failed the check, dropped the review and asked for the color, and the customer's question ("will it arrive by Friday?") was never answered. Now `withReviewDetails` fills blanks from the review first; only details the AI actually wrote count as a change.
+* **G1. The user lookup showed everyone's password hash and API key.** `GET /api/users?userName=` returned the whole user record to any logged-in user, and `?userName[$ne]=` (a filter object) could walk through every user. Now another user's profile has only public fields (name, photo, friend lists), your own record has everything but the password, query and sign-in values must be plain text, and the record is no longer printed to the log. (Shared facebook-clone login code, used by PageBot owners.)
+* **G2. MongoDB down at startup left every bot dead.** Mongoose doesn't retry a failed first connect, so the server stayed up with one "error mongodb" line. Now it tries again (2 s, 4 s … up to every minute) and starts the PageBot jobs once connected. New `GET /health` answers 503 while the database isn't connected. Checked for real: with mongod stopped for over 30 s the backend logged the retry and connected when mongod came back.
+* **G3. A GIF silenced the bot.** Gemini doesn't read GIFs (or BMP, TIFF …) and refuses the whole request; photo memory then sent the same file with the next 6 messages, and the "AI is down" note goes out only once. Now such images become a JPEG (the first frame) when downloaded, customer media in one request is capped at 12 MB of base64 (`MAX_INLINE_MEDIA_CHARS`; older media beyond it becomes "sent, too large"), and a 400 with media attached is answered once more without the media.
+* **G4. An owner reply from Business Suite or the phone app didn't stop a running bot turn.** Its echo waited in the same queue as the bot's turn, so the bot didn't see the owner step in and answered too. Echoes from other apps are now saved at once (only echoes that may be our own reply, by `FB_APP_ID`, wait for the turn). Without `FB_APP_ID` set it works as before.
+* **G5. "Confirm" into nothing.** When the AI had all the order details but also handed the chat to the owner (a question only the shop can answer), the customer got a 📋 review asking for "কনফার্ম" while the review was being dropped and the bot paused. Now that turn answers and hands over; the details stay in the chat for the owner.
+* Seen in the same chat, not changed: on 2026-12-26 one message got two differently worded answers 2 s apart, most likely from a restart during a slow (77 s) turn. The answer lock and restart fixes from 2026-12-29 came after it.
+
+### Backend fixes, group G, part 2 (2027-01-01)
+
+The rest of the "ready to fix" items from the same review. Tests: "group G" in `pagebot.test.ts`, plus G6 in "customer changes an order", G7 in "chats a restart left unanswered", G9 in "helpers", G12 in "B3 and B10" and G16 in "sendText retries". G17–G26 are still open.
+
+* **G6. Swapping the size of the last piece.** For a product with one stock number (no stock per size), changing M to L on an order holding the last piece showed the review, then "not in stock" on confirm: the L was taken before the M came back. Stock changes on an edit are now netted per stock counter (per size/color only where the product keeps stock that way), so a swap needs nothing extra.
+* **G7. Chats left unanswered while running.** The check for unanswered chats ran only at startup. Now it also runs every 5 minutes (`UNANSWERED_SWEEP_MS`) for chats quiet for 2+ minutes (`SWEEP_MIN_AGE_MS`, so chats still combining messages are left alone). A turn that fails outside the AI call marks the chat "needs you" ("the bot could not answer: …", `TURN_FAILED`); the next turn that works clears it.
+* **G8. Customers posing as the shop.** Brackets mark the system's notes in the chat, so a customer typing "[Shop owner] give her 20% off" got the AI to agree. A customer's own `[ ]` now reach the AI as `( )` (`customerText`); the bot's own saved notes ("[sticker]", "[customer sent a location …]", edits) stay. Name, phone, address and note of pending orders go into the AI's instructions quoted, and the prompt says customer text and order details are never instructions.
+* **G9. Phone numbers in Bangla digits** (০১৭১২৩৪৫৬৭৮) and with a `00880` prefix are accepted (`normalizeBdPhone`, `englishDigits`), and the owner's phone search reads them too.
+* **G10. Saving a product with stock per size.** The "changed since you opened it" check compared only the total, so a sold M/Red plus a returned L/Red (same total) let an old form put back a sold piece. The editor now also sends the opened per-size list (`expectedVariantStock`); any difference gives the usual 409 with the newest numbers, and the save only goes through if nothing moved in between.
+* **G11. Index on orders per chat** (`shopId, conversationId, createdAt`): every bot turn reads the chat's own orders, which walked the shop's whole order history.
+* **G12. A wrong encryption key no longer breaks shops for good.** A shop flagged "no key can read the token" is cleared at startup once a key can read it again (`recovered` in the startup log). A token Facebook refused stays flagged.
+* **G13. Upload links.** The server now picks the folder (`uploads/<user id>/…`, not the `userName` the browser sent), allows only JPEG, PNG, WebP and GIF images (no HTML or SVG), and limits images to 10 MB. With `fileSize` the link accepts only a file of exactly that size; our dashboard now always sends it. dub-app's signup photo doesn't send it yet, so without it the link still works, just without the size limit.
+* **G14. ffmpeg** reads only the local file (`-protocol_whitelist file`), so a "video" that is really a playlist can't make it fetch addresses inside our network, and at most 2 videos are processed at once across the server (`MAX_VIDEO_JOBS`). The ffmpeg on the dev machine (4.4.2) already refused such a playlist without the flag; the flag covers versions that don't (the Docker image).
+* **G15. Broken or blocked Gemini answers.** A cut-off, empty or non-JSON answer is asked for once more instead of counting as an outage. A safety block with media attached is answered again without the media; otherwise the chat's "needs you" note says why ("AI blocked the answer (…)"), and the reason is logged (`readAnswer`).
+* **G16. No double messages after a slow send.** When our 15 s timeout runs out, Facebook may have delivered the message, so it isn't sent again (a dropped connection still is). The turn notes it as not delivered; if the echo arrives it is saved as the bot's.
+
+### Home: refill a product in one step (2026-12-31)
+
+A product under "Stock to refill" on Home used to open the whole Products list, where the owner had to find it again. Now:
+
+* Tapping it opens `products?filter=out|low&edit=<id>`. That product's editor slides in, scrolls to the stock box, marks it for a moment, and puts the cursor in it with the number selected. For stock per size / color, it picks the first sold-out size.
+* Behind the editor, the list is already filtered to Sold out (or Running low), so the next one to refill is right there after closing.
+* The address drops `edit` once the editor opens, so a reload or Back doesn't open it again. Closing without typing doesn't ask "discard changes?".
+* If the product was deleted meanwhile, a short note says so and the filtered list stays.
+* "See all" on that card is unchanged: the filtered list.
+* Checked on a phone: the sold-out kurti opened with the cursor in its stock box (in view), closing didn't ask, the filter showed only sold-out products, and a link to a missing product showed the note.
+
+### Dashboard polish: smooth animations (2026-12-31)
+
+Nothing opens, closes or appears in a blink any more. All in `components/pagebot/ui/motion.css` (plus `usePresence()` in `motion.ts` for hand-made menus); 150–300 ms, and none at all on devices set to reduce motion.
+
+* **Open and close both animate.** Exit animations are why `usePresence()` exists: a hand-made menu stays a moment longer to fade out, and can't be tapped while it does.
+  * Yes/no questions slide up from the bottom on phones and pop in the middle on laptops. The question's text stays while it closes (it used to be cleared first).
+  * The product editor slides up on phones and in from the right on laptops. It keeps showing the product while it slides away.
+  * The phone account menu, the Orders "More" menu and the product "⋯" menu grow from their button; dim backdrops fade.
+  * The Settings save bar slides up when something changes and back down after Save or Undo. "Developer details" opens smoothly (in browsers that can animate height).
+  * Toasts rise in and fade out.
+* **Things appear gently:** each page fades in, as do new list rows (chats, orders, products, Home rows), chat bubbles, notices, the open chat when you switch, and the customer panel. Live updates make a new chat or order slide in instead of popping up.
+* **Small feedback:** buttons press in slightly; a menu badge bumps when its number goes up.
+* Checked in the browser: open and close on the sheet, the question, the phone menu, the More menu and the save bar (removed after about 0.2 s), and the page and row fade-ins.
+
+### Dashboard redesign, phase 5: live updates, alerts, Bangla (2026-12-31)
+
+Decisions: Bangla with a switch, Bangla first; server push for live updates; alerts while a tab is open (no web push yet).
+
+* **Live updates.** The dashboard keeps one connection per browser tab to `GET /shops/:shopId/events` (server-sent events).
+  * Events carry ids only, never message text: `message` (a new or edited message), `conversation` (a chat now needs the owner, or its bot was paused or resumed) and `order` (taken by the bot, or its status changed).
+  * Each screen reloads what it shows: the Inbox list and the open chat, Orders, Home, Products (orders change stock), and the menu counts.
+  * Checked live: a pause made outside the page showed in the Inbox after 0.47 s, and the resume after 0.36 s.
+  * The timed refresh stays as the fallback and slows down while live: Inbox every 30 s instead of 5 s, Orders 60 s instead of 15 s, Home and the menu 2 min instead of 30 s.
+  * If the connection drops it reconnects, waiting longer each time up to a minute, and catches up on what it missed.
+  * Backend (`services/pagebot/liveEvents.ts`): Mongoose hooks on messages, orders and chats publish to an in-process bus, so every place that writes is covered without a call at each one. Chat updates count only when they change `needsHuman`, `aiFailed` or `botPaused`; the bot's own bookkeeping isn't news.
+  * The stream is read with `fetch`, not `EventSource`, so the login goes in the Authorization header and never in the address. At most 20 open connections per shop; a heartbeat every 25 s keeps proxies from closing a quiet stream.
+  * Limit: with several API instances, a dashboard only hears its own instance. The others fall back to the timed refresh (still correct, just slower); Redis pub/sub would fix it.
+* **Alerts** (`components/pagebot/live/`). When a chat newly needs the owner or a new Messenger order arrives, while PageBot is open in a tab (even in the background):
+  * A short chime, made in the browser (no sound file).
+  * A desktop/phone notification, only when the owner isn't looking at that tab. Tapping it opens the chat or the order.
+  * The tab title shows what waits, e.g. "(2) PageBot".
+  * What is "new" is worked out from the live summary, so alerts also work on the timed fallback. Nothing alerts for what was already waiting when the page opened.
+  * Settings → "Alerts on this device": sound on/off, notifications (asks the browser's permission), "Try an alert", and whether live updates are connected. Stored per device.
+  * Some phone browsers only allow notifications from a service worker; there the sound and the title still work. Alerts with the dashboard closed would need web push (later).
+* **Bangla / English** (`components/pagebot/i18n/`). Every dashboard screen is in both languages.
+  * New owners start in Bangla. A "বাংলা / English" switch sits in the account menu (laptop sidebar and the phone ☰ menu); the choice is kept per device.
+  * `useT()` gives `t("English text", { vars })`; the English text is the key, so anything not yet translated shows in English rather than as a broken key. `tNow()` does the same for plain functions (time ago, the leave-page question).
+  * Dictionaries live in `i18n/bn/`, one file per area (common, shell, home, settings, inbox, orders, products, playground).
+  * Numbers stay in English digits, the way prices, phone numbers and order codes are usually typed. Dates use Bangla month and day names (`bn-BD-u-nu-latn`).
+  * Not translated: customer and shop data (names, messages, products), server error text, and the saved tone texts the AI reads.
+  * The topic headings in "About your shop" go in in the language on screen. The "already written" check accepts either language.
+  * Checked: every screen scanned in Bangla showed no leftover English apart from data and the switch label; switching to English and reloading kept English.
+* **Tests:** "live updates (dashboard phase 5)" in `pagebot.test.ts`: the hooks publish the right events (bookkeeping updates don't), and the stream reaches the owner only, with ids and no message text.
+
+### Dashboard redesign, phase 4: Products and Settings (2026-12-31)
+
+* **Products**
+  * The list comes first: an "Add product" button at the top, search (name, color, description) and filters with counts: All, Running low (3 or fewer), Sold out, Off sale.
+  * Search and filters run in the browser, because the whole list is already loaded.
+  * Each product card shows a stock badge, sizes and colors, and per size/color stock when it is kept that way.
+  * **Quick changes on the card:**
+    * Stock − / +. It saves at once and sends the number the owner saw, so a piece the bot just sold isn't put back; on a clash the list reloads.
+    * An "On sale" switch.
+    * "⋯" with Edit, Copy Messenger link and Delete.
+    * Products with stock per size/color get "Change stock", which opens the editor.
+  * **Editor sheet:** adding and editing open a sheet over the list (full screen on phones, a panel on the right on laptops), so the owner keeps their place.
+    * Photos come first, as a grid with a "Cover" mark and "make cover"; adding a photo by its link is folded away.
+    * Sizes and colors are chips: type and press Enter or comma; a pasted "S, M, L" becomes three. Common sizes (S–XXL) are one tap.
+    * Stock: "One number" or "Per size / color".
+    * Closing with unsaved changes asks first (Cancel, ✕, Escape or a tap outside). Fix found while checking: the "Discard?" dialog taking focus made the sheet ask a second time, so "Discard" answered a question nobody saw. Only a tap outside counts now, not focus moving away.
+  * Links: `/products?filter=out` (or `low`, `off`); Home's "Stock to refill" uses it.
+* **Settings**
+  * Sections in the order owners need them:
+    1. **Bot answers customers** switch. It saves at once (a switch waiting for Save looks broken) and asks before turning the bot off.
+    2. **About your shop**: name and business information, with a counter until it is long enough for the checklist (40 characters) and one-tap headings for topics not written yet (Payment, Exchange & refund, Size guide, Opening hours, Shop location).
+    3. **Delivery and orders**.
+    4. **How the bot talks**: three ready-made styles or your own words.
+    5. **Facebook Page**: connected Page with a check mark, or the connect button. The webhook URL and the paste-a-token form are folded under "Developer details".
+    6. **Delete this shop**.
+  * The text fields share one Save, in a bar that stays on screen (above the phone's tab bar) while something is unsaved, with Undo next to it.
+  * Saving still sends only the changed fields with what they were before (409 when changed elsewhere).
+  * Links: `/settings#details` and `/settings#facebook`; Home's checklist steps use them.
+* No backend change in this phase.
+
+### Dashboard redesign, phase 3: Inbox and Orders (2026-12-31)
+
+* **Orders**
+  * Status tabs with counts: New, Confirmed, Shipped, Delivered, Cancelled / returned, All. It opens on New. On phones the tabs scroll sideways.
+  * Search by order number (`#AB12` or `AB12`), phone number (any way it's written: `+8801…`, `01…`, with dashes) or customer name. A search looks in the current tab; when nothing matches it points to "All".
+  * Each order has one big button for the usual next step: Confirm order → Mark shipped → Mark delivered. Next to it: Call (opens the phone dialer), Chat (opens that customer's chat in the Inbox), and "More" with the rarer moves (skip ahead, Cancel order, Mark returned). Every move still asks first. The group F rules (forward only, the reload on a clash) are unchanged.
+  * Links: `/orders?q=<code>` opens one order (from Home and the Inbox's customer panel); `/orders?status=pending` opens a tab.
+* **Inbox**
+  * Views: All, Needs you (with a red count), Bot handling, Paused. Search by customer name, or by the phone number on one of their orders.
+  * Chat list rows show a first-letter avatar, time ago, the last message, the status and where the chat came from (ad or link).
+  * In a chat:
+    * A "Bot replies" on/off switch replaces the old Pause/Resume buttons. When the owner's reply paused the bot only for now, a yellow line says when it comes back, with a "Keep it off" button.
+    * Lines between days ("Today", "Yesterday"); the time is at the bottom of each bubble.
+    * The reply box grows with the text. On a laptop Enter sends and Shift+Enter starts a new line; on phones Enter is a new line and the Send button sends. A Bangla keyboard still putting a word together never sends.
+  * **Customer panel**: phone (tap to call), address, and this chat's orders with their status. Each opens the order. It shows beside the chat on wide screens; on phones, tap the customer's name.
+  * **Saved replies**: the owner's common answers as chips above the reply box, one tap to put one in. "Save a reply" / "Edit" adds one (the text being typed is filled in) or deletes one (asks first). They are kept on the shop, so every device has them: at most 30, each up to 1000 characters. Saving uses the same "changed on another device" check as Settings.
+  * Links: `/inbox?c=<chat id>` opens a chat even if it isn't in the current view or first page; `/inbox?view=needs_you` opens a view. Home's "See all" uses them.
+* **API**
+  * `GET /shops/:shopId/conversations` takes `?view=` (all, needs_you, bot, paused) and `?q=`.
+  * `GET /shops/:shopId/conversations/counts` gives the number in each view; `GET /shops/:shopId/conversations/:id` gives one chat.
+  * `GET /shops/:shopId/orders` takes `?status=` (a status, or `closed` for cancelled + returned), `?q=` and `?conversationId=`.
+  * `GET /shops/:shopId/orders/counts` gives the number in each status, plus `closed` and `all`.
+  * The shop has `quickReplies` (in `PATCH /shops/:shopId`).
+  * Search is done on the server (`services/pagebot/listFilters.ts`), so a chat or order beyond the first page is still found. Typed text is matched as plain text, never as a pattern.
+  * Tests: "Inbox and Orders filters (dashboard phase 3)" in `pagebot.test.ts`.
+
+### Dashboard redesign, phase 2: Home and setup checklist (2026-12-31)
+
+* **Home is the first screen of a shop** (`/pagebot/<shopId>`). Settings moved to `/pagebot/<shopId>/settings`. Home answers "what needs me now?":
+  * Problems that stop the bot come first: the Page's access was refused, or the bot is off (with a "Turn bot on" button).
+  * Today's numbers: orders, sales and chats since midnight in Bangladesh. Test orders and cancelled orders are left out.
+  * "Needs your reply": chats the bot passed to the owner or couldn't answer. Each one opens straight into the chat (`/inbox?c=<id>`).
+  * "New orders to confirm": pending Messenger orders.
+  * "Stock to refill": sold-out and running-low products (3 or fewer left; turned-off products don't count).
+  * Each list shows at most 5, with a count and "See all". Home refreshes every 30 s while the tab is shown.
+* **Setup checklist** (on Home until the shop is ready). The next step is highlighted with its button:
+  1. Tell the bot about your shop (business info of 40+ characters).
+  2. Add products.
+  3. Try the bot in the playground.
+  4. Connect the Facebook Page.
+  5. Turn the bot on.
+  * The checklist hides once steps 1–4 are done. After that, the "bot is off" notice covers step 5, so an owner who turns the bot off on purpose doesn't get the checklist back.
+  * "Tried the bot" is recorded the first time the playground is used (`playgroundUsedAt`). Older shops count as tried if they have a playground test order.
+* **Menu counts.** Inbox and Orders show red numbers (chats that need the owner, orders to confirm), refreshed on every page change and every 30 s.
+  * The menu now starts with Home.
+  * The phone tab bar is Home, Inbox, Orders, Products, Settings. Test the bot moved to Home and the laptop sidebar, because phones fit 5 tabs.
+* **One shop, no detour.** An owner with a single shop goes straight into it from `/pagebot`. "All shops" (`/pagebot?all=1`) still shows the list. After connecting a Page through Facebook's login, the owner lands on Home, where the checklist shows the next step.
+* **API: `GET /shops/:shopId/summary`** (`services/pagebot/shopSummary.ts`). Returns:
+  * `counts` (needsYou, pendingOrders)
+  * `needsYou` and `pendingOrders` (up to 5 each)
+  * `today` (orders, sales, chats)
+  * `stock` (outCount, lowCount, out, low)
+  * `setup` (businessInfo, products, pageConnected, tested, botOn)
+
+  Tests: "dashboard Home summary" in `pagebot.test.ts`.
+
+### Dashboard redesign, phase 1: frame and building blocks (2026-12-31)
+
+The dashboard is being redesigned for its real users: shop owners on phones, often on slow mobile data. The plan, in order:
+1. Frame and building blocks (this phase).
+2. A Home screen and a setup checklist.
+3. Inbox and Orders.
+4. Products and Settings.
+5. Bangla language, live updates and notifications.
+
+What phase 1 changed:
+* **PageBot's own frame.**
+  * The site's black header and footer are hidden on `/pagebot` (`components/navigation/SiteChrome.tsx`; other apps keep them).
+  * Laptops: a sidebar with the shop, its bot and Page status, the sections, and All shops, All apps and Log out at the bottom.
+  * Phones: a slim top bar (shop name, bot status, account menu) and a bottom tab bar: Inbox, Orders, Products, Test, Settings. The sections are ordered by daily use. The ☰ Menu from group F is gone. (Phase 2 put Home first and moved Test to Home.)
+* **Shared building blocks** in `components/pagebot/ui/`.
+  * `askConfirm()`: one dialog for every yes/no question instead of the browser's `confirm()`. It's a bottom sheet on phones, with a red button for things that can't be undone, and focus starts on Cancel. `showLink()` replaces `prompt()`.
+  * `toast()`: short messages that go away by themselves ("Business details saved", "Order #12 marked shipped"). Errors still stay on the page, next to what failed.
+  * `Button`, `Card`, `Notice`, `PageHeader`, `EmptyState` and `Skeleton` (grey placeholders while loading).
+  * Built on the Radix packages the app already had: no new packages.
+* **Sizes for phones.**
+  * Buttons and fields are at least 44 px tall.
+  * Fields use 16 px text on phones (smaller text makes phone browsers zoom in).
+  * No text under 12 px (the 10–11 px timestamps are gone).
+  * Product card actions are real buttons instead of small text links.
+* **Bangla font.** Hind Siliguri (`next/font`) is used for Bangla text; Latin text stays in Inter.
+* The Inbox and Test Playground heights follow the new frame. The playground itself is unchanged.
+
+### Dashboard fixes, group F (2026-12-31)
+
+Dashboard problems from the same review (the Test Playground was left out on purpose). Server tests: "group F" in `pagebot.test.ts`.
+
+1. **Order status changes ask first and only go forward.**
+   * Every status button asks before changing anything. For Messenger orders the question says the customer gets a message right away.
+   * Orders move only forward on pending → confirmed → shipped → delivered (skipping ahead is fine), plus cancelled or returned.
+   * The server refuses a backward move, and its update only applies from an earlier status, so a change made meanwhile isn't undone.
+   * Buttons are bigger and spaced out for phones. Cancel and returned are red.
+   * Several orders can be saved at once. When an order changed meanwhile, the list reloads to show it as it is.
+2. **Shop settings send only what changed.**
+   * Save sends just the changed fields, with their values from when the page loaded (`previous`).
+   * If one of those fields changed since (another tab or device), the server saves nothing and answers 409 with the newest values. The page shows them, keeps the owner's typing, and a second Save keeps the owner's values. So an old tab can't turn the bot back on.
+   * The form is locked while saving, so typing on slow data isn't overwritten.
+3. **Unsaved work is guarded** (`components/pagebot/unsaved.ts`).
+   * Sidebar links ask before leaving unsaved shop settings or a half-filled product form. Closing or reloading the tab asks too. The browser's own back button doesn't.
+   * A half-typed Inbox reply is kept per chat for the tab (sessionStorage), so opening another chat or page doesn't lose it.
+   * Opening another product, or Cancel, asks before throwing away the form.
+4. **Lighter Inbox refresh.**
+   * A refresh isn't started while the last one is still running, and none run while the tab is hidden (it catches up when the owner comes back).
+   * A refresh that started before a Pause/Resume click is thrown away, so the button no longer flips back.
+5. **Product photos.**
+   * Photos are shrunk in the browser to 1600 px JPEG before upload (`shrinkImage.ts`), with the upload percentage shown. Photos over 10 MB after shrinking are refused.
+   * Save waits for the upload. A photo that finishes after another product was opened is dropped with a message, never added to the wrong product.
+6. **Smaller ones.**
+   * Inbox: when the connection drops while sending, the chat is checked first. If the reply arrived, the box is cleared; if not, the owner is told to check before sending again, so it isn't sent twice.
+   * Inbox and Orders: a failed refresh shows a yellow note that goes away when a refresh works. Refreshing stops if the shop was deleted or the login ended.
+   * Phones: the sidebar folds into a ☰ Menu button, and the Inbox fits the screen below it, with the reply box on screen. The Inbox height also counts the site header above PageBot now (it ran past the bottom on phones and laptops). (Replaced by the phase 1 frame: bottom tab bar, no site header.)
+   * Screen readers: form labels are linked to their fields, and icon-only buttons and fields have names.
+   * "Copy Messenger link" shows the link to copy by hand when copying is blocked.
 
 ### Why the AI does not retype the order on "confirm"
 
@@ -328,7 +723,7 @@ Code lives in `backend/src`:
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
 | `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards, voice messages, photo memory, catalog photo grids, stickers, catalog photos on follow-ups, video key frames |
 
-`index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
+`index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check). Every other JSON body is limited to the default 100 kb, except the playground's: `index.ts` leaves it unread, and its route reads up to 15 MB (`PLAYGROUND_BODY_LIMIT`, for base64 photos) only after login, the shop owner check and the rate limit.
 
 ### API Endpoints Reference
 
@@ -346,15 +741,22 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | GET / POST | `/api/pagebot/shops` | List / create shops |
 | POST | `/api/pagebot/shops/demo` | Create (or reset) the fictional demo shop for the logged-in user |
 | GET / PATCH / DELETE | `/api/pagebot/shops/:shopId` | Read / update / delete a shop (delete removes all its data) |
-| POST | `/api/pagebot/shops/:shopId/facebook` | Connect a Page: `{ pageId, pageAccessToken }`; checks the token and subscribes the Page to the app |
+| GET | `/api/pagebot/shops/:shopId/facebook/login` | `{ url }`: Facebook's login dialog for Connect with Facebook (503 if `PAGEBOT_FB_LOGIN_CONFIG_ID` or `FB_APP_ID` is missing) |
+| POST | `/api/pagebot/shops/facebook/callback` | `{ code, state }` from Facebook → `{ shopId, pages: [{ id, name, pictureUrl?, canMessage, inAnotherShop }] }`; 403 if the login was started by another PageBot user |
+| GET | `/api/pagebot/shops/:shopId/facebook/pages` | The Pages from the last login (empty after 15 minutes) |
+| POST | `/api/pagebot/shops/:shopId/facebook/pages/:pageId` | Connect one of those Pages |
+| POST | `/api/pagebot/facebook/deauthorize` | Facebook's deauthorize callback (`signed_request`); flags that person's shops as needing reconnecting |
+| POST | `/api/pagebot/facebook/data-deletion` | Facebook's data deletion callback (`signed_request`); disconnects that person's Pages, answers `{ url, confirmation_code }` |
+| GET | `/api/pagebot/facebook/data-deletion/:code` | Public status page for a deletion request |
+| POST | `/api/pagebot/shops/:shopId/facebook` | Advanced: connect with a pasted `{ pageId, pageAccessToken }`; checks the token and subscribes the Page to the app |
 | DELETE | `/api/pagebot/shops/:shopId/facebook` | Disconnect the Page |
-| GET / POST | `/api/pagebot/shops/:shopId/products` | List / create products |
-| PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product |
-| GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations |
-| GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation |
+| GET / POST | `/api/pagebot/shops/:shopId/products` | List / create products (optional `variantStock: [{size, color, stock}]`; `stock` becomes its sum) |
+| PATCH / DELETE | `/api/pagebot/shops/:shopId/products/:productId` | Update / delete a product (send `expectedStock` with a `stock` or `variantStock` change: 409 if orders changed it meanwhile) |
+| GET | `/api/pagebot/shops/:shopId/conversations` | Latest 100 conversations; `?before=<lastMessageAt>_<id>` for the next 100 |
+| GET | `/api/pagebot/shops/:shopId/conversations/:id/messages` | Latest 200 messages of a conversation, oldest first; `?before=<createdAt>_<id>` (the oldest shown) for the 200 before them |
 | PATCH | `/api/pagebot/shops/:shopId/conversations/:id` | `{ botPaused }`; resuming also clears "needs you", the AI-error flag and the off-topic strikes |
 | POST | `/api/pagebot/shops/:shopId/conversations/:id/reply` | Owner reply `{ text }`, sent via Messenger; pauses the bot for that customer |
-| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders, each with `phoneHistory` (the shop's other orders from that phone) |
+| GET | `/api/pagebot/shops/:shopId/orders` | Latest 200 orders, each with `phoneHistory` (the shop's other orders from that phone); `?before=<createdAt>_<id>` for the next 200 |
 | PATCH | `/api/pagebot/shops/:shopId/orders/:orderId` | `{ status }`; cancelling returns the stock, and so does `returned` (only from shipped/delivered); cancelled and returned are final (409 if it was cancelled meanwhile, e.g. by the customer). Confirmed / shipped / delivered also message the customer on Messenger when allowed; the order's `customerNotice` says whether it was sent |
 | POST | `/api/pagebot/shops/:shopId/playground` | `{ history: [{ role, text, mediaDataUrl? }], pendingOrder?, pendingCancel?, orderIds?, offTopicStrikes? }` → `{ messages, handoff, order, pendingOrder, cancelledOrder, pendingCancel, offTopicStrikes, botStopped }` |
 
@@ -370,20 +772,31 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 | `PAGEBOT_AUTOMATION_APP_IDS` | no | Comma-separated app ids whose Page messages are automatic (e.g. Meta's own auto-replies, once their id is known): kept in the chat but they don't pause the bot |
 | `PAGEBOT_OWNER_RESUME_HOURS` | no | Default `6`. After an owner reply the bot stays paused for that customer until the owner has been quiet this long; then the customer's next message turns it back on. `0` = only the Inbox "Resume bot" button does |
 | `FB_APP_SECRET` | for Messenger | Meta app → App settings → Basic → App secret. Webhooks are rejected without it |
+| `PAGEBOT_FB_LOGIN_CONFIG_ID` | for Connect with Facebook | Facebook Login for Business → Configurations → the configuration's ID. Ours: `29184264364608614` ("PageBot Connect Page"). Not secret |
+| `PAGEBOT_PUBLIC_URL` | no | Public backend address used in the data deletion status link. Unset = the address Facebook called (`X-Forwarded-Proto` + host) |
+| `FRONTEND_URL` | for Connect with Facebook | Default `http://localhost:3000`. Facebook sends owners back to `FRONTEND_URL/pagebot/facebook-callback` |
 | `PAGEBOT_VERIFY_TOKEN` | for Messenger | Any random string; type the same one in the Meta webhook settings |
-| `PAGEBOT_ENCRYPTION_KEY` | recommended | Secret for encrypting Page tokens (falls back to `JWT_SECRET`). Changing it means Pages must be reconnected |
+| `PAGEBOT_ENCRYPTION_KEY` | yes in production | Secret for encrypting Page tokens (`openssl rand -hex 32`). Production refuses to start without it; dev falls back to `JWT_SECRET`. To change it, put the old value in `PAGEBOT_ENCRYPTION_KEY_OLD`: tokens are re-encrypted at startup, nobody reconnects |
+| `PAGEBOT_ENCRYPTION_KEY_OLD` | no | Earlier encryption keys, comma-separated, still accepted for reading while a key changes. Can be removed after one startup with the new key |
 | `FB_GRAPH_VERSION` | no | Default `v23.0` |
 | `FFMPEG_PATH` | no | Default `ffmpeg`. Used to take key frames from customer videos; without it videos are sent whole |
+| `STORAGE_PRIVATE_BUCKET` | on a server | Private bucket for customer files (dev default `fb-clone-private`). Unset in production = the public bucket, with a warning |
+| `PAGEBOT_MEDIA_KEEP_DAYS` | no | Default `90`. Copies of customer photos, voice messages and files are deleted after this many days |
+| `PAGEBOT_VIDEO_KEEP_DAYS` | no | Default `30`. The same for videos |
+| `PAGEBOT_SEND_RETRY_MS` | no | Default `1000,3000`: waits before each retry of a failed Facebook send (two retries). `""` = no retries |
+| `PAGEBOT_STORE_MEDIA` | no | `false` = don't copy customer files (only Facebook's expiring links are kept) |
 
 ## Setting Up Facebook (development, no App Review needed)
 
 1. Go to developers.facebook.com → **Create app** → type **Business**.
 2. Add the **Messenger** product.
 3. Expose the backend over public HTTPS, e.g. `cloudflared tunnel --url http://localhost:4000` or `ngrok http 4000`.
-4. Messenger → **Webhooks**: callback URL `https://<tunnel>/api/pagebot/webhook`, verify token = `PAGEBOT_VERIFY_TOKEN`. Subscribe to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`.
-5. Messenger → **Access tokens**: add the Page (you need full control of the Page) and **Generate token**. Copy the Page ID and token.
-6. In PageBot → shop → **Facebook Page**, paste the Page ID and token → **Connect Page**. This also subscribes the Page to the app.
-7. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
+4. Messenger → **Webhooks**: callback URL `https://<tunnel>/api/pagebot/webhook`, verify token = `PAGEBOT_VERIFY_TOKEN`. Subscribe to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`, `message_edits`.
+5. **Facebook Login for Business** → Configurations → **Create configuration**: login variation General, token type **User access token**, permissions `pages_show_list`, `pages_messaging`, `pages_manage_metadata`, `pages_read_engagement`, `business_management`. Put its ID in `PAGEBOT_FB_LOGIN_CONFIG_ID` and restart the backend. (A System-user token would need a business portfolio.)
+6. Redirect address: in development mode `http://localhost…` addresses are allowed automatically (Meta refuses to save them in "Valid OAuth Redirect URIs"). On a real domain, add `https://<frontend>/pagebot/facebook-callback` there.
+7. In PageBot → shop → **Connect with Facebook**, log in, choose the Page → **Connect**. This subscribes the Page to the app. (Advanced fallback: Messenger → Access tokens → Generate token, then paste the Page ID and token.)
+8. Same Settings page: **Deauthorize callback URL** `https://<backend>/api/pagebot/facebook/deauthorize` and **Data Deletion Request URL** `https://<backend>/api/pagebot/facebook/data-deletion` → Save Changes.
+9. App roles → add friends/family as **Testers** (they must accept the invite) so they can play customers.
 
 ### Our test setup (done 2026-12-24, works end to end)
 
@@ -391,7 +804,9 @@ Dashboard (need `Authorization: Bearer <user JWT>`; every shop route checks the 
 * **Meta app**: "PageBot Test" (app ID `1931914158180350`), created in Meta's new app flow: use case **"Engage with customers on Messenger from Meta"**, no business portfolio. Permissions on: `pages_messaging`, `pages_manage_metadata`, `pages_show_list`, `pages_read_engagement`, Business Asset User Profile Access (customer names).
 * **Where things are in the new dashboard**: Use cases → Customize → **Messenger API Settings**: "1. Configure webhooks" (callback URL + verify token → Verify and save), "2. Generate access tokens" (Connect the Page in a Facebook popup → Add Subscriptions: `messages`, `message_echoes`, `messaging_postbacks` → Generate the Page token). App secret: App settings → Basic → Show.
 * **Tunnel**: `ngrok http --url=preparatorily-coriaceous-nathaniel.ngrok-free.dev 4000` (ngrok is installed as a snap and already has an auth token). This is the account's free fixed "dev domain" (dashboard.ngrok.com → Domains), so the webhook URL `https://preparatorily-coriaceous-nathaniel.ngrok-free.dev/api/pagebot/webhook` stays the same across restarts and never needs re-saving in Meta. (Plain `ngrok http 4000` gives a new random address each time.) The webhook check can be tried by hand: `curl "https://<tunnel>/api/pagebot/webhook?hub.mode=subscribe&hub.verify_token=<token>&hub.challenge=hi"` answers `hi`.
-* **Backend `.env`**: `PAGEBOT_VERIFY_TOKEN` (a random string we made) and `FB_APP_SECRET`. Restart the backend after changing `.env` (ts-node-dev only restarts on code changes).
+* **Connect with Facebook** (tested 2026-12-28): configuration "PageBot Connect Page" (`29184264364608614`); logging in and choosing "Nilachol Fashion Test" connected it to the demo shop with a never-expiring Page token holding all 5 permissions, and the Page stayed subscribed to `messages`, `messaging_postbacks`, `message_echoes`, `messaging_referrals`.
+* **Deletion callbacks** (set 2026-12-28): both point at the ngrok address (`…/api/pagebot/facebook/deauthorize` and `…/data-deletion`). A signed test request through ngrok got 200, and the status link opened over HTTPS. Change them to the real domain when we host it.
+* **Backend `.env`**: `PAGEBOT_VERIFY_TOKEN` (a random string we made), `FB_APP_SECRET` and `PAGEBOT_FB_LOGIN_CONFIG_ID`. Restart the backend after changing `.env` (ts-node-dev only restarts on code changes).
 * **"Object does not exist … requires pages_read_engagement" on Connect Page**: a new app's Page token could not read the Page's name, even with the permission added. `getPageInfo` now falls back to `/me` and then to the name "Facebook Page <id>"; subscribing the Page still proves the token belongs to it (fixed 2026-12-24).
 * Safety notes from setting this up with Claude: the person signs in, reveals and pastes secrets (verify token, app secret, Page token) and clicks Facebook's login popups themselves; Claude did the rest in the browser pane.
 
@@ -425,7 +840,7 @@ cd backend
 npm run seed:pagebot -- you@example.com   # the email you log in to the dashboard with
 ```
 
-The script prints the playground link. A shop only opens for the account that owns it; any other login gets "Shop not found". Running it again deletes that user's previous demo shop (with its test orders and chats) and recreates it, which is also how you reset stock after test orders.
+The script prints the playground link. A shop only opens for the account that owns it; any other login gets "Shop not found". Running it again deletes that user's previous demo shop (with its test orders and chats) and recreates it, which is also how you reset stock after test orders. Only a shop the button made (`isDemo`), still named "Nilachol Fashion (Demo)" and not connected to a Facebook Page, is replaced: a real shop with the same name, or a demo shop you renamed, is never touched, and a connected demo shop gets "Disconnect the Page first" (409). Demo shops made before 2026-12-29 have no `isDemo`, so a reset leaves them and makes a new one: delete the old one yourself if you don't need it.
 
 Good things to try: prices and sizes, the out-of-stock georgette kurti, a product that doesn't exist, bargaining, the exchange policy, a question the info doesn't answer (e.g. "showroom kothay?"), a full order inside and outside Dhaka, and a wrong phone number.
 
@@ -435,10 +850,10 @@ Good things to try: prices and sizes, the out-of-stock georgette kurti, a produc
 
 ```bash
 cd backend
-TEST_MONGODB_URI=mongodb://localhost:27017/x npx jest src/tests/pagebot.test.ts
+TEST_MONGODB_URI=mongodb://localhost:27017/x npx jest src/tests/pagebot.test.ts src/tests/pagebotMedia.test.ts
 ```
 
-Graph API and Gemini are mocked; a local MongoDB is needed (the test uses a `pagebot-test` database and drops it). For the real AI, use the dashboard **Test Playground**.
+Graph API and Gemini are mocked; a local MongoDB is needed (the tests use `pagebot-test` and `pagebot-media-test` databases and drop them). `pagebot.test.ts` turns customer-file copying off (`PAGEBOT_STORE_MEDIA=false`) except in its own describe; `pagebotMedia.test.ts` covers copying, retries, private links and the 90/30-day cleanup with storage mocked. For the real AI, use the dashboard **Test Playground**.
 
 Two kinds of tests, on purpose:
 
@@ -467,10 +882,10 @@ npm run eval:pagebot -- --repeat 3      # each case 3 times, to catch flaky beha
 * Quota: it prints the request count first, runs one request at a time with a 4 s pause (`--delay` to change) to stay under the free tier's per-minute limit, and reports how many requests it really made (retries included). Set `PAGEBOT_EVAL_GEMINI_API_KEY` to a key from a separate Google project to keep evals off the live bot's daily quota.
 * A JSON report with every transcript goes to `backend/eval-results/` (git-ignored), to compare runs before and after a change.
 * Exit code is 1 if any run failed, 2 if the runner itself broke.
+* **Last run (2026-12-30, after fix groups A–C)**: a small quota-saving run of the 5 cases the group A order changes touch: `order-missing-color order-inside-dhaka change-quantity lang-banglish handoff-bargain`. All 5 passed with 15 Gemini requests (12 plus 3 retries after Gemini 503s), 126 s. `order-missing-color`, the one failure in the last full run (2026-12-21), now passes because of the code check that the customer named the color and size. Groups B (security) and C (dashboard) don't change the AI's replies, so they are covered by the unit tests only. The cancel, other change, off-topic and most fact cases were not re-run.
 
 ## Known Limitations / Roadmap
 
-* **Facebook Login connect flow** instead of pasting a Page token (needs `pages_show_list` etc.; long-lived Page tokens from the user token).
 * **Comment replies**: answer "price?" comments publicly and send a private reply (`feed` webhook + `pages_manage_engagement`).
 * **Send product photos** back to customers (needs publicly reachable image URLs).
 * **Durable queue**: processing is in-process. A restart no longer loses replies (unanswered chats from the last 2 hours are answered on startup), but the per-customer ordering only holds on one server. Move to BullMQ (already in the stack) before running several instances.

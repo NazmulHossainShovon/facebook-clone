@@ -1,12 +1,11 @@
 import crypto from "crypto";
 import mongoose from "mongoose";
 import { IPagebotShop } from "../../models/pagebotShopModel";
-import { PagebotProduct } from "../../models/pagebotProductModel";
+import { IPagebotProduct, PagebotProduct } from "../../models/pagebotProductModel";
 import {
   IPagebotOrder,
   IPagebotOrderItem,
   FINAL_ORDER_STATUSES,
-  PAGEBOT_ORDER_STATUSES,
   PagebotOrder,
 } from "../../models/pagebotOrderModel";
 import { AiOrder } from "./aiResponder";
@@ -24,15 +23,25 @@ function newCode(): string {
   return Array.from(bytes, (b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join("");
 }
 
-/** Accepts 01XXXXXXXXX, +8801XXXXXXXXX, 8801..., with spaces or dashes. Returns 01XXXXXXXXX. */
+/** Bangla digits (০-৯) as English ones. Customers often type their phone number in Bangla (G9). */
+export const englishDigits = (text: string) => text.replace(/[০-৯]/g, (d) => String(d.charCodeAt(0) - 0x09e6));
+
+/** Accepts 01XXXXXXXXX, +8801XXXXXXXXX, 008801..., 8801..., in English or Bangla digits, with spaces or dashes. Returns 01XXXXXXXXX. */
 export function normalizeBdPhone(raw: string): string | null {
-  const digits = (raw || "").replace(/[^\d]/g, "").replace(/^880/, "0").replace(/^88(?=01)/, "");
+  const digits = englishDigits(raw || "").replace(/[^\d]/g, "").replace(/^00(?=880)/, "").replace(/^880/, "0").replace(/^88(?=01)/, "");
   return /^01[3-9]\d{8}$/.test(digits) ? digits : null;
 }
 
-/** True when two AI orders describe the same thing (ignoring case, spacing and phone format). */
+/** Letters and digits only, lowercased: "House-2, Mirpur 10." and "house 2 mirpur-10" are the same. */
+const plain = (v?: string) => (v || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+/**
+ * True when two AI orders describe the same thing, ignoring case, spacing, punctuation and phone
+ * format. The AI often retypes the reviewed details along with a "confirm" ("Mirpur 10" becomes
+ * "Mirpur-10"): that must still count as the same order, or the customer gets a new review forever.
+ */
 export function sameOrder(a: AiOrder, b: AiOrder): boolean {
-  const text = (v?: string) => (v || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const text = plain;
   const items = (o: AiOrder) =>
     o.items
       .map((i) => [i.productId, text(i.size), text(i.color), Math.max(1, Math.floor(Number(i.quantity) || 1))].join(":"))
@@ -48,6 +57,38 @@ export function sameOrder(a: AiOrder, b: AiOrder): boolean {
   );
 }
 
+/**
+ * While a 📋 review waits, the AI fills "orderDraft" again on almost every turn, and it sometimes
+ * leaves out a detail the customer gave in an earlier message (a color sent on its own, say). A
+ * blank is not a change: it is filled from the review. Without this, asking "will it arrive by
+ * Friday?" after the review dropped the review and asked for the color again (seen in a real chat,
+ * 2027-01-01). Only blanks are filled; anything the AI did write stays, so real changes still count.
+ */
+export function withReviewDetails(draft: AiOrder, review: AiOrder): AiOrder {
+  if ((draft.replacesOrder || "") !== (review.replacesOrder || "")) return draft;
+  const blank = (v?: string) => !(v || "").trim();
+  const items = draft.items.map((item) => {
+    if (!blank(item.size) && !blank(item.color)) return item;
+    const fits = review.items.filter(
+      (r) =>
+        String(r.productId) === String(item.productId) &&
+        (blank(item.size) || plain(item.size) === plain(r.size)) &&
+        (blank(item.color) || plain(item.color) === plain(r.color))
+    );
+    if (fits.length !== 1) return item; // none, or two lines of the product: can't tell which one
+    return { ...item, size: blank(item.size) ? fits[0].size : item.size, color: blank(item.color) ? fits[0].color : item.color };
+  });
+  return {
+    ...draft,
+    customerName: blank(draft.customerName) ? review.customerName : draft.customerName,
+    phone: blank(draft.phone) ? review.phone : draft.phone,
+    address: blank(draft.address) ? review.address : draft.address,
+    deliveryArea: draft.deliveryArea || review.deliveryArea,
+    note: blank(draft.note) ? review.note : draft.note,
+    items,
+  };
+}
+
 function pick(value: string | undefined, allowed: string[]): string | undefined | false {
   if (!allowed.length) return value || undefined;
   if (!value) return false;
@@ -55,7 +96,56 @@ function pick(value: string | undefined, allowed: string[]): string | undefined 
   return match ?? false;
 }
 
+// ---- Stock -------------------------------------------------------------------------------------
+// A product has one stock number, or (optionally) stock per size/color in variantStock. With
+// variants, `stock` is kept equal to their sum, so lists and the catalog keep reading `stock`.
+
+type StockLine = { productId: mongoose.Types.ObjectId | string; size?: string; color?: string; quantity: number };
+const variantOf = (size?: string, color?: string) => ({ size: size || "", color: color || "" });
+const lineKey = (l: StockLine) => `${l.productId}|${l.size || ""}|${l.color || ""}`;
+
+/** Pieces of this size/color that can be sold now (the whole stock when the product has no variants). */
+export function stockFor(product: Pick<IPagebotProduct, "stock" | "variantStock">, size?: string, color?: string): number {
+  if (!product.variantStock?.length) return product.stock;
+  const v = variantOf(size, color);
+  return product.variantStock.find((e) => e.size === v.size && e.color === v.color)?.stock ?? 0;
+}
+
+/** Takes stock for one line in one database step. False when there isn't enough. */
+async function takeStock(shopId: mongoose.Types.ObjectId, line: StockLine): Promise<boolean> {
+  const v = variantOf(line.size, line.color);
+  const fromVariant = await PagebotProduct.findOneAndUpdate(
+    { _id: line.productId, shopId, variantStock: { $elemMatch: { ...v, stock: { $gte: line.quantity } } } },
+    { $inc: { "variantStock.$.stock": -line.quantity, stock: -line.quantity } }
+  );
+  if (fromVariant) return true;
+  // No stock per size/color on this product: take from the one number
+  const plainStock = await PagebotProduct.findOneAndUpdate(
+    { _id: line.productId, shopId, "variantStock.0": { $exists: false }, stock: { $gte: line.quantity } },
+    { $inc: { stock: -line.quantity } }
+  );
+  return Boolean(plainStock);
+}
+
+/** Puts stock back for one line (to its size/color when the product still lists it). */
+async function giveStock(shopId: mongoose.Types.ObjectId, line: StockLine): Promise<void> {
+  const v = variantOf(line.size, line.color);
+  const toVariant = await PagebotProduct.updateOne(
+    { _id: line.productId, shopId, variantStock: { $elemMatch: v } },
+    { $inc: { "variantStock.$.stock": line.quantity, stock: line.quantity } }
+  );
+  if (!toVariant.matchedCount) await PagebotProduct.updateOne({ _id: line.productId, shopId }, { $inc: { stock: line.quantity } });
+}
+
 export type OrderOutcome = { ok: true; order: IPagebotOrder } | { ok: false; reason: string };
+
+/** The most pieces of one item the bot takes in an order when the shop set no limit. */
+export const DEFAULT_MAX_QUANTITY = 10;
+export const maxQuantity = (shop: IPagebotShop) =>
+  shop.maxQuantityPerItem && shop.maxQuantityPerItem > 0 ? shop.maxQuantityPerItem : DEFAULT_MAX_QUANTITY;
+/** Said when a customer asks for more pieces than the shop's limit: the shop handles bulk orders. */
+export const bulkReason = (name: string, max: number) =>
+  `${name} একসাথে ${max}টার বেশি নিতে চাইলে শপ থেকে আপনার সাথে কথা বলা হবে`;
 
 /** An order that passed every check but is not saved and has no stock reserved. */
 export type CheckedOrder = {
@@ -77,9 +167,14 @@ export type CheckedOrder = {
 export async function checkOrder(
   shop: IPagebotShop,
   input: AiOrder,
-  /** When changing a placed order: its items, whose reserved stock counts as available again. */
-  freedItems: IPagebotOrderItem[] = []
-): Promise<{ ok: true; order: CheckedOrder } | { ok: false; reason: string }> {
+  /**
+   * When changing a placed order: that order. Its reserved stock counts as available again, items
+   * it already has keep the price they were ordered at (even if the product was turned off since),
+   * and the delivery charge stays the same while the area does.
+   */
+  editing?: Pick<IPagebotOrder, "items" | "deliveryArea" | "deliveryCharge">
+): Promise<{ ok: true; order: CheckedOrder } | { ok: false; reason: string; bulk?: true }> {
+  const freedItems = editing?.items ?? [];
   const customerName = (input.customerName || "").trim();
   if (!customerName) return { ok: false, reason: "আপনার নামটা বলুন" };
   const phone = normalizeBdPhone(input.phone);
@@ -93,25 +188,71 @@ export async function checkOrder(
     if (!mongoose.isValidObjectId(item.productId)) {
       return { ok: false, reason: "একটা প্রোডাক্ট খুঁজে পাচ্ছি না" };
     }
-    const product = await PagebotProduct.findOne({ _id: item.productId, shopId: shop._id, active: true });
-    if (!product) return { ok: false, reason: "একটা প্রোডাক্ট খুঁজে পাচ্ছি না" };
+    const oldLines = freedItems.filter((i) => String(i.productId) === String(item.productId));
+    const alreadyOrdered = oldLines.length > 0;
+    const product = await PagebotProduct.findOne({
+      _id: item.productId,
+      shopId: shop._id,
+      ...(alreadyOrdered ? {} : { active: true }),
+    });
     const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
-    const size = pick(item.size, product.sizes);
+    const sameText = (a?: string, b?: string) => (a || "").trim().toLowerCase() === (b || "").trim().toLowerCase();
+    if (!product) {
+      // Deleted since the order was placed: a line the order already had stays as it was (no more pieces)
+      const old = oldLines.find((i) => sameText(i.size, item.size) && sameText(i.color, item.color));
+      if (old && quantity <= old.quantity) {
+        items.push({ productId: old.productId, name: old.name, size: old.size, color: old.color, quantity, unitPrice: old.unitPrice });
+        continue;
+      }
+      return { ok: false, reason: "একটা প্রোডাক্ট খুঁজে পাচ্ছি না" };
+    }
+    if (quantity > maxQuantity(shop)) return { ok: false, reason: bulkReason(product.name, maxQuantity(shop)), bulk: true };
+    // A size or color the shop removed since still stands for a line the order already had
+    let size = pick(item.size, product.sizes);
+    const oldSize = oldLines.find((i) => sameText(i.size, item.size));
+    if (size === false && oldSize) size = oldSize.size || undefined;
     if (size === false) return { ok: false, reason: `${product.name} এর সাইজ বলুন (${product.sizes.join(", ")})` };
-    const color = pick(item.color, product.colors);
+    let color = pick(item.color, product.colors);
+    const oldColor = oldLines.find((i) => sameText(i.color, item.color));
+    if (color === false && oldColor) color = oldColor.color || undefined;
     if (color === false) return { ok: false, reason: `${product.name} এর কালার বলুন (${product.colors.join(", ")})` };
+    // The order being changed holds some stock already: it counts as available for it
+    const variants = Boolean(product.variantStock?.length);
     const freed = freedItems
       .filter((i) => String(i.productId) === String(product._id))
+      .filter((i) => !variants || ((i.size || "") === (size || "") && (i.color || "") === (color || "")))
       .reduce((sum, i) => sum + i.quantity, 0);
-    if (product.stock + freed < quantity) return { ok: false, reason: `${product.name} এই পরিমাণে স্টকে নেই` };
-    items.push({ productId: product._id, name: product.name, size, color, quantity, unitPrice: product.price });
+    if (stockFor(product, size, color) + freed < quantity) {
+      const which = variants ? ` (${[size, color].filter(Boolean).join(", ")})` : "";
+      return { ok: false, reason: `${product.name}${which} এই পরিমাণে স্টকে নেই` };
+    }
+    // A line the order already had keeps its price: changing the address must not re-price the order
+    const kept = freedItems.find(
+      (i) => String(i.productId) === String(product._id) && (i.size || undefined) === size && (i.color || undefined) === color
+    );
+    items.push({ productId: product._id, name: product.name, size, color, quantity, unitPrice: kept ? kept.unitPrice : product.price });
   }
   if (!items.length) return { ok: false, reason: "অর্ডারে কোনো প্রোডাক্ট নেই" };
+  // The per-item limit counts all lines of one product together ("5 M + 5 M + 5 L" is 15 pieces)
+  const perProduct = new Map<string, { name: string; quantity: number }>();
+  for (const i of items) {
+    const key = String(i.productId);
+    const sum = perProduct.get(key) ?? { name: i.name, quantity: 0 };
+    sum.quantity += i.quantity;
+    perProduct.set(key, sum);
+  }
+  for (const { name, quantity } of perProduct.values()) {
+    if (quantity > maxQuantity(shop)) return { ok: false, reason: bulkReason(name, maxQuantity(shop)), bulk: true };
+  }
 
   const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
   const deliveryArea = input.deliveryArea === "outside_dhaka" ? "outside_dhaka" : "inside_dhaka";
   const deliveryCharge =
-    deliveryArea === "outside_dhaka" ? shop.deliveryChargeOutsideDhaka : shop.deliveryChargeInsideDhaka;
+    editing && editing.deliveryArea === deliveryArea
+      ? editing.deliveryCharge
+      : deliveryArea === "outside_dhaka"
+        ? shop.deliveryChargeOutsideDhaka
+        : shop.deliveryChargeInsideDhaka;
   return {
     ok: true,
     order: {
@@ -137,27 +278,32 @@ export async function createOrderFromAi(
   if (!checked.ok) return checked;
   const { items } = checked.order;
 
-  // Same items from the same conversation in the last 10 minutes: the AI repeated itself
-  if (opts.conversationId) {
+  // The same order (same items, for the same person and address) from the same conversation in the
+  // last 10 minutes: the AI repeated itself. The same dress for a sister at another address is a new order.
+  // A confirmed 📋 review (it has a reviewId, claimed once) is always a new order: the customer saw it
+  // and said yes, so "one more, same address" is a real second order.
+  if (opts.conversationId && !input.reviewId) {
     const recent = await PagebotOrder.findOne({
       shopId: shop._id,
       conversationId: opts.conversationId,
       status: { $nin: FINAL_ORDER_STATUSES }, // a customer who cancelled and orders again gets a new order
       createdAt: { $gte: new Date(Date.now() - 10 * 60 * 1000) },
     }).sort({ createdAt: -1 });
-    const key = (list: IPagebotOrderItem[]) =>
-      list.map((i) => `${i.productId}:${i.size}:${i.color}:${i.quantity}`).sort().join("|");
-    if (recent && key(recent.items) === key(items)) return { ok: true, order: recent };
+    const key = (o: Pick<CheckedOrder, "items" | "customerName" | "phone" | "address" | "deliveryArea">) =>
+      [
+        o.items.map((i) => `${i.productId}:${i.size}:${i.color}:${i.quantity}`).sort().join("|"),
+        plain(o.customerName),
+        o.phone,
+        plain(o.address),
+        o.deliveryArea,
+      ].join("#");
+    if (recent && key(recent) === key(checked.order)) return { ok: true, order: recent };
   }
 
   // Reserve stock; undo on the first item that is short
   const reserved: IPagebotOrderItem[] = [];
   for (const item of items) {
-    const updated = await PagebotProduct.findOneAndUpdate(
-      { _id: item.productId, shopId: shop._id, stock: { $gte: item.quantity } },
-      { $inc: { stock: -item.quantity } }
-    );
-    if (!updated) {
+    if (!(await takeStock(shop._id, item))) {
       await releaseStock(shop._id, reserved);
       return { ok: false, reason: `${item.name} এই পরিমাণে স্টকে নেই` };
     }
@@ -200,30 +346,40 @@ export async function applyOrderEdit(
   current: IPagebotOrder,
   input: AiOrder
 ): Promise<EditOutcome> {
-  const checked = await checkOrder(shop, input, current.items);
+  const checked = await checkOrder(shop, input, current);
   if (!checked.ok) return checked;
 
-  // Net stock change per product: positive = we need more, negative = we give some back
-  const need = new Map<string, number>();
-  for (const i of checked.order.items) need.set(String(i.productId), (need.get(String(i.productId)) ?? 0) + i.quantity);
-  for (const i of current.items) need.set(String(i.productId), (need.get(String(i.productId)) ?? 0) - i.quantity);
-
-  const taken: [string, number][] = [];
-  const undo = async () => {
-    for (const [id, qty] of taken) await PagebotProduct.updateOne({ _id: id, shopId: shop._id }, { $inc: { stock: qty } });
+  // Net stock change per stock counter: positive = we need more, negative = we give some back. A
+  // product with stock per size/color has one counter per size/color; any other product has one for
+  // all its sizes. So swapping M for L there nets to nothing: before, it tried to take an L first and
+  // failed on the last piece, though the customer's own M was about to come back (G6).
+  const ids = [...new Set([...checked.order.items, ...current.items].map((i) => String(i.productId)))];
+  const perVariant = new Set(
+    (await PagebotProduct.find({ _id: { $in: ids }, shopId: shop._id, "variantStock.0": { $exists: true } }).select("_id")).map((p) =>
+      String(p._id)
+    )
+  );
+  const need = new Map<string, StockLine & { name: string }>();
+  const add = (i: IPagebotOrderItem, sign: number) => {
+    const key = perVariant.has(String(i.productId)) ? lineKey(i) : String(i.productId);
+    const line = need.get(key) ?? { productId: i.productId, size: i.size, color: i.color, quantity: 0, name: i.name };
+    line.quantity += sign * i.quantity;
+    need.set(key, line);
   };
-  for (const [id, qty] of need) {
-    if (qty <= 0) continue;
-    const updated = await PagebotProduct.findOneAndUpdate(
-      { _id: id, shopId: shop._id, stock: { $gte: qty } },
-      { $inc: { stock: -qty } }
-    );
-    if (!updated) {
+  for (const i of checked.order.items) add(i, 1);
+  for (const i of current.items) add(i, -1);
+
+  const taken: StockLine[] = [];
+  const undo = async () => {
+    for (const line of taken) await giveStock(shop._id, line);
+  };
+  for (const line of need.values()) {
+    if (line.quantity <= 0) continue;
+    if (!(await takeStock(shop._id, line))) {
       await undo();
-      const name = checked.order.items.find((i) => String(i.productId) === id)?.name ?? "একটা প্রোডাক্ট";
-      return { ok: false, reason: `${name} এই পরিমাণে স্টকে নেই` };
+      return { ok: false, reason: `${line.name} এই পরিমাণে স্টকে নেই` };
     }
-    taken.push([id, qty]);
+    taken.push({ ...line });
   }
 
   const order = await PagebotOrder.findOneAndUpdate(
@@ -235,30 +391,32 @@ export async function applyOrderEdit(
     await undo();
     return { ok: false, reason: "অর্ডারটি এর মধ্যে শপ থেকে প্রসেস করা শুরু হয়েছে", notPending: true };
   }
-  for (const [id, qty] of need) {
-    if (qty < 0) await PagebotProduct.updateOne({ _id: id, shopId: shop._id }, { $inc: { stock: -qty } });
+  for (const line of need.values()) {
+    if (line.quantity < 0) await giveStock(shop._id, { ...line, quantity: -line.quantity });
   }
   return { ok: true, order };
 }
 
 export async function releaseStock(shopId: mongoose.Types.ObjectId, items: IPagebotOrderItem[]) {
-  for (const item of items) {
-    await PagebotProduct.updateOne({ _id: item.productId, shopId }, { $inc: { stock: item.quantity } });
-  }
+  for (const item of items) await giveStock(shopId, item);
 }
 
 /**
  * Cancels an order and puts its stock back. The status check and the change are one database
  * step, so two cancels at the same moment can't return the stock twice.
- * A customer may only cancel a pending order (the shop has not started on it); the owner may
- * cancel any order that is not cancelled yet. Returns null when the order was not cancellable.
+ * A customer may only cancel a pending order (the shop has not started on it); the owner may cancel
+ * one that is pending or confirmed. A shipped or delivered order has left the shop, so putting its
+ * stock back would be wrong: it is marked returned when it comes back. Returns null when not cancellable.
  */
+/** Statuses the owner may cancel from. */
+export const OWNER_CANCELLABLE: string[] = ["pending", "confirmed"];
+
 export async function cancelOrder(
   shopId: mongoose.Types.ObjectId,
   orderId: mongoose.Types.ObjectId | string,
   by: "owner" | "customer"
 ): Promise<IPagebotOrder | null> {
-  const allowed = by === "customer" ? ["pending"] : PAGEBOT_ORDER_STATUSES.filter((s) => !FINAL_ORDER_STATUSES.includes(s));
+  const allowed = by === "customer" ? ["pending"] : OWNER_CANCELLABLE;
   const order = await PagebotOrder.findOneAndUpdate(
     { _id: orderId, shopId, status: { $in: allowed } },
     { status: "cancelled", cancelledBy: by },

@@ -17,7 +17,7 @@ cd backend && npm install --legacy-peer-deps && npm run setup:dub
 
 Every time:
 
-1. MongoDB and Redis running, as for the rest of the app (`sudo systemctl start mongod`).
+1. MongoDB and Redis running, as for the rest of the app (dev data lives in `/data/db`: start it with `mongod --dbpath /data/db --bind_ip 127.0.0.1`, no sudo. The `mongod` system service uses an empty `/var/lib/mongodb`, so don't use `systemctl start mongod`).
 2. Local storage: `docker compose up -d storage` (repo root; with this machine's old Compose, `export DOCKER_API_VERSION=1.44` first).
 3. Backend: `cd backend && npm run dev`. It creates the storage bucket on start.
 4. Frontend: the dub UI is the separate `dub-app` project (`npm run dev`, port 3000, `NEXT_PUBLIC_API_URL=http://localhost:4000`).

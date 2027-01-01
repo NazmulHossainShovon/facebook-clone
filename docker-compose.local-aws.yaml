@@ -83,6 +83,8 @@ services:
       - AWS_SECRET_ACCESS_KEY=test
       - AWS_S3_BUCKET=fb-clone-uploads
       - JWT_SECRET=local-practice-only
+      # PageBot encrypts Page tokens with this; production refuses to start without it
+      - PAGEBOT_ENCRYPTION_KEY=local-practice-only-pagebot
       # Passport refuses to start without these. Placeholders: Google login won't work locally.
       - GOOGLE_CLIENT_ID=local-placeholder
       - GOOGLE_CLIENT_SECRET=local-placeholder

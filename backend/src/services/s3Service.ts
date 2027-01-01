@@ -55,6 +55,21 @@ if (!region || !bucketName || !accessKeyId || !secretAccessKey) {
 
 export const storageBucket: string = bucketName;
 
+/** Where our own storage lives (the S3 endpoint and the public URL), for code that must tell our files from others'. */
+export const storageBaseUrls: string[] = [endpoint, publicBaseUrl].filter((u): u is string => Boolean(u));
+
+/**
+ * A second bucket nobody can read without a signed link, for private files such as PageBot
+ * customers' photos (the main bucket is public: product photos and avatars load straight from it).
+ * Dev uses a local "fb-clone-private"; on a server set STORAGE_PRIVATE_BUCKET, or private files
+ * fall back to the main bucket (readable by anyone who has a file's random address).
+ */
+export const privateBucket: string =
+  process.env.STORAGE_PRIVATE_BUCKET || (isProduction ? bucketName : "fb-clone-private");
+if (privateBucket === bucketName) {
+  console.warn("STORAGE_PRIVATE_BUCKET is not set: private files (PageBot customer media) go to the public bucket");
+}
+
 const s3 = new S3Client({
   region,
   endpoint,
@@ -104,6 +119,14 @@ export const keyFromObjectUrl = (url: string): string | undefined => {
  */
 export const ensureBucket = async (): Promise<void> => {
   if (!endpoint) return;
+  if (privateBucket !== bucketName) {
+    try {
+      await s3.send(new HeadBucketCommand({ Bucket: privateBucket }));
+    } catch {
+      await s3.send(new CreateBucketCommand({ Bucket: privateBucket }));
+      console.log(`Created private storage bucket ${privateBucket}`);
+    }
+  }
   try {
     await s3.send(new HeadBucketCommand({ Bucket: bucketName }));
   } catch {
@@ -156,10 +179,11 @@ export const generateS3Key = async (prefix?: string): Promise<string> => {
 export const uploadStreamToS3 = async (
   stream: Readable,
   key: string,
-  contentType: string
+  contentType: string,
+  bucket: string = bucketName
 ): Promise<string> => {
   const params = {
-    Bucket: bucketName,
+    Bucket: bucket,
     Key: key,
     Body: stream,
     ContentType: contentType,
@@ -248,9 +272,9 @@ export const downloadFromS3 = async (
  * @param key The S3 key for the object to delete
  * @returns Promise that resolves when the deletion is complete
  */
-export const deleteFromS3 = async (key: string): Promise<void> => {
+export const deleteFromS3 = async (key: string, bucket: string = bucketName): Promise<void> => {
   const params = {
-    Bucket: bucketName,
+    Bucket: bucket,
     Key: key,
   };
 
@@ -260,12 +284,15 @@ export const deleteFromS3 = async (key: string): Promise<void> => {
 
 export default s3;
 /** Every object under a prefix (e.g. "dubbed/"), with its last-modified time */
-export const listObjects = async (prefix: string): Promise<{ key: string; lastModified: Date }[]> => {
+export const listObjects = async (
+  prefix: string,
+  bucket: string = bucketName
+): Promise<{ key: string; lastModified: Date }[]> => {
   const objects: { key: string; lastModified: Date }[] = [];
   let ContinuationToken: string | undefined;
   do {
     const page = await s3.send(
-      new ListObjectsV2Command({ Bucket: bucketName, Prefix: prefix, ContinuationToken })
+      new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken })
     );
     for (const item of page.Contents ?? []) {
       if (item.Key && item.LastModified) objects.push({ key: item.Key, lastModified: item.LastModified });
@@ -273,4 +300,18 @@ export const listObjects = async (prefix: string): Promise<{ key: string; lastMo
     ContinuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
   } while (ContinuationToken);
   return objects;
+};
+
+/** A private, short-lived link to read one object (for files that must not be public) */
+export const getPresignedDownloadUrl = async (
+  key: string,
+  expiresIn = 3600,
+  bucket: string = privateBucket
+): Promise<string> => getSignedUrl(s3, new GetObjectCommand({ Bucket: bucket, Key: key }), { expiresIn });
+
+/** Deletes every object under a prefix (e.g. "pagebot/<shopId>/"). Returns how many were deleted. */
+export const deleteObjectsWithPrefix = async (prefix: string, bucket: string = bucketName): Promise<number> => {
+  const objects = await listObjects(prefix, bucket);
+  for (const { key } of objects) await deleteFromS3(key, bucket);
+  return objects.length;
 };
