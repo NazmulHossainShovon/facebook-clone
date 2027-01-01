@@ -28,6 +28,8 @@ export interface Card {
   id: string;
   text: string;
   prompt: string;
+  /** When this image prompt was last copied (ms); unset = not copied yet. */
+  copiedAt?: number;
   audio?: { blob: Blob; url: string; duration?: number };
   image?: { file: File; url: string };
   voiceBusy?: boolean;
@@ -57,7 +59,7 @@ const chip = (on: boolean) =>
 interface Props {
   cards: Card[];
   copied: string | null;
-  onCopy: (text: string, key: string) => void;
+  onCopyPrompt: (id: string) => void;
   onUpdate: (id: string, patch: Partial<Card>) => void;
   onMakeVoice: (id: string) => void;
   onPickImage: (id: string) => void;
@@ -69,7 +71,7 @@ interface Props {
 }
 
 export default function VoiceList(props: Props) {
-  const { cards, copied, onCopy, onUpdate, onMakeVoice, onPickImage, onMoveImage } = props;
+  const { cards, copied, onCopyPrompt, onUpdate, onMakeVoice, onPickImage, onMoveImage } = props;
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
@@ -79,12 +81,13 @@ export default function VoiceList(props: Props) {
   const top = useRef<HTMLDivElement>(null);
   // Row to bring on screen after the next render (set by Previous / Next).
   const scrollTo = useRef<string | null>(null);
+  const [jumps, setJumps] = useState(0);
 
   useEffect(() => {
     if (!scrollTo.current) return;
     document.getElementById(`voice-${scrollTo.current}`)?.scrollIntoView({ block: 'start' });
     scrollTo.current = null;
-  }, [openId, page]);
+  }, [openId, page, jumps]);
 
   const q = toAsciiDigits(query.trim().toLowerCase());
   const isNumber = /^\d+$/.test(q);
@@ -110,6 +113,23 @@ export default function VoiceList(props: Props) {
     scrollTo.current = target.card.id;
     setPage(Math.floor(pos / PAGE_SIZE));
     setOpenId(target.card.id);
+  };
+  // Where she stopped copying prompts, and the next one to copy: the first
+  // uncopied one after it, or else the first one she skipped.
+  const copiedCount = cards.filter((c) => c.prompt && c.copiedAt).length;
+  const promptCount = cards.filter((c) => c.prompt).length;
+  const last = cards.reduce((best, c, i) => ((c.copiedAt ?? 0) > (cards[best]?.copiedAt ?? 0) ? i : best), -1);
+  const waiting = (c: Card) => !!c.prompt && !c.copiedAt;
+  const nextAfter = cards.findIndex((c, i) => i > last && waiting(c));
+  const next = nextAfter >= 0 ? nextAfter : cards.findIndex(waiting);
+  // Shows a voice's row in the full list.
+  const showRow = (i: number) => {
+    setFilter('all');
+    setQuery('');
+    setOpenId(null);
+    setPage(Math.floor(i / PAGE_SIZE));
+    scrollTo.current = cards[i].id;
+    setJumps((n) => n + 1);
   };
   const play = (c: Card) => {
     const el = player.current;
@@ -213,6 +233,38 @@ export default function VoiceList(props: Props) {
 
       {pager(false)}
 
+      {promptCount > 0 && (
+        // Stays under the top bar while the list scrolls; the extra top padding
+        // hides behind the bar, whose height depends on the screen width.
+        <div className="sticky top-[5.5rem] z-10 bg-slate-950 pt-6 pb-2 -mt-3">
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2">
+            <div className="min-w-0 text-sm">
+              <p className="text-emerald-100">
+                {copiedCount} of {promptCount} copied
+              </p>
+              {last >= 0 && (
+                <button onClick={() => showRow(last)} className="py-0.5 text-xs text-emerald-300 underline">
+                  Last copied: voice {last + 1}
+                </button>
+              )}
+            </div>
+            {next >= 0 ? (
+              <button
+                onClick={() => {
+                  showRow(next);
+                  onCopyPrompt(cards[next].id);
+                }}
+                className={`${btnPrimary} shrink-0`}
+              >
+                <ClipboardCopy className="w-4 h-4" /> Copy prompt {next + 1}
+              </button>
+            ) : (
+              <Check className="w-5 h-5 shrink-0 text-emerald-400" />
+            )}
+          </div>
+        </div>
+      )}
+
       {rows.length === 0 && (
         <p className="py-6 text-center text-sm text-slate-500">
           {q ? 'No voice matches this search.' : 'Nothing left here.'}
@@ -227,7 +279,9 @@ export default function VoiceList(props: Props) {
             <li
               key={c.id}
               id={`voice-${c.id}`}
-              className={`scroll-mt-32 rounded-xl border bg-slate-900/60 ${open ? 'border-indigo-500/60' : 'border-slate-800'}`}
+              className={`scroll-mt-48 rounded-xl border ${
+                c.copiedAt ? 'border-l-4 border-l-emerald-500 bg-emerald-500/10' : 'bg-slate-900/60'
+              } ${open ? 'border-indigo-500/60' : 'border-slate-800'}`}
             >
               <div className="flex items-center gap-1 p-2">
                 <button
@@ -247,10 +301,20 @@ export default function VoiceList(props: Props) {
                   </span>
                   <span className="flex-1 min-w-0">
                     <span className="block truncate text-sm text-slate-200">{c.text || 'Empty'}</span>
+                    {c.copiedAt && <span className="block text-xs text-emerald-400">✓ Prompt copied</span>}
                     {c.voiceError && <span className="block text-xs text-red-400">Voice failed</span>}
                   </span>
                   <ChevronDown className={`w-4 h-4 shrink-0 text-slate-500 ${open ? 'rotate-180' : ''}`} />
                 </button>
+                {c.prompt && (
+                  <button
+                    aria-label={`Copy image prompt ${i + 1}`}
+                    onClick={() => onCopyPrompt(c.id)}
+                    className={`${iconBtn} p-2.5 ${c.copiedAt ? 'text-emerald-400' : ''}`}
+                  >
+                    {copied === c.id ? <Check className="w-5 h-5" /> : <ClipboardCopy className="w-5 h-5" />}
+                  </button>
+                )}
                 {c.voiceBusy ? (
                   <span className="p-2.5" role="status" aria-label="Making voice">
                     <Loader2 className="w-5 h-5 animate-spin text-indigo-300" />
@@ -312,14 +376,14 @@ export default function VoiceList(props: Props) {
                   <div className="flex gap-2 items-start">
                     <textarea
                       value={c.prompt}
-                      onChange={(e) => onUpdate(c.id, { prompt: e.target.value })}
+                      onChange={(e) => onUpdate(c.id, { prompt: e.target.value, copiedAt: undefined })}
                       rows={2}
                       placeholder="Image prompt"
                       className={`${field} resize-y text-xs text-slate-300`}
                     />
                     <button
                       title="Copy prompt"
-                      onClick={() => onCopy(c.prompt, c.id)}
+                      onClick={() => onCopyPrompt(c.id)}
                       disabled={!c.prompt}
                       className={`${iconBtn} mt-1`}
                     >
@@ -330,6 +394,15 @@ export default function VoiceList(props: Props) {
                       )}
                     </button>
                   </div>
+
+                  {c.copiedAt && (
+                    <button
+                      onClick={() => onUpdate(c.id, { copiedAt: undefined })}
+                      className="text-xs text-slate-400 underline"
+                    >
+                      Mark prompt as not copied
+                    </button>
+                  )}
 
                   <div className="flex gap-3 items-center">
                     <div className="flex flex-col items-center gap-1">

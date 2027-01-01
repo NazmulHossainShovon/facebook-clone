@@ -30,6 +30,18 @@ A long script makes 100+ voices, so the page is built for jumping, not scrolling
   card stays in the list until the filter or search changes.
 - The search box finds a voice by its number (12 or ১২) or by words in its text.
 
+## Which image prompts were copied
+
+Copying a voice's image prompt marks that voice green ("✓ Prompt copied"), since
+2027-01-01. A bar above the voices, which stays on screen while the list
+scrolls, shows how many are copied and the last copied voice (tap it to go
+there), and "Copy prompt N" copies the next one and shows its row.
+
+The mark (`copiedAt` on the card) is saved on the phone with the script, so it
+stays after a refresh or after closing Chrome. It goes away when the prompt
+changes (edited or written again), on a fresh split or "Start over", or with
+"Mark prompt as not copied" inside the card. "Copy all prompts" marks nothing.
+
 ## Video shape
 
 Under the script she picks **Vertical** (9:16, 1080x1920 for Reels, Shorts and
