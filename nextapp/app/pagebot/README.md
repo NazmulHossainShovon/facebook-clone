@@ -695,7 +695,7 @@ Code lives in `backend/src`:
 | `models/pagebot*Model.ts` | `PagebotShop`, `PagebotProduct`, `PagebotConversation` + `PagebotMessage`, `PagebotOrder` |
 | `tests/pagebot.test.ts` | Webhook, signature, reply flow, orders, stock, handoff, takeover, ownership, customer cancel, customer changes, off-topic limit, AI-down message, combining quick messages, status messages, price change after review, fake order guards, voice messages, photo memory, catalog photo grids, stickers, catalog photos on follow-ups, video key frames |
 
-`index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check) and `/api/pagebot/shops` a 15 MB JSON limit (playground photos are sent as base64).
+`index.ts` gives `/api/pagebot/webhook` the raw request body (needed for the signature check). Every other JSON body is limited to the default 100 kb, except the playground's: `index.ts` leaves it unread, and its route reads up to 15 MB (`PLAYGROUND_BODY_LIMIT`, for base64 photos) only after login, the shop owner check and the rate limit.
 
 ### API Endpoints Reference
 
