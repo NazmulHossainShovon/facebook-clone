@@ -59,6 +59,7 @@ export const products: Record<string, string> = {
   Name: "নাম",
   "Red cotton kurti": "লাল সুতি কুর্তি",
   "Price (৳)": "দাম (৳)",
+  "Whole taka only, no paisa.": "শুধু পূর্ণ টাকা লিখুন, পয়সা নয়।",
   Description: "বিবরণ",
   "Fabric, measurements, what makes it special": "কাপড়, মাপ, কী কারণে এটা আলাদা",
   "The bot answers questions from this, so add what customers usually ask.": "বট এখান থেকে প্রশ্নের উত্তর দেয়, তাই কাস্টমাররা সাধারণত যা জিজ্ঞেস করেন তা লিখে দিন।",

@@ -18,6 +18,12 @@ export const shell: Record<string, string> = {
   "All shops": "সব শপ",
   "All apps": "সব অ্যাপ",
   "Log out": "লগ আউট",
+  "Log out on all devices": "সব ডিভাইস থেকে লগ আউট",
+  "Log out on all devices?": "সব ডিভাইস থেকে লগ আউট করবেন?",
+  "Every phone and computer logged in to this account is logged out, this one too. You can log in again right after.":
+    "এই অ্যাকাউন্টে লগ ইন করা সব ফোন আর কম্পিউটার থেকে লগ আউট হবে, এটা থেকেও। পরে আবার লগ ইন করতে পারবেন।",
+  "Log out everywhere": "সব জায়গা থেকে লগ আউট",
+  "Could not log out the other devices. Please try again.": "অন্য ডিভাইসগুলো থেকে লগ আউট করা গেল না। আবার চেষ্টা করুন।",
   Language: "ভাষা",
   "Account menu": "অ্যাকাউন্ট মেনু",
   "Close menu": "মেনু বন্ধ করুন",

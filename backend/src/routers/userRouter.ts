@@ -2,10 +2,13 @@ import express, { Request, Response } from "express";
 import asyncHandler from "express-async-handler";
 import bcrypt from "bcryptjs";
 import { User, UserModel } from "../models/userModel";
-import { generateToken, isAuth } from "../utils";
+import { generateToken, isAuth, logOutEverywhere } from "../utils";
 import { io, userSocketMap } from "..";
 import { sendWelcomeEmail } from "../utils/email";
 import passport from "../config/passport";
+import rateLimit from "express-rate-limit";
+import { RedisStore } from "rate-limit-redis";
+import { redis } from "../utils/redis";
 
 export const userRouter = express.Router();
 
@@ -84,8 +87,30 @@ userRouter.get(
   })
 );
 
+/**
+ * New accounts per IP address per hour (G18): accounts are free, and every per-account limit
+ * (AI calls, shops, uploads) can otherwise be multiplied by making more of them. Only signups that
+ * worked count, so typos don't lock anyone out. Shared in Redis, so every server counts together.
+ */
+export const SIGNUPS_PER_IP_PER_HOUR = Number(process.env.SIGNUPS_PER_IP_PER_HOUR) || 5;
+const signupLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: SIGNUPS_PER_IP_PER_HOUR,
+  skipFailedRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  store: new RedisStore({
+    prefix: process.env.NODE_ENV === "test" ? `signup:rl:test:${process.pid}:` : "signup:rl:",
+    sendCommand: (...args: string[]) => redis.sendCommand(args),
+  }),
+  handler: (_req, res) => {
+    res.status(429).json({ message: "Too many new accounts from this network. Please try again in an hour." });
+  },
+});
+
 userRouter.post(
   "/signup",
+  signupLimiter,
   asyncHandler(async (req: Request, res: Response) => {
     // Check if user already exists
     const existingUser = await UserModel.findOne({ email: text(req.body.email) });
@@ -199,6 +224,16 @@ userRouter.put(
     );
 
     res.json({ message: "successfully unfriend", currentUser: updatedUser });
+  })
+);
+
+// POST /api/users/logout-everywhere: ends every login of this user, this one included (G23)
+userRouter.post(
+  "/logout-everywhere",
+  isAuth,
+  asyncHandler(async (req: Request, res: Response) => {
+    await logOutEverywhere(String(req.user!._id));
+    res.json({ ok: true });
   })
 );
 

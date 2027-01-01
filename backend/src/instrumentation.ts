@@ -76,12 +76,8 @@ if (!disabled) {
 
   sdk.start();
 
-  const shutdown = () => {
-    sdk
-      .shutdown()
-      .catch((err) => console.error("OpenTelemetry shutdown failed", err))
-      .finally(() => process.exit(0));
-  };
-  process.once("SIGTERM", shutdown);
-  process.once("SIGINT", shutdown);
+  // The server's own shutdown (index.ts) calls this last, after it let the running work finish.
+  // It used to exit here on SIGTERM at once, cutting bot turns off mid-answer.
+  (globalThis as { shutdownTelemetry?: () => Promise<void> }).shutdownTelemetry = () =>
+    sdk.shutdown().catch((err) => console.error("OpenTelemetry shutdown failed", err));
 }

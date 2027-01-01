@@ -8,7 +8,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import React, { useContext, useEffect, useRef, useState } from "react";
-import { FlaskConical, Home, Inbox, Languages, LayoutGrid, LogOut, MessageSquareText, Package, Settings, ShoppingBag, Store as StoreIcon } from "lucide-react";
+import { FlaskConical, Home, Inbox, Languages, LayoutGrid, LogOut, MessageSquareText, MonitorSmartphone, Package, Settings, ShoppingBag, Store as StoreIcon } from "lucide-react";
 import apiClient from "../../app/lib/api-client";
 import { useShopLive } from "./live/ShopLive";
 import { usePresence } from "./ui/motion";
@@ -16,6 +16,8 @@ import { Store } from "../../app/lib/store";
 import { handleLogout } from "../../utils/logout";
 import type { Shop, ShopSummary } from "./types";
 import { okToLeave } from "./unsaved";
+import { askConfirm } from "./ui/dialogs";
+import { toast } from "./ui/toast";
 import { useLang, useT, type T } from "./i18n";
 
 type Section = {
@@ -126,6 +128,23 @@ export default function PagebotSidebar() {
   const logout = async () => {
     if (await okToLeave()) handleLogout(dispatch, router);
   };
+  // Ends every login of this account (a lost phone, a shared computer), this one too
+  const logoutEverywhere = async () => {
+    if (!(await okToLeave())) return;
+    const ok = await askConfirm({
+      title: t("Log out on all devices?"),
+      body: t("Every phone and computer logged in to this account is logged out, this one too. You can log in again right after."),
+      confirmLabel: t("Log out everywhere"),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await apiClient.post("/api/users/logout-everywhere");
+      handleLogout(dispatch, router);
+    } catch {
+      toast(t("Could not log out the other devices. Please try again."), "error");
+    }
+  };
 
   const sections = shopId ? sectionsOf(shopId, t, counts) : [];
   // The logo goes to the shop's Home inside a shop, else to the shops list
@@ -142,6 +161,9 @@ export default function PagebotSidebar() {
       </Link>
       <button type="button" onClick={logout} className="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-base text-gray-700 hover:bg-gray-200 md:text-sm">
         <LogOut className="h-5 w-5" aria-hidden /> {t("Log out")}
+      </button>
+      <button type="button" onClick={logoutEverywhere} className="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-base text-gray-700 hover:bg-gray-200 md:text-sm">
+        <MonitorSmartphone className="h-5 w-5" aria-hidden /> {t("Log out on all devices")}
       </button>
       {/* Shows the other language, in that language, so it can be found by someone who can't read this one */}
       <button

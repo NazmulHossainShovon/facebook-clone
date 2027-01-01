@@ -81,6 +81,9 @@ const pagebotConversationSchema = new Schema<IPagebotConversation>(
 );
 pagebotConversationSchema.index({ shopId: 1, psid: 1 }, { unique: true });
 pagebotConversationSchema.index({ shopId: 1, lastMessageAt: -1 });
+// Inbox "needs you" view and the Home count (partial: only the few flagged chats are indexed)
+pagebotConversationSchema.index({ shopId: 1, lastMessageAt: -1 }, { name: "needs_human_chats", partialFilterExpression: { needsHuman: true } });
+pagebotConversationSchema.index({ shopId: 1, lastMessageAt: -1 }, { name: "ai_failed_chats", partialFilterExpression: { aiFailed: true } });
 
 // Live updates: a chat that now needs the owner, or whose bot was paused or resumed. Only these flags:
 // the bot's own bookkeeping (locks, answered-up-to) changes a chat often and isn't news for the dashboard.

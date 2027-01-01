@@ -23,6 +23,9 @@ export class User {
   public googleId?: string;
   @prop({ default: "local" })
   public authProvider?: string;
+  /** Raised by "log out on all devices": logins made before it stop working (G23). */
+  @prop({ default: 0 })
+  public tokenVersion?: number;
   @prop()
   public receivedFriendReqs!: string[];
   @prop()

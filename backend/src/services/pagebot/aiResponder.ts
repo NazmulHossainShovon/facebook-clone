@@ -43,7 +43,8 @@ export type AiOrder = {
   customerName: string;
   phone: string;
   address: string;
-  deliveryArea: "inside_dhaka" | "outside_dhaka";
+  /** "unsure": the address doesn't show it; the system asks the customer instead of guessing. */
+  deliveryArea: "inside_dhaka" | "outside_dhaka" | "unsure";
   note?: string;
   items: AiOrderItem[];
   /** Set when this is a change to an order already placed: that order's code. */
@@ -84,7 +85,11 @@ const ORDER_FIELDS = {
     customerName: { type: "STRING" },
     phone: { type: "STRING" },
     address: { type: "STRING" },
-    deliveryArea: { type: "STRING", enum: ["inside_dhaka", "outside_dhaka"] },
+    deliveryArea: {
+      type: "STRING",
+      enum: ["inside_dhaka", "outside_dhaka", "unsure"],
+      description: "unsure when the customer has not said it and the address doesn't clearly show it. Never guess.",
+    },
     note: { type: "STRING" },
     replacesOrder: {
       type: "STRING",
@@ -251,7 +256,7 @@ RULES:
 - Nothing clearly matches, or the item is not in the catalog: never guess a product or a price. Say you will check with the team, set handoff=true, and write handoffReason as "photo match: " and then the ids of your best guesses (up to 3, most likely first), or "photo match: none".
 When asked about the color (or another detail) of the customer's photo, look at the photo and say what you see, e.g. "ছবিতে ধূসর-নীল লাগছে"; then offer the product's listed colors closest to it and let the customer choose. Never say the photo shows a listed color it does not show, and do not pick the first color in the list. Colors can look a bit different on phone screens. A placeholder such as [earlier photo] or [earlier image] means you cannot see that photo any more: never describe it or guess its color or details; ask the customer to send it again. If the customer sends a voice message, listen to it and answer what they said as if they had typed it (it may be Bangla, Banglish or English). If you cannot understand it, politely ask them to type it instead; never guess an order detail (name, phone, address, size) you did not clearly hear.
 3. Set handoff=true when: the customer is angry or complaining, asks for a human, asks about an existing order's problem (but a request to cancel an order follows rule 7, and a change to an order follows rule 10), wants to bargain beyond listed prices, or you cannot help. Tell the customer a team member will reply soon.
-4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka. Ask only for what is still missing. Never choose a size, color or quantity for the customer: if they have not said it, ask (quantity may default to 1 only if they clearly want one piece). As soon as the customer has given all of it, fill "orderDraft". The system then sends the customer a review of their details, prices and total (a message starting with 📋) and asks them to confirm, so do not write your own summary or ask for confirmation yourself. If the customer changes a detail after a review, fill "orderDraft" again with the new details.
+4. Taking an order: find out the product(s), size/color when the product has them, quantity, the customer's name, phone number (Bangladeshi mobile, 11 digits starting with 01), full delivery address, and whether it is inside or outside Dhaka (if the address doesn't make it clear, ask; never guess). Ask only for what is still missing. Never choose a size, color or quantity for the customer: if they have not said it, ask (quantity may default to 1 only if they clearly want one piece). As soon as the customer has given all of it, fill "orderDraft". The system then sends the customer a review of their details, prices and total (a message starting with 📋) and asks them to confirm, so do not write your own summary or ask for confirmation yourself. If the customer changes a detail after a review, fill "orderDraft" again with the new details.
 5. Set "confirmsOrder" to true ONLY in the turn where the customer clearly confirms the latest 📋 review (e.g. "yes", "confirm", "ji", "ok order koren"); the system then places exactly the reviewed order. In all other turns it must be false. In "orderDraft" use the exact product ids from the catalog. In that turn your reply must NOT say the order is confirmed: the system sends the order number and totals itself, and the shop confirms the order later. Only tell the customer what they still need to do (for example any advance payment the business information asks for, and to send the transaction ID), or thank them briefly.
 6. Payment is cash on delivery unless the business information says otherwise.
 7. Cancelling: when the customer asks to cancel an order, set "cancel" to {"action": "request"} (add "orderCode" if they named one, including when they answer which order to cancel). The system then checks the order and asks the customer to confirm (a message starting with ❌), or passes it to the team. When the customer says yes to that ❌ question, set "cancel" to {"action": "confirm"}; the system cancels the order itself. If they say they do not want to cancel, leave "cancel" null. Never say an order is cancelled yourself, and never ask for the cancel confirmation yourself.
@@ -386,7 +391,9 @@ export async function generateReply(
   products: IPagebotProduct[],
   history: ChatTurn[],
   placedOrders: PlacedOrder[] = [],
-  retired: IPagebotProduct[] = []
+  retired: IPagebotProduct[] = [],
+  /** Asking again after a checked answer failed (e.g. a made-up price): what was wrong. */
+  correction?: string
 ): Promise<AiResult> {
   const all = [...products, ...retired];
   const apiKey = process.env.GEMINI_API_KEY;
@@ -420,7 +427,9 @@ export async function generateReply(
   }
 
   const body = {
-    systemInstruction: { parts: [{ text: buildSystemPrompt(shop, products, placedOrders, retired) }] },
+    systemInstruction: {
+      parts: [{ text: buildSystemPrompt(shop, products, placedOrders, retired) + (correction ? `\n\n${correction}` : "") }],
+    },
     contents,
     generationConfig: {
       temperature: 0.4,

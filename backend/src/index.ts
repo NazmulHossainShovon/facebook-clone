@@ -30,8 +30,9 @@ import { Server } from "socket.io";
 import { registerChatHandlers } from "./socketHandlers/chatHandler";
 import passport from "./config/passport";
 import { isAuth } from "./utils";
-import { replayWebhookEvents, resumeUnansweredChats, SWEEP_MIN_AGE_MS, UNANSWERED_SWEEP_MS } from "./services/pagebot/botEngine";
+import { drainBotTurns, replayWebhookEvents, resumeUnansweredChats, SWEEP_MIN_AGE_MS, UNANSWERED_SWEEP_MS } from "./services/pagebot/botEngine";
 import { startMediaJobs } from "./services/pagebot/mediaStore";
+import { repairStockMoves } from "./services/pagebot/stockMoves";
 import { startShopSweep } from "./services/pagebot/shopCleanup";
 
 export const userSocketMap = new Map<string, string>();
@@ -77,6 +78,16 @@ if (process.env.NODE_ENV !== "test") {
         clearExpiredLoginPages().catch((error) => console.error("[pagebot] could not clear old login tokens:", error?.message || error));
       clearLogins();
       setInterval(clearLogins, 5 * 60 * 1000).unref();
+      // PageBot: finish or undo order stock changes a crash left half-done (G21), now and every 5 minutes
+      const repairStock = () =>
+        repairStockMoves()
+          .then(({ finished, undone, resummed }) => {
+            if (finished || undone) console.log(`[pagebot] stock: finished ${finished} and undid ${undone} change(s) a crash had left half-done`);
+            if (resummed) console.log(`[pagebot] stock: ${resummed} product(s) had a total that didn't match their sizes/colors; fixed`);
+          })
+          .catch((error) => console.error("[pagebot] stock repair failed:", error?.message || error));
+      repairStock();
+      setInterval(repairStock, 5 * 60 * 1000).unref();
       // PageBot: keep looking for chats a failed turn left unanswered (quiet for 2+ minutes)
       setInterval(() => {
         resumeUnansweredChats(SWEEP_MIN_AGE_MS)
@@ -168,6 +179,16 @@ app.use("/api/pagebot", pagebotRouter);
 import { handlePaddleWebhook } from "./routers/paymentRouter";
 app.post("/paddle/webhook", handlePaddleWebhook);
 
+// Last stop for errors no route handled (G23). Express's own handler sends the stack trace to the
+// browser outside production; this logs it and sends a plain message. Errors meant for the client
+// (a too-big or broken JSON body: status 4xx with expose) keep their own short message.
+app.use(((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  const status = Number(error?.status || error?.statusCode) || 500;
+  if (status >= 500) console.error(`[error] ${req.method} ${req.path}:`, error?.stack || error);
+  res.status(status).json({ message: error?.expose && status < 500 ? error.message : "Something went wrong on our side. Please try again." });
+}) as express.ErrorRequestHandler);
+
 const PORT: number = parseInt((process.env.PORT || "4000") as string, 10);
 
 io.on("connection", (socket) => {
@@ -183,6 +204,36 @@ io.on("connection", (socket) => {
   });
 });
 
+/**
+ * How long a shutdown waits for running work (bot turns) before exiting. Keep it under the
+ * platform's kill timeout (Docker: 10 s by default), or it gets killed mid-way anyway.
+ */
+const SHUTDOWN_WAIT_MS = Number(process.env.SHUTDOWN_WAIT_MS) || 8_000;
+
+/**
+ * A clean shutdown (G20): stop taking requests, let running bot turns finish (up to
+ * SHUTDOWN_WAIT_MS), hand the chats still being answered to the next server, then close the
+ * database and exit. A second Ctrl-C exits at once.
+ */
+async function shutDown(signal: string) {
+  console.log(`[shutdown] ${signal}: finishing running work (up to ${SHUTDOWN_WAIT_MS / 1000} s)…`);
+  const again = () => process.exit(1);
+  process.once("SIGINT", again);
+  process.once("SIGTERM", again);
+  try {
+    io.close(); // also stops the HTTP server taking new connections
+    httpServer.closeIdleConnections();
+    const handedOver = await drainBotTurns(SHUTDOWN_WAIT_MS);
+    if (handedOver) console.log(`[shutdown] ${handedOver} chat(s) still being answered go to the next server start`);
+    httpServer.closeAllConnections(); // live-update streams reconnect on their own
+    await mongoose.disconnect();
+  } catch (error: any) {
+    console.error("[shutdown] not clean:", error?.message || error);
+  }
+  await (globalThis as { shutdownTelemetry?: () => Promise<void> }).shutdownTelemetry?.();
+  process.exit(0);
+}
+
 // Process Flagpilot conversion events in-process unless a dedicated worker process handles them
 if (process.env.NODE_ENV !== "test" && process.env.FLAGPILOT_TRACK_WORKER !== "false") {
   startFlagpilotTrackWorker();
@@ -194,6 +245,8 @@ if (process.env.NODE_ENV !== "test") {
   httpServer.listen(PORT, () => {
     console.log(`server started at http://localhost:${PORT}`);
   });
+  process.once("SIGTERM", () => void shutDown("SIGTERM"));
+  process.once("SIGINT", () => void shutDown("SIGINT"));
   // Run saved dub jobs in the background (and recover ones a restart interrupted)
   startDubWorker();
   // Delete old dub uploads and dubbed videos from storage, hourly

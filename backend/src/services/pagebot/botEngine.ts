@@ -15,8 +15,10 @@ import {
 import { AiOrder, AiResult, ChatTurn, customerText, fetchMedia, generateReply, MAX_MEDIA_BYTES } from "./aiResponder";
 import { queueMediaCopy, storedUrl } from "./mediaStore";
 import { videoUrlToFrames, VIDEO_FRAMES_NOTE } from "./videoFrames";
+import { priceCorrection, wrongAmounts } from "./priceCheck";
 import {
   applyOrderEdit,
+  AREA_QUESTION,
   cancelledMessage,
   cancelOrder,
   cancelQuestion,
@@ -31,6 +33,8 @@ import {
 import { tryDecryptToken, UNREADABLE_TOKEN_MESSAGE } from "./tokenCrypto";
 import { getCustomerName, getPostPicture, isDeadTokenError, sendText, sendTyping } from "./metaGraph";
 
+/** The handoff reason when the bot twice wrote a price or discount the shop doesn't have (G17). */
+export const WRONG_PRICE = "the bot wrote a price that isn't the shop's";
 export const HANDOFF_FALLBACK = "ধন্যবাদ! আমাদের টিমের একজন শীঘ্রই আপনাকে রিপ্লাই দেবে।";
 /** Sent (once) when the AI can't answer at all, e.g. the Gemini quota ran out. */
 export const AI_DOWN_REPLY =
@@ -274,28 +278,40 @@ async function runAiTurnOnce(
     ? await PagebotProduct.find({ _id: { $in: [...new Set(heldIds)] }, shopId: shop._id }).sort({ name: 1 })
     : [];
 
-  const ai = await generateReply(
-    shop,
-    products,
-    history,
-    placed.slice(0, 5).map((o) => ({
-      code: o.code,
-      status: o.status,
-      // Full details only for orders the customer may still change
-      details:
-        o.status === "pending"
-          ? {
-              customerName: o.customerName,
-              phone: o.phone,
-              address: o.address,
-              deliveryArea: o.deliveryArea,
-              note: o.note,
-              items: o.items.map((i) => ({ productId: String(i.productId), size: i.size, color: i.color, quantity: i.quantity })),
-            }
-          : undefined,
-    })),
-    retired
-  );
+  const placedForAi = placed.slice(0, 5).map((o) => ({
+    code: o.code,
+    status: o.status,
+    // Full details only for orders the customer may still change
+    details:
+      o.status === "pending"
+        ? {
+            customerName: o.customerName,
+            phone: o.phone,
+            address: o.address,
+            deliveryArea: o.deliveryArea,
+            note: o.note,
+            items: o.items.map((i) => ({ productId: String(i.productId), size: i.size, color: i.color, quantity: i.quantity })),
+          }
+        : undefined,
+  }));
+  let ai = await generateReply(shop, products, history, placedForAi, retired);
+  // A price or discount that isn't the shop's (G17): ask once more, telling the AI what was wrong.
+  // Still wrong: nothing of that answer's text is sent, and the owner takes the chat.
+  const priceContext = { shop, products: [...products, ...retired], placed, historyTexts: history.map((t) => t.text) };
+  let wrong = wrongAmounts(ai.reply, priceContext);
+  if (wrong.length) {
+    ai = await generateReply(shop, products, history, placedForAi, retired, priceCorrection(wrong));
+    wrong = wrongAmounts(ai.reply, priceContext);
+    if (wrong.length) {
+      ai.reply = "";
+      // An order review, confirmation or cancel still goes ahead: its prices come from the database.
+      // When the words were the whole answer, the owner answers instead.
+      if (!ai.orderDraft && !ai.confirmsOrder && !ai.wantsCancel && !ai.confirmsCancel) {
+        ai.handoff = true;
+        ai.handoffReason = `${WRONG_PRICE}: ${wrong.join(", ")}`.slice(0, 200);
+      }
+    }
+  }
   if (ai.orderDraft) {
     const code = cleanCode(ai.orderDraft.replacesOrder);
     ai.orderDraft = { ...ai.orderDraft, replacesOrder: code || undefined };
@@ -408,7 +424,7 @@ async function runAiTurnOnce(
       } else {
         // The customer was changing something: the old review no longer stands
         result.pendingOrder = null;
-        result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+        result.messages.push(orderProblem(checked.reason));
       }
     }
   } else if (ai.confirmsOrder && !opts.pendingOrder) {
@@ -468,6 +484,9 @@ function editTarget(code: string, placed: IPagebotOrder[], result: TurnResult): 
   return target;
 }
 
+/** What the customer is told when the order details don't pass. The area is a plain question. */
+const orderProblem = (reason: string) => (reason === AREA_QUESTION ? AREA_QUESTION : `অর্ডারের তথ্যে একটু সমস্যা: ${reason}।`);
+
 /** The customer asked to change a placed order: show the new version for review. */
 async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOrder[], result: TurnResult, history: ChatTurn[]) {
   result.pendingOrder = null;
@@ -482,7 +501,7 @@ async function reviewEdit(shop: IPagebotShop, draft: AiOrder, placed: IPagebotOr
   const checked = await checkOrder(shop, draft, target);
   if (!checked.ok) {
     if (checked.bulk) handOff(result, `${checked.reason}।`, `bulk order: ${checked.reason}`);
-    else result.messages.push(`অর্ডারের তথ্যে একটু সমস্যা: ${checked.reason}।`);
+    else result.messages.push(orderProblem(checked.reason));
     return;
   }
   result.messages.push(reviewMessage(checked.order, target.code));
@@ -1146,6 +1165,8 @@ const ANSWER_LOCK_MS = 8 * 60 * 1000;
  * again when it is done, and checks back itself once the lock would have run out (if that server died).
  */
 export async function answerConversation(pageId: string, psid: string): Promise<void> {
+  // Shutting down: the message is saved, and the next server start answers it (resumeUnansweredChats)
+  if (stopping) return;
   const shop = await PagebotShop.findOne({ fbPageId: pageId }).select("_id");
   if (!shop) return;
   const chat = { shopId: shop._id, psid };
@@ -1169,40 +1190,82 @@ export async function answerConversation(pageId: string, psid: string): Promise<
       return;
     }
 
-    for (let round = 0; ; round++) {
-      let failed: unknown;
-      try {
-        await answerConversationNow(pageId, psid);
-      } catch (error) {
-        failed = error;
-      }
-      // Release, unless another server left a note meanwhile: then answer its message too
-      const released = await PagebotConversation.updateOne(
-        { _id: locked._id, answeringUntil: until, answerAgain: { $ne: true } },
-        { answeringUntil: null }
-      );
-      if (!released.modifiedCount && !failed && round < 2) {
-        const now = await PagebotConversation.findById(locked._id).select("answeringUntil answerAgain");
-        if (now?.answeringUntil?.getTime() === until.getTime() && now.answerAgain) {
-          await PagebotConversation.updateOne({ _id: locked._id }, { answerAgain: false });
-          continue;
+    heldLocks.set(String(locked._id), until);
+    try {
+      for (let round = 0; ; round++) {
+        let failed: unknown;
+        try {
+          await answerConversationNow(pageId, psid);
+        } catch (error) {
+          failed = error;
         }
+        // Release, unless another server left a note meanwhile: then answer its message too
+        const released = await PagebotConversation.updateOne(
+          { _id: locked._id, answeringUntil: until, answerAgain: { $ne: true } },
+          { answeringUntil: null }
+        );
+        if (!released.modifiedCount && !failed && round < 2) {
+          const now = await PagebotConversation.findById(locked._id).select("answeringUntil answerAgain");
+          if (now?.answeringUntil?.getTime() === until.getTime() && now.answerAgain) {
+            await PagebotConversation.updateOne({ _id: locked._id }, { answerAgain: false });
+            continue;
+          }
+        }
+        if (!released.modifiedCount) {
+          await PagebotConversation.updateOne({ _id: locked._id, answeringUntil: until }, { answeringUntil: null, answerAgain: false });
+        }
+        if (failed) {
+          // Show it in the Inbox ("needs you"); the sweep tries the chat again in a few minutes
+          await PagebotConversation.updateOne(
+            { _id: locked._id },
+            { needsHuman: true, handoffReason: `${TURN_FAILED}: ${String((failed as any)?.message || failed).slice(0, 120)}` }
+          ).catch(() => undefined);
+          throw failed;
+        }
+        return;
       }
-      if (!released.modifiedCount) {
-        await PagebotConversation.updateOne({ _id: locked._id, answeringUntil: until }, { answeringUntil: null, answerAgain: false });
-      }
-      if (failed) {
-        // Show it in the Inbox ("needs you"); the sweep tries the chat again in a few minutes
-        await PagebotConversation.updateOne(
-          { _id: locked._id },
-          { needsHuman: true, handoffReason: `${TURN_FAILED}: ${String((failed as any)?.message || failed).slice(0, 120)}` }
-        ).catch(() => undefined);
-        throw failed;
-      }
-      return;
+    } finally {
+      heldLocks.delete(String(locked._id));
     }
   }
 }
+
+// --- shutting down (G20) ---------------------------------------------------------------------------
+
+/** Chats this process is answering now: conversation id → its lock's end. */
+const heldLocks = new Map<string, Date>();
+let stopping = false;
+/** A chat this process let go of while shutting down stays locked this long, so it exits first. */
+export const SHUTDOWN_RELEASE_MS = 5_000;
+
+/**
+ * For a clean shutdown: starts no new bot turns, waits up to waitMs for the running ones, then
+ * hands the chats still being answered to the next server in a few seconds instead of the lock's
+ * 8 minutes (their customer would have waited that long). Returns how many chats it handed over.
+ */
+export async function drainBotTurns(waitMs: number): Promise<number> {
+  stopping = true;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.allSettled([...chains.values()]),
+    new Promise((resolve) => (timer = setTimeout(resolve, waitMs))),
+  ]);
+  clearTimeout(timer);
+  let handedOver = 0;
+  for (const [id, until] of heldLocks) {
+    const result = await PagebotConversation.updateOne(
+      { _id: id, answeringUntil: until },
+      { answeringUntil: new Date(Date.now() + SHUTDOWN_RELEASE_MS) }
+    ).catch(() => ({ modifiedCount: 0 }));
+    handedOver += result.modifiedCount;
+  }
+  return handedOver;
+}
+
+/** For tests: back to normal after drainBotTurns. */
+export const resumeBotTurns = () => {
+  stopping = false;
+};
 
 /** One bot turn for the chat: answers every customer message since the bot's last reply. */
 async function answerConversationNow(pageId: string, psid: string) {

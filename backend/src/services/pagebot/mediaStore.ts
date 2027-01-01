@@ -35,6 +35,8 @@ export const MAX_STORED_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_STORE_TRIES = 3;
 /** The hourly job only looks for missed files this far back (Facebook's links are dead by then). */
 const CATCH_UP_DAYS = 14;
+/** At most this many messages are queued by one hourly run. */
+export const MAX_CATCH_UP_PER_RUN = 500;
 /** How many copies run at the same time (each is a stream, so memory stays small). */
 const PARALLEL_COPIES = 2;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
@@ -195,12 +197,15 @@ export async function storedUrl(a: IPagebotAttachment, which: "url" | "imageUrl"
 export async function removeExpiredMedia(now = Date.now()): Promise<number> {
   // The shorter period first finds every candidate; each attachment is then checked against its own
   const cutoff = new Date(now - Math.min(mediaKeepDays(), videoKeepDays()) * DAY_MS);
-  const messages = await PagebotMessage.find({
+  // A cursor reads the messages a batch at a time, so a big backlog doesn't fill memory (G19)
+  const messages = PagebotMessage.find({
     createdAt: { $lt: cutoff },
     $or: [{ "attachments.storedKey": { $exists: true } }, { "attachments.storedImageKey": { $exists: true } }],
-  }).select("createdAt attachments");
+  })
+    .select("createdAt attachments")
+    .cursor();
   let removed = 0;
-  for (const m of messages) {
+  for await (const m of messages) {
     const set: Record<string, unknown> = {};
     const unset: Record<string, ""> = {};
     m.attachments.forEach((a, i) => {
@@ -241,29 +246,50 @@ export async function deleteShopMedia(shopId: mongoose.Types.ObjectId | string):
 /** Queues recent messages whose files were never copied (a restart, a failed download). */
 export async function catchUpMissedCopies(now = Date.now()): Promise<number> {
   if (!enabled()) return 0;
-  const messages = await PagebotMessage.find({
+  // Only messages with a file still to copy, read a batch at a time (G19). The exact check is needsCopy.
+  const messages = PagebotMessage.find({
     createdAt: { $gte: new Date(now - CATCH_UP_DAYS * DAY_MS) },
-    "attachments.0": { $exists: true },
-  }).select("attachments");
+    attachments: {
+      $elemMatch: {
+        removed: { $ne: true },
+        storeTries: { $not: { $gte: MAX_STORE_TRIES } },
+        $or: [
+          { type: { $in: MEDIA_TYPES }, url: { $nin: [null, ""] }, storedKey: { $exists: false } },
+          { type: { $nin: [...MEDIA_TYPES, "link"] }, imageUrl: { $nin: [null, ""] }, storedImageKey: { $exists: false } },
+        ],
+      },
+    },
+  })
+    .select("attachments")
+    .cursor();
   let count = 0;
-  for (const m of messages) {
+  for await (const m of messages) {
     if (!m.attachments.some(needsCopy)) continue;
     queueMediaCopy(m);
-    count++;
+    // The rest waits for the next hour, so the queue (ids in memory) stays small
+    if (++count >= MAX_CATCH_UP_PER_RUN) break;
   }
+  await messages.close();
   return count;
 }
 
 /** Copies missed files and deletes expired ones, now and then every hour: call once at startup. */
 export function startMediaJobs(): void {
+  let busy = false;
   const run = async () => {
+    // A run that takes over an hour (a huge backlog) must not start a second one beside it
+    if (busy) return;
+    busy = true;
     try {
-      const missed = await catchUpMissedCopies();
-      await mediaCopiesSettled();
+      // Deleting first: it used to wait for every copy to finish, so a busy queue kept postponing it (G19).
+      // The two never touch the same files: copies are of the last 14 days, deletes of 30+ days.
       const removed = await removeExpiredMedia();
+      const missed = await catchUpMissedCopies();
       if (missed || removed) console.log(`[pagebot] media: ${missed} message(s) copied late, ${removed} old file(s) deleted`);
     } catch (error: any) {
       console.error("[pagebot] media job failed:", error?.message);
+    } finally {
+      busy = false;
     }
   };
   void run();

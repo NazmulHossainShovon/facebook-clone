@@ -55,8 +55,8 @@ const fieldsOf = (f: Shop) => ({
   name: f.name,
   businessInfo: f.businessInfo,
   tone: f.tone,
-  deliveryChargeInsideDhaka: Number(f.deliveryChargeInsideDhaka) || 0,
-  deliveryChargeOutsideDhaka: Number(f.deliveryChargeOutsideDhaka) || 0,
+  deliveryChargeInsideDhaka: Math.round(Number(f.deliveryChargeInsideDhaka) || 0),
+  deliveryChargeOutsideDhaka: Math.round(Number(f.deliveryChargeOutsideDhaka) || 0),
   deliveryTimeInfo: f.deliveryTimeInfo,
   maxQuantityPerItem: Math.min(1000, Math.max(1, Math.floor(Number(f.maxQuantityPerItem) || 10))),
 });
@@ -391,11 +391,11 @@ export default function ShopSettings() {
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
                   <label htmlFor="shop-inside" className={labelClass}>{t("Delivery charge inside Dhaka (৳)")}</label>
-                  <input id="shop-inside" className={inputClass} type="number" inputMode="numeric" min={0} value={form.deliveryChargeInsideDhaka} onChange={(e) => update("deliveryChargeInsideDhaka", Number(e.target.value))} />
+                  <input id="shop-inside" className={inputClass} type="number" inputMode="numeric" min={0} step={1} value={form.deliveryChargeInsideDhaka} onChange={(e) => update("deliveryChargeInsideDhaka", Number(e.target.value))} />
                 </div>
                 <div>
                   <label htmlFor="shop-outside" className={labelClass}>{t("Delivery charge outside Dhaka (৳)")}</label>
-                  <input id="shop-outside" className={inputClass} type="number" inputMode="numeric" min={0} value={form.deliveryChargeOutsideDhaka} onChange={(e) => update("deliveryChargeOutsideDhaka", Number(e.target.value))} />
+                  <input id="shop-outside" className={inputClass} type="number" inputMode="numeric" min={0} step={1} value={form.deliveryChargeOutsideDhaka} onChange={(e) => update("deliveryChargeOutsideDhaka", Number(e.target.value))} />
                 </div>
               </div>
               <div>

@@ -60,7 +60,14 @@ import os from "os";
 import path from "path";
 import fs from "fs";
 import { pickKeyFrames, extractKeyFrames, videoToFrames, VIDEO_FRAMES_NOTE, MAX_VIDEO_FRAMES } from "../services/pagebot/videoFrames";
-import { normalizeBdPhone } from "../services/pagebot/orderService";
+import { normalizeBdPhone, checkOrder, AREA_QUESTION, createOrderFromAi } from "../services/pagebot/orderService";
+import { wrongAmounts } from "../services/pagebot/priceCheck";
+import { openMove, takeAll, finishMove, repairStockMoves } from "../services/pagebot/stockMoves";
+import { PagebotStockMove } from "../models/pagebotStockMoveModel";
+import * as email from "../utils/email";
+import { clientMessage, MAX_SHOPS_PER_ACCOUNT } from "../routers/pagebotRouter";
+import { SIGNUPS_PER_IP_PER_HOUR } from "../routers/userRouter";
+import { drainBotTurns, resumeBotTurns, SHUTDOWN_RELEASE_MS, WRONG_PRICE } from "../services/pagebot/botEngine";
 import { encryptToken, decryptToken, tryDecryptToken, reencryptToken, checkEncryptionKey, UnreadableTokenError, UNREADABLE_TOKEN_MESSAGE } from "../services/pagebot/tokenCrypto";
 import { reencryptStoredTokens } from "../services/pagebot/tokenMigration";
 import { PagebotShop } from "../models/pagebotShopModel";
@@ -633,10 +640,10 @@ describe("off-topic messages", () => {
     await enqueueMessagingEvent(PAGE, event("o-2", "joke bolo") as any);
     expect((await conversation("o-2"))!.offTopicStrikes).toBe(1);
 
-    mockedAi.generateReply.mockResolvedValueOnce({ reply: "হিজাবের দাম ৳350", handoff: false, offTopic: false });
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "হিজাব আছে আপু", handoff: false, offTopic: false });
     await enqueueMessagingEvent(PAGE, event("o-2", "hijab er dam koto?") as any);
     expect((await conversation("o-2"))!.offTopicStrikes).toBe(0);
-    expect(sentTo("o-2").at(-1)).toBe("হিজাবের দাম ৳350");
+    expect(sentTo("o-2").at(-1)).toBe("হিজাব আছে আপু");
   });
 
   it("does not count a message the AI also hands off (e.g. a complaint)", async () => {
@@ -1050,14 +1057,14 @@ describe("voice messages", () => {
       data: Buffer.from("fake-aac-bytes"),
       headers: { "content-type": "application/octet-stream" },
     } as any);
-    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু, লাল কুর্তি আছে ৳850", handoff: false });
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "জি আপু, লাল কুর্তি আছে", handoff: false });
     await enqueueMessagingEvent(
       PAGE,
       event("v-1", [{ type: "audio", payload: { url: "https://cdn.fbsbx.com/v/audioclip-123.mp4?_nc=1" } }]) as any
     );
     expect(lastTurn().media).toEqual([{ mimeType: "audio/mp4", base64: Buffer.from("fake-aac-bytes").toString("base64") }]);
     expect(lastTurn().skippedMedia).toEqual([]);
-    expect(mockedGraph.sendText.mock.calls.at(-1)![1]).toBe("জি আপু, লাল কুর্তি আছে ৳850");
+    expect(mockedGraph.sendText.mock.calls.at(-1)![1]).toBe("জি আপু, লাল কুর্তি আছে");
     const conversation = (await PagebotConversation.findOne({ shopId, psid: "v-1" }))!;
     const saved = await PagebotMessage.findOne({ conversationId: conversation._id, role: "customer" });
     expect(saved!.attachments.map((a) => a.type)).toEqual(["audio"]); // the Inbox plays it for the owner
@@ -1383,12 +1390,12 @@ describe("replies to one earlier message", () => {
   afterEach(() => jest.restoreAllMocks());
 
   it("quotes the shop's message the customer replied to", async () => {
-    mockedAi.generateReply.mockResolvedValue({ reply: "আমাদের কাছে আছে: Red Kurti ৳850, Blue Kurti ৳900", handoff: false });
+    mockedAi.generateReply.mockResolvedValue({ reply: "আমাদের কাছে আছে: Red Kurti, Blue Kurti", handoff: false });
     await send("rep-a", "kurti ache?");
     const botMid = (await PagebotMessage.findOne({ role: "bot", text: /Red Kurti/ }).sort({ createdAt: -1 }))!.mid!;
-    mockedAi.generateReply.mockResolvedValue({ reply: "Blue Kurti ৳900", handoff: false });
+    mockedAi.generateReply.mockResolvedValue({ reply: "Blue Kurti আছে", handoff: false });
     await send("rep-b", "2 number ta", { reply_to: { mid: botMid } });
-    expect(history().at(-1)!.text).toBe('[replying to the shop\'s message: "আমাদের কাছে আছে: Red Kurti ৳850, Blue Kurti ৳900"] 2 number ta');
+    expect(history().at(-1)!.text).toBe('[replying to the shop\'s message: "আমাদের কাছে আছে: Red Kurti, Blue Kurti"] 2 number ta');
     mockedAi.generateReply.mockReset();
   });
 
@@ -1456,7 +1463,7 @@ describe("shared Facebook posts", () => {
 
   it("gives the AI the post's caption when its photo can't be read", async () => {
     mockedGraph.getPostPicture.mockResolvedValue(undefined); // no pages_read_engagement
-    mockedAi.generateReply.mockResolvedValue({ reply: "Mesh Sleeve Black Dress ৳1550", handoff: false });
+    mockedAi.generateReply.mockResolvedValue({ reply: "Mesh Sleeve Black Dress আছে আপু", handoff: false });
     await enqueueMessagingEvent(PAGE, sharedPost("share-a", "eta koto?") as any);
     expect(mockedGraph.getPostPicture).toHaveBeenCalledWith(PAGE, "122106368439587848", "page-token");
     const turn = history().at(-1)!;
@@ -1470,7 +1477,7 @@ describe("shared Facebook posts", () => {
   it("attaches the post's photo when it can be read, and keeps it for follow-ups", async () => {
     mockedGraph.getPostPicture.mockResolvedValue("https://scontent.xx.fbcdn.net/post-photo.jpg");
     const get = jest.spyOn(axios, "get").mockResolvedValue({ data: Buffer.from("jpeg"), headers: { "content-type": "image/jpeg" } } as any);
-    mockedAi.generateReply.mockResolvedValue({ reply: "৳1550", handoff: false });
+    mockedAi.generateReply.mockResolvedValue({ reply: "জি আপু, আছে", handoff: false });
     await enqueueMessagingEvent(PAGE, sharedPost("share-b", "") as any);
     let turn = history().at(-1)!;
     expect(turn.text).toBe(`${NOTE}, its photo is attached]`);
@@ -2367,11 +2374,11 @@ describe("customer edits a message", () => {
     await PagebotShop.updateOne({ _id: shopId }, { botEnabled: false });
     await send("ed-2", "ed-m2", "red ta koto?");
     await PagebotShop.updateOne({ _id: shopId }, { botEnabled: true });
-    mockedAi.generateReply.mockResolvedValueOnce({ reply: "নীল টা ৳850", handoff: false });
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "নীল টা আছে", handoff: false });
     await edit("ed-2", "ed-m2", "nil ta koto?");
     expect(await PagebotMessage.countDocuments({ editOf: { $exists: true }, conversationId: (await PagebotMessage.findOne({ mid: "ed-m2" }))!.conversationId })).toBe(0);
     expect(lastHistory().at(-1).text).toBe("nil ta koto?");
-    expect(sentTo("ed-2").at(-1)).toBe("নীল টা ৳850");
+    expect(sentTo("ed-2").at(-1)).toBe("নীল টা আছে");
   });
 
   it("only saves an edit when the bot is paused, the message is old, or it isn't a customer message", async () => {
@@ -4161,6 +4168,295 @@ describe("group G: backend edge cases", () => {
       expect(res.status).toBe(400);
       const signin = await request(app).post("/api/users/signin").send({ email: { $gt: "" }, password: "x" });
       expect(signin.status).toBe(401);
+    });
+  });
+});
+
+describe("group G part 3: backend edge cases", () => {
+  const auth = (user: any = owner) => ({ Authorization: `Bearer ${generateToken(user)}` });
+
+  describe("G17: a made-up price or discount in the bot's reply", () => {
+    let shop: any;
+    let dressId: string;
+    beforeAll(async () => {
+      shop = await PagebotShop.create({
+        ownerId: owner._id,
+        name: "Price Check Shop",
+        businessInfo: "Eid offer: 10% off on every saree. Free delivery over 3000 taka.",
+        deliveryChargeInsideDhaka: 60,
+        deliveryChargeOutsideDhaka: 120,
+      });
+      dressId = String((await PagebotProduct.create({ shopId: shop._id, name: "Party Dress", price: 1200, stock: 5 }))._id);
+      await PagebotProduct.create({ shopId: shop._id, name: "Scarf", price: 350, stock: 5 });
+    });
+    afterEach(() => mockedAi.generateReply.mockReset());
+    const ctx = async (historyTexts: string[] = []) => ({
+      shop,
+      products: await PagebotProduct.find({ shopId: shop._id }),
+      placed: [],
+      historyTexts,
+    });
+
+    it("accepts real prices, quantities, delivery charges and sums, and numbers the shop or the chat gave", async () => {
+      const c = await ctx(["500 taka hobe?"]);
+      expect(wrongAmounts("Party Dress ৳1200, Scarf ৳350", c)).toEqual([]);
+      expect(wrongAmounts("২টা নিলে ২৪০০ টাকা, ঢাকার বাইরে মোট ৳2520", c)).toEqual([]);
+      expect(wrongAmounts("দুটো মিলিয়ে ৳1550, ডেলিভারি সহ ৳1610", c)).toEqual([]);
+      expect(wrongAmounts("3000 টাকার বেশি হলে ডেলিভারি ফ্রি, সাথে 10% ছাড়", c)).toEqual([]);
+      expect(wrongAmounts("না আপু, 500 টাকায় দেওয়া যাবে না", c)).toEqual([]);
+      expect(wrongAmounts("100% cotton", c)).toEqual([]);
+    });
+
+    it("catches a price that isn't the shop's and a discount it never offered", async () => {
+      const c = await ctx();
+      expect(wrongAmounts("Party Dress মাত্র ৳900", c)).toEqual(["৳900"]);
+      expect(wrongAmounts("আজ 20% ছাড় আছে", c)).toEqual(["20%"]);
+      expect(wrongAmounts("Party Dress ১০০০ টাকা", c)).toEqual(["1000 টাকা"]);
+    });
+
+    it("asks the AI once more with a correction, and sends the fixed answer", async () => {
+      mockedAi.generateReply
+        .mockResolvedValueOnce({ reply: "Party Dress ৳900 আপু", handoff: false })
+        .mockResolvedValueOnce({ reply: "Party Dress ৳1200 আপু", handoff: false });
+      const turn = await runAiTurn(shop, [{ role: "customer", text: "dress er dam koto?" }], { source: "playground" });
+      expect(mockedAi.generateReply).toHaveBeenCalledTimes(2);
+      expect(mockedAi.generateReply.mock.calls[1][5]).toContain("৳900");
+      expect(turn.messages).toEqual(["Party Dress ৳1200 আপু"]);
+      expect(turn.handoff).toBe(false);
+    });
+
+    it("still wrong the second time: sends nothing of it and hands the chat to the owner", async () => {
+      mockedAi.generateReply.mockResolvedValue({ reply: "Party Dress ৳900 আপু", handoff: false });
+      const turn = await runAiTurn(shop, [{ role: "customer", text: "dress er dam koto?" }], { source: "playground" });
+      expect(turn.messages).toEqual([HANDOFF_FALLBACK]);
+      expect(turn.handoff).toBe(true);
+      expect(turn.handoffReason).toBe(`${WRONG_PRICE}: ৳900`);
+    });
+
+    it("an order review with a wrong price in the AI's words still shows the database's prices", async () => {
+      mockedAi.generateReply.mockResolvedValue({
+        reply: "মোট ৳999 হবে",
+        handoff: false,
+        orderDraft: { customerName: "Rina", phone: "01711111111", address: "House 1, Road 2, Dhanmondi", deliveryArea: "inside_dhaka", items: [{ productId: dressId, quantity: 1 }] },
+      });
+      const turn = await runAiTurn(shop, [{ role: "customer", text: "Rina 01711111111 House 1 Road 2 Dhanmondi" }], { source: "playground" });
+      expect(turn.messages.join("\n")).toContain("1260");
+      expect(turn.messages.join("\n")).not.toContain("999");
+    });
+  });
+
+  describe("G22: whole taka only", () => {
+    let shopId: string;
+    beforeAll(async () => {
+      shopId = String((await PagebotShop.create({ ownerId: owner._id, name: "Taka Shop" }))._id);
+    });
+
+    it("refuses a price or delivery charge with paisa", async () => {
+      const product = await request(app).post(`/api/pagebot/shops/${shopId}/products`).set(auth()).send({ name: "Kurti", price: 499.99, stock: 1 });
+      expect(product.status).toBe(400);
+      expect(product.body.message).toContain("whole taka");
+      const shop = await request(app).patch(`/api/pagebot/shops/${shopId}`).set(auth()).send({ deliveryChargeInsideDhaka: 60.5 });
+      expect(shop.status).toBe(400);
+      const ok = await request(app).post(`/api/pagebot/shops/${shopId}/products`).set(auth()).send({ name: "Kurti", price: 500, stock: 1 });
+      expect(ok.status).toBe(201);
+    });
+
+    it("an old product with a decimal price is ordered at whole taka", async () => {
+      const shop = (await PagebotShop.findById(shopId))!;
+      const old = await PagebotProduct.create({ shopId, name: "Old Price", price: 499.99, stock: 3 });
+      const checked = await checkOrder(shop, {
+        customerName: "Rina", phone: "01711111111", address: "House 1, Road 2, Dhanmondi", deliveryArea: "inside_dhaka",
+        items: [{ productId: String(old._id), quantity: 3 }],
+      });
+      expect(checked.ok && checked.order.subtotal).toBe(1500);
+    });
+  });
+
+  describe("G24: the bot asks when it can't tell inside or outside Dhaka", () => {
+    let shop: any;
+    let productId: string;
+    const draft = (deliveryArea: any) => ({
+      customerName: "Rina", phone: "01711111111", address: "House 1, Road 2, Savar", deliveryArea,
+      items: [{ productId, quantity: 1 }],
+    });
+    beforeAll(async () => {
+      shop = await PagebotShop.create({ ownerId: owner._id, name: "Area Shop" });
+      productId = String((await PagebotProduct.create({ shopId: shop._id, name: "Tote", price: 500, stock: 5 }))._id);
+    });
+    afterEach(() => mockedAi.generateReply.mockReset());
+
+    it("never guesses the area for a new order", async () => {
+      expect(await checkOrder(shop, draft("unsure"))).toEqual({ ok: false, reason: AREA_QUESTION });
+      expect(await checkOrder(shop, draft(undefined))).toEqual({ ok: false, reason: AREA_QUESTION });
+    });
+
+    it("a change to a placed order keeps its area", async () => {
+      const checked = await checkOrder(shop, draft("unsure"), { items: [], deliveryArea: "outside_dhaka", deliveryCharge: 120 });
+      expect(checked.ok && checked.order.deliveryArea).toBe("outside_dhaka");
+    });
+
+    it("the customer gets the plain question, not an error", async () => {
+      mockedAi.generateReply.mockResolvedValue({ reply: "", handoff: false, orderDraft: draft("unsure") });
+      const turn = await runAiTurn(shop, [{ role: "customer", text: "Rina 01711111111 House 1 Road 2 Savar" }], { source: "playground" });
+      expect(turn.messages).toEqual([AREA_QUESTION]);
+      expect(turn.pendingOrder).toBeNull();
+    });
+  });
+
+  describe("G25: indexes for the Orders tabs and Home", () => {
+    it("exist", async () => {
+      await PagebotOrder.init();
+      await PagebotConversation.init();
+      await PagebotProduct.init();
+      const keys = async (model: any) => (await model.collection.indexes()).map((i: any) => JSON.stringify(i.key));
+      expect(await keys(PagebotOrder)).toContain(JSON.stringify({ shopId: 1, status: 1, createdAt: -1 }));
+      expect(await keys(PagebotProduct)).toContain(JSON.stringify({ shopId: 1, active: 1, stock: 1 }));
+      const names = (await PagebotConversation.collection.indexes()).map((i: any) => i.name);
+      expect(names).toEqual(expect.arrayContaining(["needs_human_chats", "ai_failed_chats"]));
+    });
+  });
+
+  describe("G20: a clean shutdown hands running chats to the next server", () => {
+    const PAGE = "2020000020";
+    let shopId: mongoose.Types.ObjectId;
+    beforeAll(async () => {
+      shopId = (await PagebotShop.create({ ownerId: owner._id, name: "Shutdown Shop", fbPageId: PAGE, fbPageAccessTokenEnc: encryptToken("tok") }))._id;
+    });
+    afterEach(() => {
+      resumeBotTurns();
+      mockedAi.generateReply.mockReset();
+    });
+
+    it("waits a little, then lets the chat go in seconds instead of 8 minutes, and starts no new turn", async () => {
+      await PagebotConversation.create({ shopId, psid: "sd-1", lastMessageAt: new Date() });
+      await PagebotMessage.create({ shopId, conversationId: (await PagebotConversation.findOne({ shopId, psid: "sd-1" }))!._id, role: "customer", text: "hi", mid: "sd-m1" });
+      let finish!: () => void;
+      mockedAi.generateReply.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ reply: "জি", handoff: false }); }));
+      const turn = answerConversation(PAGE, "sd-1");
+      for (let i = 0; i < 100 && !finish; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(await drainBotTurns(50)).toBe(1);
+      const held = (await PagebotConversation.findOne({ shopId, psid: "sd-1" }))!.answeringUntil!;
+      expect(held.getTime() - Date.now()).toBeLessThanOrEqual(SHUTDOWN_RELEASE_MS);
+      // While stopping, a new message's turn waits for the next start
+      mockedAi.generateReply.mockClear();
+      await answerConversation(PAGE, "sd-1");
+      expect(mockedAi.generateReply).not.toHaveBeenCalled();
+      finish();
+      await turn.catch(() => undefined);
+    });
+  });
+
+  describe("G23: logins can be ended, and errors don't show internals", () => {
+    it("log out everywhere ends older logins; a new login works", async () => {
+      const user = await UserModel.create({ name: `g23-${Date.now()}`, email: `g23-${Date.now()}@example.com`, password: "x" });
+      const oldLogin = { Authorization: `Bearer ${generateToken(user as any)}` };
+      expect((await request(app).get("/api/pagebot/shops").set(oldLogin)).status).toBe(200);
+      expect((await request(app).post("/api/users/logout-everywhere").set(oldLogin)).status).toBe(200);
+      const ended = await request(app).get("/api/pagebot/shops").set(oldLogin);
+      expect(ended.status).toBe(401);
+      expect(ended.body.message).toMatch(/^This login has ended/);
+      const fresh = await UserModel.findById(user._id);
+      expect((await request(app).get("/api/pagebot/shops").set({ Authorization: `Bearer ${generateToken(fresh as any)}` })).status).toBe(200);
+    });
+
+    it("logins made before login versions existed still work", async () => {
+      const user = await UserModel.create({ name: `g23b-${Date.now()}`, email: `g23b-${Date.now()}@example.com`, password: "x" });
+      const legacy = jwt.sign({ _id: user._id, name: user.name, email: user.email }, process.env.JWT_SECRET as string, { expiresIn: "1h" });
+      expect((await request(app).get("/api/pagebot/shops").set({ Authorization: `Bearer ${legacy}` })).status).toBe(200);
+    });
+
+    it("network and database errors get a plain message", () => {
+      expect(clientMessage({ network: "ECONNREFUSED", message: "connect ECONNREFUSED 10.0.0.5:443" })).not.toContain("10.0.0.5");
+      expect(clientMessage({ name: "MongoServerError", message: "E11000 duplicate key collection: FacebookClone.users" })).not.toContain("FacebookClone");
+      expect(clientMessage(new Error("Facebook: Invalid OAuth access token (code 190)"))).toContain("Invalid OAuth");
+    });
+
+    it("a broken JSON body gets a short message, not a stack trace", async () => {
+      const res = await request(app).post("/api/users/signin").set("Content-Type", "application/json").send("{bad json");
+      expect(res.status).toBe(400);
+      expect(JSON.stringify(res.body)).not.toMatch(/at .*\.js|node_modules/);
+    });
+  });
+
+  describe("G18: limits per account and per network", () => {
+    it("an account can have 5 shops, not counting its demo shop", async () => {
+      const user = { _id: new mongoose.Types.ObjectId().toString(), name: "Many Shops", email: "many@example.com" };
+      await PagebotShop.create({ ownerId: user._id, name: "Demo", isDemo: true });
+      for (let i = 0; i < MAX_SHOPS_PER_ACCOUNT; i++) {
+        expect((await request(app).post("/api/pagebot/shops").set(auth(user)).send({ name: `Shop ${i}` })).status).toBe(201);
+      }
+      const extra = await request(app).post("/api/pagebot/shops").set(auth(user)).send({ name: "One too many" });
+      expect(extra.status).toBe(403);
+      expect(extra.body.message).toContain(`at most ${MAX_SHOPS_PER_ACCOUNT} shops`);
+    });
+
+    it("a network can make 5 accounts an hour", async () => {
+      jest.spyOn(email, "sendWelcomeEmail").mockResolvedValue(false as any);
+      const stamp = Date.now();
+      for (let i = 0; i < SIGNUPS_PER_IP_PER_HOUR; i++) {
+        const res = await request(app).post("/api/users/signup").send({ name: `su-${stamp}-${i}`, email: `su-${stamp}-${i}@example.com`, password: "pw123456" });
+        expect(res.status).toBe(200);
+      }
+      const extra = await request(app).post("/api/users/signup").send({ name: `su-${stamp}-x`, email: `su-${stamp}-x@example.com`, password: "pw123456" });
+      expect(extra.status).toBe(429);
+    });
+  });
+
+  describe("G21: order stock survives a crash halfway", () => {
+    let shop: any;
+    beforeAll(async () => {
+      shop = await PagebotShop.create({ ownerId: owner._id, name: "Crash Shop" });
+    });
+    const marks = async (id: any) => (await PagebotProduct.findById(id).select("+stockMarks"))!.stockMarks || [];
+
+    it("stock taken for an order that was never saved comes back", async () => {
+      const p = await PagebotProduct.create({ shopId: shop._id, name: "Kurti", price: 800, sizes: ["M", "L"], stock: 5, variantStock: [{ size: "M", color: "", stock: 2 }, { size: "L", color: "", stock: 3 }] });
+      const move = await openMove(shop._id, new mongoose.Types.ObjectId(), [{ productId: p._id, size: "M", change: -2 }]);
+      expect(await takeAll(move)).toEqual({ ok: true });
+      expect((await PagebotProduct.findById(p._id))!.stock).toBe(3);
+      // ...the process dies here, before the order is saved
+      expect(await repairStockMoves(0)).toMatchObject({ undone: 1 });
+      const after = (await PagebotProduct.findById(p._id))!;
+      expect(after.stock).toBe(5);
+      expect(after.variantStock.find((v) => v.size === "M")!.stock).toBe(2);
+      expect(await marks(p._id)).toHaveLength(0);
+      expect((await PagebotStockMove.findById(move._id))!.state).toBe("undone");
+    });
+
+    it("a cancel that was saved but didn't give the stock back yet is finished, once", async () => {
+      const p = await PagebotProduct.create({ shopId: shop._id, name: "Scarf", price: 300, stock: 4 });
+      const order = await PagebotOrder.create({
+        shopId: shop._id, code: `CR${Date.now() % 100000}`, customerName: "R", phone: "01711111111", address: "House 1 Road 2",
+        items: [{ productId: p._id, name: "Scarf", quantity: 2, unitPrice: 300 }], subtotal: 600, deliveryCharge: 60, total: 660,
+      });
+      const move = await openMove(shop._id, order._id, [{ productId: p._id, change: 2 }]);
+      await PagebotOrder.updateOne({ _id: order._id }, { status: "cancelled", $push: { stockMoves: move._id } });
+      // ...the process dies here, before giving the stock back
+      expect(await repairStockMoves(0)).toMatchObject({ finished: 1 });
+      expect((await PagebotProduct.findById(p._id))!.stock).toBe(6);
+      await finishMove(move); // running it again changes nothing
+      await repairStockMoves(0);
+      expect((await PagebotProduct.findById(p._id))!.stock).toBe(6);
+    });
+
+    it("placing and cancelling normally leaves no marks and closes the moves", async () => {
+      const p = await PagebotProduct.create({ shopId: shop._id, name: "Bag", price: 500, stock: 3 });
+      const placed = await createOrderFromAi(shop, {
+        customerName: "Rina", phone: "01711111111", address: "House 1, Road 2, Dhanmondi", deliveryArea: "inside_dhaka",
+        items: [{ productId: String(p._id), quantity: 2 }],
+      }, { source: "playground" });
+      expect(placed.ok).toBe(true);
+      expect((await PagebotProduct.findById(p._id))!.stock).toBe(1);
+      await cancelOrder(shop._id, (placed as any).order._id, "owner");
+      expect((await PagebotProduct.findById(p._id))!.stock).toBe(3);
+      expect(await marks(p._id)).toHaveLength(0);
+      expect(await PagebotStockMove.countDocuments({ orderId: (placed as any).order._id, state: "open" })).toBe(0);
+    });
+
+    it("a product whose total drifted from its sizes is put right", async () => {
+      const p = await PagebotProduct.create({ shopId: shop._id, name: "Drift", price: 500, sizes: ["M"], stock: 9, variantStock: [{ size: "M", color: "", stock: 4 }] });
+      expect((await repairStockMoves(0)).resummed).toBeGreaterThanOrEqual(1);
+      expect((await PagebotProduct.findById(p._id))!.stock).toBe(4);
     });
   });
 });

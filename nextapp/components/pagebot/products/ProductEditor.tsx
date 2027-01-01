@@ -318,7 +318,9 @@ export default function ProductEditor({
 
   const total = variantList(draft).reduce((sum, v) => sum + v.stock, 0);
   const hasVariants = draft.sizes.length > 0 || draft.colors.length > 0;
-  const canSave = !saving && uploading === null && draft.name.trim() !== "" && draft.price !== "";
+  // Whole taka only (the server refuses decimals)
+  const wholePrice = draft.price === "" || Number.isInteger(Number(draft.price));
+  const canSave = !saving && uploading === null && draft.name.trim() !== "" && draft.price !== "" && wholePrice;
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={(o) => (o ? undefined : void close())}>
@@ -415,7 +417,8 @@ export default function ProductEditor({
                 </div>
                 <div>
                   <label htmlFor="product-price" className={labelClass}>{t("Price (৳)")}</label>
-                  <input id="product-price" className={inputClass} type="number" inputMode="numeric" min={0} value={draft.price} onChange={(e) => set({ price: e.target.value })} />
+                  <input id="product-price" className={inputClass} type="number" inputMode="numeric" min={0} step={1} value={draft.price} onChange={(e) => set({ price: e.target.value })} aria-invalid={!wholePrice} />
+                  {!wholePrice && <p className="mt-1 text-sm text-red-600">{t("Whole taka only, no paisa.")}</p>}
                 </div>
               </div>
 

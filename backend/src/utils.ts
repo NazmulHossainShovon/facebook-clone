@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response } from "express";
 import jwt, { JwtPayload } from "jsonwebtoken";
+import mongoose from "mongoose";
 import { User, UserModel } from "./models/userModel";
 import { TeamModel } from "./models/teamModel";
 import {
@@ -13,6 +14,8 @@ export const generateToken = (user: User) => {
       _id: user._id,
       name: user.name,
       email: user.email,
+      // Login version: "log out on all devices" raises the user's, which ends this login (G23)
+      tv: user.tokenVersion || 0,
     },
     process.env.JWT_SECRET as string,
     {
@@ -22,7 +25,30 @@ export const generateToken = (user: User) => {
   return token;
 };
 
-export const isAuth = (req: Request, res: Response, next: NextFunction) => {
+/** How long a user's login version is remembered before it is read again (so a logout reaches every server within this). */
+export const TOKEN_VERSION_CACHE_MS = 30_000;
+const tokenVersions = new Map<string, { version: number; at: number }>();
+
+/** The user's current login version (0 for a user who never logged out everywhere, or who is gone). */
+async function currentTokenVersion(userId: string): Promise<number> {
+  const cached = tokenVersions.get(userId);
+  if (cached && Date.now() - cached.at < TOKEN_VERSION_CACHE_MS) return cached.version;
+  const user = await UserModel.findById(userId).select("tokenVersion").lean();
+  const version = user?.tokenVersion || 0;
+  if (tokenVersions.size > 10_000) tokenVersions.clear();
+  tokenVersions.set(userId, { version, at: Date.now() });
+  return version;
+}
+
+/** Ends every login of this user, on every device. Returns the new version. */
+export async function logOutEverywhere(userId: string): Promise<number> {
+  const user = await UserModel.findByIdAndUpdate(userId, { $inc: { tokenVersion: 1 } }, { new: true }).select("tokenVersion").lean();
+  const version = user?.tokenVersion || 0;
+  tokenVersions.set(userId, { version, at: Date.now() });
+  return version;
+}
+
+export const isAuth = async (req: Request, res: Response, next: NextFunction) => {
   const { authorization } = req.headers;
   if (!authorization) {
     res.status(401).json({ message: "No Token" });
@@ -45,6 +71,18 @@ export const isAuth = (req: Request, res: Response, next: NextFunction) => {
   } catch (_err) {
     // Expired, malformed or wrongly signed tokens are an auth failure, not a server error
     res.status(401).json({ message: "Invalid token" });
+    return;
+  }
+  // A login from before "log out on all devices" no longer works. Logins from before login versions
+  // existed count as version 0, so nobody is logged out by this change itself.
+  try {
+    const tv = Number((req.user as JwtPayload).tv) || 0;
+    if (mongoose.isValidObjectId(req.user._id) && tv < (await currentTokenVersion(String(req.user._id)))) {
+      res.status(401).json({ message: "This login has ended. Please log in again." });
+      return;
+    }
+  } catch (_err) {
+    res.status(503).json({ message: "Could not check your login. Please try again." });
     return;
   }
   next();

@@ -275,6 +275,16 @@ const loadShop = asyncHandler(async (req: ShopRequest, res: Response, next: Next
   next();
 });
 
+/**
+ * The message a failed call shows the owner (G23): our own and Facebook's explanations, but not a
+ * network error's addresses or a database error's internals.
+ */
+export function clientMessage(error: any): string {
+  if (error?.network || error?.isAxiosError) return "Could not reach Facebook or the AI service. Please try again.";
+  if (/^Mongo|^Mongoose|CastError|ValidationError/.test(String(error?.name))) return "Something went wrong on our side. Please try again.";
+  return String(error?.message || "Something went wrong. Please try again.");
+}
+
 function parse<T>(schema: z.ZodType<T>, body: unknown, res: Response): T | null {
   const result = schema.safeParse(body);
   if (!result.success) {
@@ -315,8 +325,8 @@ const shopFields = z.object({
   name: z.string().trim().min(1).max(120),
   businessInfo: z.string().max(10000),
   tone: z.string().max(1000),
-  deliveryChargeInsideDhaka: z.number().min(0).max(100000),
-  deliveryChargeOutsideDhaka: z.number().min(0).max(100000),
+  deliveryChargeInsideDhaka: z.number().int("Delivery charge must be whole taka").min(0).max(100000),
+  deliveryChargeOutsideDhaka: z.number().int("Delivery charge must be whole taka").min(0).max(100000),
   deliveryTimeInfo: z.string().max(500),
   botEnabled: z.boolean(),
   maxQuantityPerItem: z.number().int().min(1).max(1000),
@@ -336,6 +346,9 @@ const SHOP_FIELD_NAMES: Record<string, string> = {
   quickReplies: "saved replies",
 };
 
+/** Most shops one account may have, besides its demo shop (G18). */
+export const MAX_SHOPS_PER_ACCOUNT = Number(process.env.PAGEBOT_MAX_SHOPS_PER_ACCOUNT) || 5;
+
 shops.get(
   "/",
   asyncHandler(async (req, res) => {
@@ -348,6 +361,12 @@ shops.post(
   asyncHandler(async (req, res) => {
     const body = parse(shopFields.partial().required({ name: true }), req.body, res);
     if (!body) return;
+    // The demo shop doesn't count: it is one per account and replaced, not added
+    const owned = await PagebotShop.countDocuments({ ownerId: req.user!._id, isDemo: { $ne: true } });
+    if (owned >= MAX_SHOPS_PER_ACCOUNT) {
+      res.status(403).json({ message: `One account can have at most ${MAX_SHOPS_PER_ACCOUNT} shops. Delete one you don't use to add another.` });
+      return;
+    }
     res.status(201).json(await PagebotShop.create({ ...body, ownerId: req.user!._id }));
   })
 );
@@ -380,6 +399,12 @@ shops.get(
 
 /** Most live connections one shop may hold (tabs and devices of its owner). */
 export const MAX_LIVE_CONNECTIONS = 20;
+/**
+ * Most live connections one account may hold across all its shops, on this server (G18). Without
+ * it, five shops (or more accounts) each allowed 20 streams add up to many open connections.
+ */
+export const MAX_LIVE_PER_ACCOUNT = 10;
+const liveByUser = new Map<string, number>();
 /** A comment line this often keeps proxies (and phones on mobile data) from closing a quiet stream. */
 export const LIVE_HEARTBEAT_MS = 25_000;
 
@@ -391,10 +416,16 @@ shops.get(
   loadShop,
   (req: ShopRequest, res) => {
     const shopId = String(req.shop!._id);
+    const userId = String(req.user!._id);
     if (listenerCount(shopId) >= MAX_LIVE_CONNECTIONS) {
       res.status(429).json({ message: "Too many open dashboards for this shop. Close some tabs." });
       return;
     }
+    if ((liveByUser.get(userId) || 0) >= MAX_LIVE_PER_ACCOUNT) {
+      res.status(429).json({ message: "Too many open dashboards on this account. Close some tabs." });
+      return;
+    }
+    liveByUser.set(userId, (liveByUser.get(userId) || 0) + 1);
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
@@ -409,6 +440,9 @@ shops.get(
     req.on("close", () => {
       clearInterval(heartbeat);
       unsubscribe();
+      const left = (liveByUser.get(userId) || 1) - 1;
+      if (left > 0) liveByUser.set(userId, left);
+      else liveByUser.delete(userId);
     });
   }
 );
@@ -495,7 +529,7 @@ async function connectPage(shop: IPagebotShop, pageId: string, token: string, re
     if (page.id !== pageId) throw new Error("The token does not belong to this Page");
     await subscribePageToApp(pageId, token);
   } catch (error: any) {
-    res.status(400).json({ message: error.message });
+    res.status(400).json({ message: clientMessage(error) });
     return;
   }
   if (taken) {
@@ -563,7 +597,7 @@ shops.post(
     try {
       await checkPageToken(body.pageId, body.pageAccessToken);
     } catch (error: any) {
-      res.status(400).json({ message: error.message });
+      res.status(400).json({ message: clientMessage(error) });
       return;
     }
     await connectPage(req.shop!, body.pageId, body.pageAccessToken, res);
@@ -660,7 +694,7 @@ shops.post(
       const userToken = await userTokenFromCode(body.code, facebookRedirectUri());
       [pages, fbUserId] = await Promise.all([listManagedPages(userToken), facebookUserId(userToken)]);
     } catch (error: any) {
-      res.status(400).json({ message: error.message });
+      res.status(400).json({ message: clientMessage(error) });
       return;
     }
     const waiting = pages.map((p) => ({
@@ -744,7 +778,8 @@ shops.delete(
 const productFields = z.object({
   name: z.string().trim().min(1).max(200),
   description: z.string().max(3000).default(""),
-  price: z.number().min(0),
+  // Whole taka only: decimals gave totals like ৳1499.9699999999998
+  price: z.number().int("Price must be whole taka").min(0),
   sizes: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
   colors: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
   stock: z.number().int().min(0).default(0),
@@ -1026,7 +1061,7 @@ shops.post(
     try {
       res.json(await sendOwnerReply(String(req.shop!._id), req.params.conversationId, body.text));
     } catch (error: any) {
-      res.status(400).json({ message: error.message });
+      res.status(400).json({ message: clientMessage(error) });
     }
   })
 );
@@ -1273,7 +1308,7 @@ shops.post(
           offTopicStrikes: body.offTopicStrikes ?? 0,
         }));
     } catch (error: any) {
-      res.status(502).json({ message: error?.response?.data?.error?.message || error.message });
+      res.status(502).json({ message: error?.response?.data?.error?.message || clientMessage(error) });
     }
   })
 );

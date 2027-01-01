@@ -28,4 +28,23 @@ apiClient.interceptors.request.use(
   }
 );
 
+// A login that ended (logged out on all devices, or expired) goes back to the login page, instead
+// of every page failing with errors. Only the server's own "login is not valid" answers count.
+const ENDED_LOGIN = /^(Invalid token|This login has ended)/;
+apiClient.interceptors.response.use(undefined, error => {
+  const message = error?.response?.data?.message;
+  if (
+    typeof window !== 'undefined' &&
+    error?.response?.status === 401 &&
+    typeof message === 'string' &&
+    ENDED_LOGIN.test(message) &&
+    localStorage.getItem('user-token')
+  ) {
+    localStorage.removeItem('user-info');
+    localStorage.removeItem('user-token');
+    if (!window.location.pathname.startsWith('/login')) window.location.assign('/login');
+  }
+  return Promise.reject(error);
+});
+
 export default apiClient;
