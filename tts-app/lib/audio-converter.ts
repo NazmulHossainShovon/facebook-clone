@@ -1,10 +1,9 @@
 import { Mp3Encoder } from '@breezystack/lamejs';
+import { silencePauses } from '@/lib/clean-voice';
 
-/**
- * Converts a LINEAR16 PCM WAV buffer to an MP3 buffer.
- */
-export function convertWavToMp3(wavBuffer: Buffer): Buffer {
-  // Parse basic RIFF WAV format
+// Reads the basic RIFF WAV format. `samples` is a view into the buffer, so
+// changing a sample changes the WAV.
+function readWav(wavBuffer: Buffer) {
   const riff = wavBuffer.subarray(0, 4).toString('ascii');
   if (riff !== 'RIFF') {
     throw new Error('Invalid WAV: missing RIFF header');
@@ -31,8 +30,24 @@ export function convertWavToMp3(wavBuffer: Buffer): Buffer {
   }
 
   const pcmData = wavBuffer.subarray(dataOffset);
-  const totalSamples = pcmData.byteLength / 2;
-  const samples = new Int16Array(pcmData.buffer, pcmData.byteOffset, totalSamples);
+  const samples = new Int16Array(pcmData.buffer, pcmData.byteOffset, Math.floor(pcmData.byteLength / 2));
+  return { channels, sampleRate, samples };
+}
+
+/** Silences the faint hiss in the pauses of a mono LINEAR16 WAV, in place. */
+export function cleanWav(wavBuffer: Buffer): void {
+  const { channels, sampleRate, samples } = readWav(wavBuffer);
+  if (channels !== 1) return; // Google's voices are always mono.
+  const audio = Float32Array.from(samples, (v) => v / 32768);
+  silencePauses(audio, sampleRate);
+  for (let i = 0; i < samples.length; i++) samples[i] = Math.round(audio[i] * 32768);
+}
+
+/**
+ * Converts a LINEAR16 PCM WAV buffer to an MP3 buffer.
+ */
+export function convertWavToMp3(wavBuffer: Buffer): Buffer {
+  const { channels, sampleRate, samples } = readWav(wavBuffer);
 
   const encoder = new Mp3Encoder(channels, sampleRate, 128);
   const mp3Chunks: Buffer[] = [];

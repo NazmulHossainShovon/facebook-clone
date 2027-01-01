@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/auth';
-import { convertWavToMp3 } from '@/lib/audio-converter';
+import { cleanWav, convertWavToMp3 } from '@/lib/audio-converter';
 import { isSignedIn, notSignedIn } from '@/lib/session';
 import {
   FALLBACK_VOICE_PROMPT,
@@ -109,6 +109,8 @@ export async function POST(req: NextRequest) {
 
     if (audioEncoding === 'LINEAR16') {
       try {
+        // Some takes come back with a faint hiss in the pauses.
+        cleanWav(rawBuffer);
         const mp3Buffer = convertWavToMp3(rawBuffer);
         mp3Base64 = mp3Buffer.toString('base64');
       } catch (conversionErr) {
@@ -123,7 +125,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      audioContent: data.audioContent,
+      audioContent: rawBuffer.toString('base64'),
       mp3Content: mp3Base64,
       audioEncoding,
       requestPayload: googlePayload,

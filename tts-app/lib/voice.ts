@@ -1,6 +1,7 @@
-// The one fixed narrator voice for every video (chosen by ear, Dec 2026):
-// Charon on Gemini 3.1 Flash TTS with a neutral, factual history-documentary
-// prompt. There is no setting for it on purpose: change it here in code.
+// The one fixed narrator voice for every video: Charon on Gemini 3.1 Flash TTS
+// (chosen by ear, Dec 2026) with a neutral documentary prompt and, since
+// 2027-01-01, a Dhaka accent. There is no setting for it on purpose: change it
+// here in code.
 //
 // Lessons from testing (keep in mind before changing the prompt):
 // - Keep the prompt plain. The first long "audio profile / scene / director's
@@ -17,11 +18,15 @@ export const VOICE_NAME = 'Charon';
 export const VOICE_MODEL = 'gemini-3.1-flash-tts-preview';
 export const VOICE_LANGUAGE = 'bn-bd';
 
+// The accent is asked for in the prompt: 'bn-bd' alone still gave a Kolkata
+// accent. So it names the city, the kind of speaker, what to avoid and the
+// sounds that differ between Dhaka and Kolkata.
 export const VOICE_PROMPT =
-  'Read the following Bengali text aloud as the narrator of a serious historical documentary, in the neutral, factual style of a BBC or National Geographic narrator. Voice: a deep, rich male baritone, solid and strong, clearly projected. Tone: calm, steady and matter-of-fact, with little rise and fall in pitch; report the events, do not perform them. No emotional colouring: not sad, not excited, not dramatic, no tremble in the voice. Steady energy from the first word to the last word of every sentence. Measured pace with short pauses before dates and names. Crisp, clear pronunciation. No whispering, no breathiness, no fading at sentence endings.';
+  'Read the following text aloud in Bangladeshi Bangla, as a male news presenter and documentary narrator born and raised in Dhaka, Bangladesh. Accent: standard Bangladeshi Bangla (Dhaka promito), exactly as heard on Bangladeshi television news. Not an Indian, Kolkata or West Bengal accent: flat, plain Dhaka intonation without the Kolkata sing-song lilt; vowels open and relaxed, not rounded; nasal vowels very light; স in Arabic and foreign words as a clear "s", and জ / য in Arabic names close to "z". Voice: a deep, rich baritone, solid, strong and clearly projected. Tone: calm, neutral and matter-of-fact; report the events, do not perform them. Steady energy from the first word to the last word of every sentence. Measured pace, crisp clear pronunciation. No whispering, no breathiness, no fading at sentence endings.';
 
 // Used only when Vertex AI refuses a paragraph twice with VOICE_PROMPT.
-export const FALLBACK_VOICE_PROMPT = 'Read aloud in a deep, calm, clear documentary narrator voice.';
+export const FALLBACK_VOICE_PROMPT =
+  'Read aloud in standard Bangladeshi Bangla with a Dhaka accent, in a deep, calm, clear documentary narrator voice.';
 
 // Women Companions and other women often written with (রা.), so the honorific
 // is read as "আনহা" for them.

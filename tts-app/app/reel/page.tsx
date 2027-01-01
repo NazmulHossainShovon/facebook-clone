@@ -4,15 +4,12 @@ import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { upload } from '@vercel/blob/client';
 import {
-  ArrowDown,
-  ArrowUp,
   Check,
   ClipboardCopy,
   Film,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
-  Merge,
   Mic,
   RotateCcw,
   Scissors,
@@ -45,6 +42,8 @@ import {
   type Orientation,
 } from '@/lib/logo';
 import LogoPreview from './LogoPreview';
+import VoiceList, { type Card } from './VoiceList';
+import { btnGhost, btnPrimary, field } from './styles';
 import SignOutButton from '../SignOutButton';
 
 const STORAGE_KEY = 'reel-maker-v1';
@@ -65,6 +64,15 @@ const REEL_RESOLUTION = 720;
 const now = () => performance.now();
 const IMAGE_TYPES = '.png,.jpg,.jpeg,.webp';
 
+// Shortcuts in the top bar: with many voices the page is long.
+const SECTIONS = [
+  ['script', 'Script'],
+  ['prompts', 'Prompts'],
+  ['thumbnail', 'Thumbnail'],
+  ['voices', 'Voices'],
+  ['video', 'Video'],
+] as const;
+
 const LOGO_MAX_SIDE = 512;
 
 // Shrinks a picked logo to at most LOGO_MAX_SIDE px and returns it as a PNG
@@ -84,16 +92,6 @@ async function logoToDataUrl(file: File): Promise<string> {
   } finally {
     URL.revokeObjectURL(url);
   }
-}
-
-interface Card {
-  id: string;
-  text: string;
-  prompt: string;
-  audio?: { blob: Blob; url: string; duration?: number };
-  image?: { file: File; url: string };
-  voiceBusy?: boolean;
-  voiceError?: string;
 }
 
 interface VideoResult {
@@ -118,15 +116,6 @@ function extOf(name: string, fallback: string) {
   const m = name.toLowerCase().match(/\.([a-z0-9]{2,5})$/);
   return m ? m[1] : fallback;
 }
-
-const btn =
-  'inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors disabled:opacity-40 disabled:pointer-events-none';
-const btnPrimary = `${btn} bg-indigo-600 hover:bg-indigo-500 text-white`;
-const btnGhost = `${btn} border border-slate-700 text-slate-200 hover:bg-slate-800`;
-const iconBtn =
-  'inline-flex items-center justify-center rounded-md p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 disabled:opacity-30 disabled:pointer-events-none';
-const field =
-  'w-full bg-slate-950/80 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500';
 
 export default function ReelMaker() {
   const [script, setScript] = useState('');
@@ -284,27 +273,31 @@ export default function ReelMaker() {
     setManualThumb(false);
   };
 
-  const mergeWithNext = (i: number) =>
+  const mergeWithNext = (i: number) => {
+    const id = newId();
     setCards((cs) => {
       if (i >= cs.length - 1) return cs;
       const [a, b] = [cs[i], cs[i + 1]];
       const merged: Card = {
-        id: newId(),
+        id,
         text: `${a.text} ${b.text}`.trim(),
         prompt: a.prompt || b.prompt,
         image: a.image ?? b.image,
       };
       return [...cs.slice(0, i), merged, ...cs.slice(i + 2)];
     });
+    return id;
+  };
 
-  const splitCard = (i: number) =>
-    setCards((cs) => {
-      const pieces = splitScript(cs[i].text, Math.max(10, Math.ceil(charCount(cs[i].text) / 2) + 5));
-      if (pieces.length < 2) return cs;
-      const first: Card = { id: newId(), text: pieces[0], prompt: cs[i].prompt, image: cs[i].image };
-      const second: Card = { id: newId(), text: pieces.slice(1).join(' '), prompt: '' };
-      return [...cs.slice(0, i), first, second, ...cs.slice(i + 1)];
-    });
+  const splitCard = (i: number) => {
+    const { text, prompt, image } = cards[i];
+    const pieces = splitScript(text, Math.max(10, Math.ceil(charCount(text) / 2) + 5));
+    if (pieces.length < 2) return undefined;
+    const first: Card = { id: newId(), text: pieces[0], prompt, image };
+    const second: Card = { id: newId(), text: pieces.slice(1).join(' '), prompt: '' };
+    setCards((cs) => [...cs.slice(0, i), first, second, ...cs.slice(i + 1)]);
+    return first.id;
+  };
 
   const removeCard = (i: number) => setCards((cs) => cs.filter((_, j) => j !== i));
 
@@ -654,11 +647,24 @@ export default function ReelMaker() {
             <SignOutButton className="text-xs" />
           </div>
         </div>
+        {cards.length > 0 && (
+          <nav aria-label="Sections" className="max-w-3xl mx-auto px-4 pb-2 flex gap-1.5 overflow-x-auto">
+            {SECTIONS.map(([id, label]) => (
+              <button
+                key={id}
+                onClick={() => document.getElementById(id)?.scrollIntoView({ block: 'start' })}
+                className="flex-1 shrink-0 rounded-md bg-slate-800/80 hover:bg-slate-700 px-2 py-1.5 text-xs text-slate-200"
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        )}
       </header>
 
       <main className="max-w-3xl mx-auto px-4 py-6 space-y-6 pb-40">
         {/* Step 1: script */}
-        <section className="space-y-3">
+        <section id="script" className="space-y-3 scroll-mt-32">
           <div className="flex items-center justify-between">
             <h2 className="font-semibold">1. Script</h2>
             <span className="text-xs text-slate-500">{charCount(script)} characters</span>
@@ -723,7 +729,7 @@ export default function ReelMaker() {
                 <input value={style} onChange={(e) => setStyle(e.target.value)} className={field} />
               </label>
               <p className="text-xs text-slate-500 sm:col-span-2">
-                Voice: fixed documentary narrator (Charon). It is set in the app&apos;s code, not here.
+                Voice: fixed documentary narrator with a Dhaka accent (Charon). It is set in the app&apos;s code, not here.
               </p>
             </div>
           )}
@@ -732,7 +738,7 @@ export default function ReelMaker() {
         {cards.length > 0 && (
           <>
             {/* Step 2: prompts */}
-            <section className="space-y-3">
+            <section id="prompts" className="space-y-3 scroll-mt-32">
               <h2 className="font-semibold">2. Image prompts</h2>
               <div className="flex flex-wrap gap-2">
                 <button onClick={writePrompts} disabled={promptsBusy} className={btnPrimary}>
@@ -779,7 +785,7 @@ export default function ReelMaker() {
             </section>
 
             {/* Thumbnail */}
-            <section className="space-y-3">
+            <section id="thumbnail" className="space-y-3 scroll-mt-32">
               <h2 className="font-semibold">Thumbnail</h2>
               <p className="text-sm text-slate-400">
                 The AI reads the whole story and picks one thumbnail, with the Bengali text written into the prompt.
@@ -881,7 +887,7 @@ export default function ReelMaker() {
             </section>
 
             {/* Step 3 + 4: voices and images */}
-            <section className="space-y-3">
+            <section id="voices" className="space-y-3 scroll-mt-32">
               <h2 className="font-semibold">3. Voices and images</h2>
               <div className="flex flex-wrap gap-2">
                 <button onClick={makeAllVoices} disabled={voicesBusy || voiceCount === cards.length} className={btnPrimary}>
@@ -922,120 +928,29 @@ export default function ReelMaker() {
                 />
               </div>
               <p className="text-xs text-slate-500">
-                Images are matched in the order you downloaded them. Use the arrows to move an image up or down. If
+                Images are matched in the order you downloaded them. Tap a voice to edit it or move its image. If
                 your phone stops at 100, pick the first 100, then tap the button again for the rest.
               </p>
 
-              <ol className="space-y-3">
-                {cards.map((c, i) => {
-                  const n = charCount(c.text);
-                  return (
-                    <li key={c.id} className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-sm font-semibold text-indigo-300">Voice {i + 1}</span>
-                        <div className="flex items-center gap-0.5">
-                          <span className="text-xs mr-2 text-slate-500">{n} chars</span>
-                          <button title="Split in two" onClick={() => splitCard(i)} className={iconBtn}>
-                            <Scissors className="w-4 h-4" />
-                          </button>
-                          <button
-                            title="Merge with next"
-                            onClick={() => mergeWithNext(i)}
-                            disabled={i === cards.length - 1}
-                            className={iconBtn}
-                          >
-                            <Merge className="w-4 h-4" />
-                          </button>
-                          <button title="Delete" onClick={() => removeCard(i)} className={iconBtn}>
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <textarea
-                        value={c.text}
-                        onChange={(e) => update(c.id, { text: e.target.value })}
-                        rows={2}
-                        className={`${field} resize-y`}
-                      />
-
-                      <div className="flex gap-2 items-start">
-                        <textarea
-                          value={c.prompt}
-                          onChange={(e) => update(c.id, { prompt: e.target.value })}
-                          rows={2}
-                          placeholder="Image prompt"
-                          className={`${field} resize-y text-xs text-slate-300`}
-                        />
-                        <button
-                          title="Copy prompt"
-                          onClick={() => copy(c.prompt, c.id)}
-                          disabled={!c.prompt}
-                          className={`${iconBtn} mt-1`}
-                        >
-                          {copied === c.id ? <Check className="w-4 h-4 text-emerald-400" /> : <ClipboardCopy className="w-4 h-4" />}
-                        </button>
-                      </div>
-
-                      <div className="flex gap-3 items-center">
-                        <div className="flex flex-col items-center gap-1">
-                          <button
-                            onClick={() => {
-                              singleImageTarget.current = c.id;
-                              singleImageInput.current?.click();
-                            }}
-                            className="w-16 h-28 rounded-lg border border-dashed border-slate-700 overflow-hidden flex items-center justify-center bg-slate-950 shrink-0"
-                            title="Choose image"
-                          >
-                            {c.image ? (
-                              // eslint-disable-next-line @next/next/no-img-element
-                              <img src={c.image.url} alt="" className="w-full h-full object-cover" />
-                            ) : (
-                              <ImagePlus className="w-5 h-5 text-slate-600" />
-                            )}
-                          </button>
-                          <div className="flex">
-                            <button title="Move image up" onClick={() => moveImage(i, -1)} disabled={i === 0} className={iconBtn}>
-                              <ArrowUp className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              title="Move image down"
-                              onClick={() => moveImage(i, 1)}
-                              disabled={i === cards.length - 1}
-                              className={iconBtn}
-                            >
-                              <ArrowDown className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="flex-1 min-w-0 space-y-2">
-                          {c.audio && <audio src={c.audio.url} controls className="w-full h-10" />}
-                          <button
-                            onClick={() => makeVoice(c.id)}
-                            disabled={c.voiceBusy || !c.text.trim()}
-                            className={c.audio ? btnGhost : btnPrimary}
-                          >
-                            {c.voiceBusy ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : c.audio ? (
-                              <RotateCcw className="w-4 h-4" />
-                            ) : (
-                              <Mic className="w-4 h-4" />
-                            )}
-                            {c.audio ? 'Redo voice' : 'Make voice'}
-                          </button>
-                          {c.voiceError && <p className="text-xs text-red-400 break-words">{c.voiceError}</p>}
-                        </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ol>
+              <VoiceList
+                cards={cards}
+                copied={copied}
+                onCopy={copy}
+                onUpdate={update}
+                onMakeVoice={makeVoice}
+                onPickImage={(id) => {
+                  singleImageTarget.current = id;
+                  singleImageInput.current?.click();
+                }}
+                onMoveImage={moveImage}
+                onSplit={splitCard}
+                onMerge={mergeWithNext}
+                onRemove={removeCard}
+              />
             </section>
 
             {/* Step 5: build */}
-            <section className="space-y-3">
+            <section id="video" className="space-y-3 scroll-mt-32">
               <h2 className="font-semibold">4. Video</h2>
               <div className="p-3 rounded-xl border border-slate-800 bg-slate-900/60 space-y-3">
                 <div className="flex items-center gap-3">
