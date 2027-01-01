@@ -134,3 +134,39 @@ export async function unchosenOption(
   }
   return null;
 }
+
+/**
+ * The AI sometimes leaves out a color or size the customer already typed (an eval: "block print
+ * kurti XL red 1 ta ar jersey hijab beige 1 ta", then the address, gave an order with no colors, so
+ * the bot asked for them again and the order got stuck). A blank color or size is filled in when
+ * the customer's recent messages name exactly one of that product's options; none or several still
+ * leave it blank, so the customer is asked. The 📋 review shows what was filled in before they confirm.
+ */
+export async function withNamedOptions(shopId: mongoose.Types.ObjectId, draft: AiOrder, history: ChatTurn[]): Promise<AiOrder> {
+  const texts = history
+    .slice(-CHOICE_WINDOW)
+    .filter((t) => t.role === "customer")
+    .map((t) => t.text);
+  if (!texts.length || !draft.items?.length) return draft;
+  const items = [];
+  for (const item of draft.items) {
+    const blank = (v?: string) => !v || !v.trim();
+    if (!mongoose.isValidObjectId(item.productId) || (!blank(item.color) && !blank(item.size))) {
+      items.push(item);
+      continue;
+    }
+    const product = await PagebotProduct.findOne({ _id: item.productId, shopId }).select("colors sizes");
+    if (!product) {
+      items.push(item);
+      continue;
+    }
+    const only = (options: string[], named: (o: string) => boolean) => {
+      const hits = options.filter(named);
+      return hits.length === 1 ? hits[0] : undefined;
+    };
+    const color = blank(item.color) && product.colors.length ? only(product.colors, (c) => customerNamedColor(c, texts)) : undefined;
+    const size = blank(item.size) && product.sizes.length ? only(product.sizes, (z) => customerNamedSize(z, texts)) : undefined;
+    items.push({ ...item, ...(color ? { color } : {}), ...(size ? { size } : {}) });
+  }
+  return { ...draft, items };
+}

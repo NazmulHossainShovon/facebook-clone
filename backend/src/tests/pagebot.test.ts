@@ -2326,6 +2326,42 @@ describe("the customer must choose the color and size themselves", () => {
     expect(sentTo("v-5").at(-1)).toContain("Navy Blue");
     expect(sentTo("v-5").at(-1)).toContain("📋");
   });
+  it("fills in a color or size the customer typed earlier when the AI leaves it out", async () => {
+    const shop = (await PagebotShop.findById(shopId))!;
+    mockedAi.generateReply.mockResolvedValueOnce({
+      reply: "ধন্যবাদ আপু",
+      handoff: false,
+      orderDraft: {
+        ...draft({ size: "XL" }),
+        items: [{ productId: String(kurtiId), quantity: 1, size: "XL" }, { productId: String(plainId), quantity: 1 }],
+      } as any,
+    });
+    const turn = await runAiTurn(
+      shop,
+      [
+        { role: "customer", text: "block print kurti XL red 1 ta ar plain scarf black 1 ta nibo" },
+        { role: "bot", text: "নাম, ফোন আর ঠিকানা দিন" },
+        { role: "customer", text: "Ayesha, 01712345678, House 12, Road 5, Dhanmondi, Dhaka" },
+      ],
+      { source: "playground" }
+    );
+    expect(turn.messages[0]).toContain("📋");
+    expect(turn.messages[0]).toMatch(/XL.*Red|Red.*XL/);
+    expect(turn.pendingOrder!.items[0]).toMatchObject({ size: "XL", color: "Red" });
+    expect(turn.pendingOrder!.items[1]).toMatchObject({ color: "Black" });
+  });
+
+  it("still asks when the customer named more than one of the colors", async () => {
+    const shop = (await PagebotShop.findById(shopId))!;
+    mockedAi.generateReply.mockResolvedValueOnce({ reply: "ধন্যবাদ", handoff: false, orderDraft: draft({ size: "M" }) as any });
+    const turn = await runAiTurn(
+      shop,
+      [{ role: "customer", text: "red ar maroon duitai sundor. M size. Ayesha, 01712345678, House 12, Road 5, Dhanmondi, Dhaka" }],
+      { source: "playground" }
+    );
+    expect(turn.messages.join(" ")).toContain("কালার");
+    expect(turn.pendingOrder).toBeNull();
+  });
 });
 
 describe("customer edits a message", () => {

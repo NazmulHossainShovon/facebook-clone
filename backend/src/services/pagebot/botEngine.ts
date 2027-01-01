@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 import { IPagebotShop, PagebotShop } from "../../models/pagebotShopModel";
 import { PagebotProduct } from "../../models/pagebotProductModel";
 import { PagebotOrder, IPagebotOrder } from "../../models/pagebotOrderModel";
-import { unchosenOption } from "./variantCheck";
+import { unchosenOption, withNamedOptions } from "./variantCheck";
 import { PagebotWebhookEvent } from "../../models/pagebotWebhookEventModel";
 import {
   IPagebotAttachment,
@@ -346,6 +346,8 @@ async function runAiTurnOnce(
 
   // A detail the AI left blank while a review waits is the review's, not a change
   if (ai.orderDraft && opts.pendingOrder) ai.orderDraft = withReviewDetails(ai.orderDraft, opts.pendingOrder);
+  // A color or size the customer typed earlier but the AI left out is theirs, when only one option matches
+  if (ai.orderDraft) ai.orderDraft = await withNamedOptions(shop._id, ai.orderDraft, history);
   // The AI often repeats the reviewed details along with the confirmation: that still counts as a confirm
   const changedDraft = ai.orderDraft && !(opts.pendingOrder && sameOrder(ai.orderDraft, opts.pendingOrder));
   const askedToCancel = opts.pendingCancel ? placed.find((o) => String(o._id) === String(opts.pendingCancel)) : undefined;
