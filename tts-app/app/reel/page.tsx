@@ -171,7 +171,14 @@ export default function ReelMaker() {
         /* eslint-disable react-hooks/set-state-in-effect */
         setScript(saved.script ?? '');
         setStyle(!saved.style || OLD_DEFAULT_STYLES.includes(saved.style) ? DEFAULT_STYLE : saved.style);
-        setCards((saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt'>) => ({ id: newId(), text: c.text, prompt: c.prompt })));
+        setCards(
+          (saved.cards ?? []).map((c: Pick<Card, 'text' | 'prompt' | 'copiedAt'>) => ({
+            id: newId(),
+            text: c.text,
+            prompt: c.prompt,
+            copiedAt: c.copiedAt,
+          })),
+        );
         if (isOrientation(saved.orientation)) setOrientation(saved.orientation);
         if (isThumbnail(saved.thumbnail)) setThumbnail(saved.thumbnail);
         /* eslint-enable react-hooks/set-state-in-effect */
@@ -197,7 +204,7 @@ export default function ReelMaker() {
         script,
         style,
         orientation,
-        cards: cards.map(({ text, prompt }) => ({ text, prompt })),
+        cards: cards.map(({ text, prompt, copiedAt }) => ({ text, prompt, copiedAt })),
         thumbnail,
       }),
     );
@@ -257,11 +264,21 @@ export default function ReelMaker() {
       area.remove();
       if (!ok) {
         setError('Could not copy. Long-press the text to copy it instead.');
-        return;
+        return false;
       }
     }
     flash(key);
+    return true;
   };
+  // Copies one voice's image prompt and remembers it, so she can see where she
+  // stopped (saved with the text, so it survives a refresh).
+  const copyPrompt = async (id: string) => {
+    const prompt = cardsRef.current.find((c) => c.id === id)?.prompt;
+    if (prompt && (await copy(prompt, id))) update(id, { copiedAt: Date.now() });
+  };
+  // A new prompt has not been copied yet, so its mark goes away.
+  const withPrompt = (c: Card, prompt: string | undefined): Card =>
+    !prompt || prompt === c.prompt ? c : { ...c, prompt, copiedAt: undefined };
 
   // ---------- 1. Split ----------
   const split = () => {
@@ -282,6 +299,7 @@ export default function ReelMaker() {
         id,
         text: `${a.text} ${b.text}`.trim(),
         prompt: a.prompt || b.prompt,
+        copiedAt: a.prompt ? a.copiedAt : b.copiedAt,
         image: a.image ?? b.image,
       };
       return [...cs.slice(0, i), merged, ...cs.slice(i + 2)];
@@ -290,10 +308,10 @@ export default function ReelMaker() {
   };
 
   const splitCard = (i: number) => {
-    const { text, prompt, image } = cards[i];
+    const { text, prompt, copiedAt, image } = cards[i];
     const pieces = splitScript(text, Math.max(10, Math.ceil(charCount(text) / 2) + 5));
     if (pieces.length < 2) return undefined;
-    const first: Card = { id: newId(), text: pieces[0], prompt, image };
+    const first: Card = { id: newId(), text: pieces[0], prompt, copiedAt, image };
     const second: Card = { id: newId(), text: pieces.slice(1).join(' '), prompt: '' };
     setCards((cs) => [...cs.slice(0, i), first, second, ...cs.slice(i + 1)]);
     return first.id;
@@ -330,7 +348,7 @@ export default function ReelMaker() {
       }
       if (!res.ok) throw new Error(data.error?.message ?? `Could not write prompts (${res.status}); try again`);
       const prompts: string[] = data.prompts;
-      setCards((cs) => cs.map((c, i) => ({ ...c, prompt: prompts[i] || c.prompt })));
+      setCards((cs) => cs.map((c, i) => withPrompt(c, prompts[i])));
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       setError(message);
@@ -342,7 +360,7 @@ export default function ReelMaker() {
 
   const applyPasted = () => {
     const list = parseNumberedList(pasted, cards.length).map((p) => withStyle(p, style, orientation));
-    setCards((cs) => cs.map((c, i) => ({ ...c, prompt: list[i] || c.prompt })));
+    setCards((cs) => cs.map((c, i) => withPrompt(c, list[i])));
     setPasted('');
     setManualPrompts(false);
   };
@@ -935,7 +953,7 @@ export default function ReelMaker() {
               <VoiceList
                 cards={cards}
                 copied={copied}
-                onCopy={copy}
+                onCopyPrompt={copyPrompt}
                 onUpdate={update}
                 onMakeVoice={makeVoice}
                 onPickImage={(id) => {
