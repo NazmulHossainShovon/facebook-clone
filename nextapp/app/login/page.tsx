@@ -25,19 +25,21 @@ export default function Login() {
   const { dispatch } = useContext(Store);
   const router = useRouter();
   const { toast } = useToast();
-  const searchParams = new URLSearchParams(
-    typeof window !== 'undefined' ? window.location.search : ''
-  );
-
+  // Notes passed in the address (a failed Google login, a finished password reset), shown once.
+  // The address used to be re-read on every render, so a note re-showed itself forever.
   React.useEffect(() => {
-    const error = searchParams.get('error');
-    if (error === 'authentication_failed') {
+    const searchParams = new URLSearchParams(window.location.search);
+    if (searchParams.get('reset') === '1') {
+      toast({ title: 'Password changed. Please sign in with your new password.' });
+    }
+    if (searchParams.get('error') === 'authentication_failed') {
       toast({
         title: 'Authentication failed. Please try again.',
         variant: 'destructive',
       });
     }
-  }, [toast, searchParams]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const formDataHandle: SubmitHandler<FormData> = async (data: {
     email: string;
@@ -100,12 +102,12 @@ export default function Login() {
 
             <div className="flex items-center justify-between">
               <div className="text-sm">
-                <a
-                  href="#"
+                <Link
+                  href="/forgot-password"
                   className="font-medium text-blue-600 hover:text-blue-500"
                 >
                   Forgot your password?
-                </a>
+                </Link>
               </div>
             </div>
 

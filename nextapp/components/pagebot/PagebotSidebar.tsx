@@ -8,7 +8,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import React, { useContext, useEffect, useRef, useState } from "react";
-import { FlaskConical, Home, Inbox, Languages, LayoutGrid, LogOut, MessageSquareText, MonitorSmartphone, Package, Settings, ShoppingBag, Store as StoreIcon } from "lucide-react";
+import { FlaskConical, Home, Inbox, Languages, KeyRound, LayoutGrid, LogOut, MessageSquareText, MonitorSmartphone, Package, Settings, ShoppingBag, Store as StoreIcon } from "lucide-react";
 import apiClient from "../../app/lib/api-client";
 import { useShopLive } from "./live/ShopLive";
 import { usePresence } from "./ui/motion";
@@ -162,6 +162,9 @@ export default function PagebotSidebar() {
       <button type="button" onClick={logout} className="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-base text-gray-700 hover:bg-gray-200 md:text-sm">
         <LogOut className="h-5 w-5" aria-hidden /> {t("Log out")}
       </button>
+      <Link href="/account" onClick={go("/account")} className="flex min-h-11 items-center gap-3 rounded-lg px-3 text-base text-gray-700 hover:bg-gray-200 md:text-sm">
+        <KeyRound className="h-5 w-5" aria-hidden /> {t("Change password")}
+      </Link>
       <button type="button" onClick={logoutEverywhere} className="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-base text-gray-700 hover:bg-gray-200 md:text-sm">
         <MonitorSmartphone className="h-5 w-5" aria-hidden /> {t("Log out on all devices")}
       </button>

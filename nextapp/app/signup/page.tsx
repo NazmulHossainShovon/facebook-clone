@@ -1,5 +1,6 @@
 'use client';
 
+import { MIN_PASSWORD_LENGTH } from '@/lib/passwords';
 import { useContext } from 'react';
 import Input from 'components/Input';
 import { Button } from 'components/Button';
@@ -21,7 +22,7 @@ const signupSchema = z.object({
   email: z.string().email(),
   password: z
     .string()
-    .min(4, { message: 'Password must be at least 4 characters' }),
+    .min(MIN_PASSWORD_LENGTH, { message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` }),
   image: z
     .any()
     .refine(

@@ -19,6 +19,7 @@ export const shell: Record<string, string> = {
   "All apps": "সব অ্যাপ",
   "Log out": "লগ আউট",
   "Log out on all devices": "সব ডিভাইস থেকে লগ আউট",
+  "Change password": "পাসওয়ার্ড বদলান",
   "Log out on all devices?": "সব ডিভাইস থেকে লগ আউট করবেন?",
   "Every phone and computer logged in to this account is logged out, this one too. You can log in again right after.":
     "এই অ্যাকাউন্টে লগ ইন করা সব ফোন আর কম্পিউটার থেকে লগ আউট হবে, এটা থেকেও। পরে আবার লগ ইন করতে পারবেন।",

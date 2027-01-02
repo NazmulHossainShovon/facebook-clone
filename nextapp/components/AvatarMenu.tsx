@@ -40,6 +40,9 @@ export default function AvatarMenu() {
         <MenuItem>
           <Link href={`/social/${state.userInfo.name}`}>Profile</Link>
         </MenuItem>
+        <MenuItem>
+          <Link href="/account">Account &amp; password</Link>
+        </MenuItem>
       </Menu>
     </div>
   );

@@ -23,6 +23,12 @@ export class User {
   public googleId?: string;
   @prop({ default: "local" })
   public authProvider?: string;
+  /** A forgot-password link's token, scrambled (sha256): the link itself is only in the email. */
+  @prop({ select: false })
+  public passwordResetTokenHash?: string;
+  /** When that link stops working (30 minutes after it was sent). */
+  @prop({ select: false })
+  public passwordResetExpires?: Date;
   /** Raised by "log out on all devices": logins made before it stop working (G23). */
   @prop({ default: 0 })
   public tokenVersion?: number;
